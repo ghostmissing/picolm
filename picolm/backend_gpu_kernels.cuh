@@ -128,6 +128,9 @@ __global__ void picolm_iq6_K_gemv(float *y, const int8_t *xq, const float *xd, c
 int picolm_kquant_gemv_w_launch(int which, gpuStream_t stream, float *y,
                                 const int8_t *xq, const float *xd, const void *weights,
                                 int I, int O, int row_bytes);
+int picolm_kquant_gemv_w_launch_g(int which, gpuStream_t stream, float *y,
+                                  const int8_t *xq, const float *xd, const void *weights,
+                                  int I, int O, int row_bytes, int G);
 
 /* Number of sequence positions per tile in the tiled Q8_0 matmul.
  * Shared memory usage (row_bytes, up to ~15KB for a 14336-wide FFN row)
