@@ -969,9 +969,16 @@ picolm_q8_0_gemv(float *y,
                  const int8_t *xq, const float *xd,
                  const void *weights,
                  int I, int O, int row_bytes, int y_stride) {
-    (void)y_stride;
     const int o = (int)gpuBlockIdx_x;
     if (o >= O) return;
+    /* gridDim.y > 1: independent products laid out back to back (a 3-D
+     * per-head weight), blockIdx.y picks the weights, input and output. */
+    {
+        const int g = (int)gpuBlockIdx_y;
+        const int ys = y_stride > 0 ? y_stride : O;
+        weights = (const uint8_t *)weights + (size_t)g * O * row_bytes;
+        xq += (size_t)g * I; xd += (size_t)g * (I / 32); y += (size_t)g * ys;
+    }
     q8_0_gemv_row(y + o, xq, xd, (const uint8_t *)weights + (size_t)o * row_bytes, I);
 }
 
