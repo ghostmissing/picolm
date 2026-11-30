@@ -2358,6 +2358,15 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                      * skip all the special machinery and emit fluent-looking garbage.
                      * Veto; weights stay uploaded for future kernel work. */
                     if (c->is_glm5) { eligible = 0; el_reason = 13; }
+                    /* MoE: model_forward_gpu() has no routed-expert step. Its
+                     * attention layers' FFN block finds ffn_gate/ffn_up NULL
+                     * (the weights are ffn_*_exps) and runs with no weights,
+                     * silently; the SSM layers bail to the CPU hybrid. On
+                     * Qwen3.6-35B-A3B Q4_K_M that printed only blanks where the
+                     * CPU path answers. Veto it like Spark until the pipeline
+                     * has an MoE step (DeepSeek V3 and GLM-5 keep their own
+                     * reasons above). */
+                    if (eligible && c->has_moe) { eligible = 0; el_reason = 14; }
                     /* PICOLM_NGL with a partial layer count is NOT supported by
                      * the GPU pipeline. n_gpu_layers only limits how many layers
                      * get uploaded; model_forward_gpu()/_prefill_gpu_ubatch()
@@ -2719,6 +2728,7 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                                            "(no MLA attention / MoE FFN kernels)";
                         else if (el_reason == 13) reason = "GLM-5 not implemented by the GPU decode pipeline "
                                                            "(no MLA/KDA/DSA/hyper-connection/nextn kernels)";
+                        else if (el_reason == 14) reason = "MoE: the GPU decode pipeline has no routed-expert step";
                         else if (el_reason == 11) reason = "PICOLM_NGL is a partial layer count and the GPU "
                                                          "pipeline has no hybrid CPU/GPU layer split "
                                                          "(unset PICOLM_NGL to use the GPU)";
