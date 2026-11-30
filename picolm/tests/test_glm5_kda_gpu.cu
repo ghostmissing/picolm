@@ -15,6 +15,11 @@
 #include <string.h>
 #include <math.h>
 
+/* The CUDA host objects carry picolm_gpu_tq_selftest(), which compares against
+ * quant.c's quantize_row_tq3(); quant.c drags in the whole CPU GEMM layer, and
+ * this test never runs the self-test, so a stub satisfies the linker. */
+extern "C" void quantize_row_tq3(const float *x, void *dst, int n) { (void)x; (void)dst; (void)n; }
+
 /* The GPU host objects reference these for weight upload paths this test
  * never takes; stubs keep the link to the CUDA objects alone. */
 extern "C" {
