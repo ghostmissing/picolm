@@ -5436,8 +5436,12 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
     /* 2. Per-layer pipeline. Only layers [0, n_gpu_layers) run here; the tail
      * is handed to the CPU after the loop (PICOLM_NGL hybrid split). With full
      * offload n_gpu_layers == c->n_layers and this is unchanged. */
+    /* The trailing MTP (nextn) blocks are not part of the forward pass: the CPU
+     * runs n_layers - n_mtp_layers, and running them here pushed the residual
+     * through Qwen3.6's blk.N MTP block before the final norm. */
+    const int n_active_layers = c->n_layers - c->n_mtp_layers;
     int n_gpu_layers = gw->n_gpu_layers;
-    if (n_gpu_layers <= 0 || n_gpu_layers > c->n_layers) n_gpu_layers = c->n_layers;
+    if (n_gpu_layers <= 0 || n_gpu_layers > n_active_layers) n_gpu_layers = n_active_layers;
     for (int il = 0; il < n_gpu_layers; il++) {
 #ifdef PICOLM_VIZ
         int l = viz_layer_permute(il);
@@ -5971,7 +5975,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
      * This is the ONLY transfer in the split: each backend keeps the KV of the
      * layers it runs, the way llama.cpp shards the cache per layer onto that
      * layer's buffer. */
-    if (n_gpu_layers < c->n_layers) {
+    if (n_gpu_layers < n_active_layers) {
         /* Close the recorded batch BEFORE reading the residual back. This is
          * the same call the full-offload path makes ahead of its logits
          * matmul: on Vulkan it ends + submits + fence-waits the command
@@ -6144,8 +6148,12 @@ static int _prefill_gpu_ubatch(model_t *m, run_state_t *s, gpu_weights_t *gw,
     picolm_gpu_batch_begin(gpu_dev);
     /* GPU range only (PICOLM_NGL hybrid split); the tail runs on the CPU
      * inside model_forward_prefill_gpu's caller. Full offload => unchanged. */
+    /* The trailing MTP (nextn) blocks are not part of the forward pass: the CPU
+     * runs n_layers - n_mtp_layers, and running them here pushed the residual
+     * through Qwen3.6's blk.N MTP block before the final norm. */
+    const int n_active_layers = c->n_layers - c->n_mtp_layers;
     int n_gpu_layers = gw->n_gpu_layers;
-    if (n_gpu_layers <= 0 || n_gpu_layers > c->n_layers) n_gpu_layers = c->n_layers;
+    if (n_gpu_layers <= 0 || n_gpu_layers > n_active_layers) n_gpu_layers = n_active_layers;
     for (int il = 0; il < n_gpu_layers; il++) {
 #ifdef PICOLM_VIZ
         int l = viz_layer_permute(il);
@@ -6864,7 +6872,7 @@ after_qkv:
      * later D2H's bx[last token], normalises and projects, so the tail's
      * output must land back in bx or that epilogue would run on the GPU-range
      * residual and discard this work. */
-    if (n_gpu_layers < c->n_layers) {
+    if (n_gpu_layers < n_active_layers) {
         picolm_gpu_sync(gpu_dev);
         float *xb_host = (float *)malloc((size_t)n_ubatch * dim * sizeof(float));
         float *tail_out = (float *)malloc((size_t)n_ubatch * dim * sizeof(float));

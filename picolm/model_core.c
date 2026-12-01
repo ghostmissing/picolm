@@ -2412,7 +2412,7 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                      * to the GPU range, n_gpu_layers honoured by the upload and
                      * by both forward loops) stays in place and is exercised by
                      * the full-offload path. */
-                    if (m->gpu.n_gpu_layers > 0 && m->gpu.n_gpu_layers < c->n_layers) {
+                    if (m->gpu.n_gpu_layers > 0 && m->gpu.n_gpu_layers < c->n_layers - c->n_mtp_layers) {
                         fprintf(stderr, "INFO: PICOLM_NGL split: layers 0-%d GPU, %d-%d CPU\n",
                                 m->gpu.n_gpu_layers - 1, m->gpu.n_gpu_layers, c->n_layers - 1);
                     }
