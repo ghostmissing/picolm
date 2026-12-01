@@ -809,14 +809,14 @@ picolm_q8_q8_matmul(float *y,
 /* GPU_BLOCK_Q8_K_SIZE is defined in backend_gpu_kernels.cuh. */
 __global__ void
 picolm_quantize_q8_K(float *d_out, int8_t *qs_out, int16_t *bsums_out,
-                      const float *x, int I, int S) {
+                      const float *x, int I, int S, int x_stride /* floats between rows, <= 0: I */) {
     int s = (int)gpuBlockIdx_y;          /* row */
     int sb = (int)gpuBlockIdx_x;         /* super-block within row */
     int tid = (int)gpuThreadIdx_x;       /* 0..255 */
     int n_super = I / 256;
     if (sb >= n_super || s >= S) return;
 
-    const float *xb = x + (size_t)s * I + (size_t)sb * 256;
+    const float *xb = x + (size_t)s * (x_stride > 0 ? x_stride : I) + (size_t)sb * 256;
     float v = xb[tid];
 
     /* absmax: warp shuffles, then the 8 warp maxima through shared memory.

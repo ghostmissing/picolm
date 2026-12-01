@@ -17,14 +17,15 @@ static uint32_t rs = 777;
 static uint32_t rnd() { rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5; return rs; }
 static uint16_t f2h(float f) { __half h = __float2half(f); return *(uint16_t *)&h; }
 
-static int run(int S, int I, int O) {
+static int run(int S, int I, int O, int xs = 0) {  /* xs: floats between x rows (0: I) */
+    const int xr = xs > 0 ? xs : I;
     const int rb = I / 256 * 110, ns = I / 256;
     std::vector<uint8_t> w((size_t)O * rb);
     for (auto &b : w) b = (uint8_t)(rnd() >> 11);
     for (int o = 0; o < O; o++) for (int bi = 0; bi < ns; bi++) {
         uint16_t d = f2h(0.002f + (rnd() % 100) * 1e-4f); memcpy(&w[(size_t)o * rb + (size_t)bi * 110], &d, 2);
     }
-    std::vector<float> x((size_t)S * I), y((size_t)S * O, NAN), wf(I);
+    std::vector<float> x((size_t)S * xr), y((size_t)S * O, NAN), wf(I);
     for (auto &v : x) v = (rnd() % 20001) / 10000.0f - 1.0f;
     void *dw; float *dx, *dy, *dxd; int8_t *dxq; int16_t *dbs;
     cudaMalloc(&dw, w.size()); cudaMalloc(&dx, x.size() * 4); cudaMalloc(&dy, y.size() * 4);
@@ -32,7 +33,7 @@ static int run(int S, int I, int O) {
     cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
     cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
     cudaMemset(dy, 0xff, y.size() * 4);
-    picolm_quantize_q8_K<<<dim3(ns, S), 256>>>(dxd, dxq, dbs, dx, I, S);
+    picolm_quantize_q8_K<<<dim3(ns, S), 256>>>(dxd, dxq, dbs, dx, I, S, xs);
     if (S == 1) picolm_iq3_s_gemv<<<(O + 3) / 4, 128>>>(dy, dxq, dxd, dw, I, O, rb);
     else picolm_iq3_s_q8_K_matmul_hmma<<<dim3((O + 63) / 64, (S + 127) / 128), 128>>>(dy, dxq, dxd, dw, S, I, O, rb, O);
     cudaError_t e = cudaDeviceSynchronize();
@@ -55,7 +56,7 @@ static int run(int S, int I, int O) {
         }
     }
     const int ok = e == cudaSuccess && bad == 0 && worst < 1e-5;
-    printf("%-4s S=%-4d I=%-6d O=%-5d worst err/sum|terms| %.1e nonfinite %zu %s\n", ok ? "ok" : "FAIL", S, I, O, worst, bad,
+    printf("%-4s S=%-4d I=%-6d O=%-5d xs=%-5d worst err/sum|terms| %.1e nonfinite %zu %s\n", ok ? "ok" : "FAIL", S, I, O, xs, worst, bad,
            e == cudaSuccess ? "" : cudaGetErrorString(e));
     cudaFree(dw); cudaFree(dx); cudaFree(dy); cudaFree(dxq); cudaFree(dxd); cudaFree(dbs);
     return !ok;
@@ -69,6 +70,7 @@ int main(void) {
     f |= run(7, 5120, 300);
     f |= run(130, 5120, 1000);   /* ragged S and O tiles */
     f |= run(512, 17408, 512);
+    f |= run(261, 5120, 1024, 12288);   /* strided rows, as the SSM prefill passes them */
     printf(f ? "FAILED\n" : "all ok\n");
     return f;
 }

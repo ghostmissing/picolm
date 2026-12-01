@@ -1627,7 +1627,7 @@ picolm_gpu_matmul(picolm_gpu_tensor_t *t, float *y, const float *x, int S, int d
  * picolm_iq6_k_q8_K_matmul_hmma or picolm_kq_q8_K_matmul_hmma. */
 static int
 kquant_hmma_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
-               const float *x_dev, int S, int I, int O, int ys) {
+               const float *x_dev, int S, int I, int O, int ys, int x_stride) {
     const int n_super = I / 256;
     size_t qs_bytes    = (size_t)S * I;
     size_t d_bytes     = (size_t)S * n_super * sizeof(float);
@@ -1642,7 +1642,7 @@ kquant_hmma_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
         ctx->q8_k_bsums_cap = bsums_bytes;
     }
     picolm_quantize_q8_K<<<dim3((unsigned)n_super, (unsigned)S), 256, 0, ctx->stream>>>(
-        ctx->q8_xd, ctx->q8_xq, ctx->q8_k_bsums, x_dev, I, S);
+        ctx->q8_xd, ctx->q8_xq, ctx->q8_k_bsums, x_dev, I, S, x_stride);
     if (!gpu_ok(gpuGetLastError(), "q8_K quantize (k-quant hmma)")) return 0;
     dim3 grid((unsigned)((O + 63) / 64), (unsigned)((S + 127) / 128));
     if (t->qtype == GGUF_TYPE_IQ6_K) {
@@ -1718,7 +1718,7 @@ kquant_gemv_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
       int _psq = picolm_gpu_prof_slot("quantize_q8");
       picolm_gpu_prof_begin(ctx->device);
       picolm_quantize_q8_K<<<q_grid, 256, 0, ctx->stream>>>(
-          ctx->q8_xd, ctx->q8_xq, ctx->q8_k_bsums, x_dev, I, 1);
+          ctx->q8_xd, ctx->q8_xq, ctx->q8_k_bsums, x_dev, I, 1, 0);
       picolm_gpu_prof_end(_psq);
       if (!gpu_ok(gpuGetLastError(), "q8_K quantize (dev)")) return 0;
     }
@@ -2075,8 +2075,7 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
         if (S == 1 && !picolm_gpu_no_gemv() && kquant_gemv_dev(ctx, t, y_dev, x_dev, I, O, ys, x_stride, 141, 1))
             return 1;
         /* S > 1 on Volta: tensor cores. PICOLM_NO_Q8_HMMA=1 keeps the dequant path. */
-        if (S > 1 && ctx->has_hmma && picolm_gpu_q8_hmma() && (x_stride <= 0 || x_stride == I) &&
-            kquant_hmma_dev(ctx, t, y_dev, x_dev, S, I, O, ys))
+        if (S > 1 && ctx->has_hmma && picolm_gpu_q8_hmma() && kquant_hmma_dev(ctx, t, y_dev, x_dev, S, I, O, ys, x_stride))
             return 1;
     }
 
@@ -2087,11 +2086,11 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
         return 1;
     /* K-quant prefill (S > 1) on Volta tensor cores. PICOLM_NO_Q8_HMMA=1
      * keeps the paths below. */
-    if (S > 1 && ctx->has_hmma && picolm_gpu_q8_hmma() && (x_stride <= 0 || x_stride == I) &&
+    if (S > 1 && ctx->has_hmma && picolm_gpu_q8_hmma() &&
         O >= 8 && I % 256 == 0 &&
         (t->qtype == GGUF_TYPE_Q4_K || t->qtype == GGUF_TYPE_Q5_K || t->qtype == GGUF_TYPE_Q6_K ||
          t->qtype == GGUF_TYPE_IQ3_S) &&
-        kquant_hmma_dev(ctx, t, y_dev, x_dev, S, I, O, ys))
+        kquant_hmma_dev(ctx, t, y_dev, x_dev, S, I, O, ys, x_stride))
         return 1;
 
     if (t->qtype == GGUF_TYPE_Q2_K && ctx->has_imma && !picolm_gpu_no_imma() && S >= 1 && O >= 8 && I % 256 == 0) {
@@ -3366,7 +3365,7 @@ picolm_gpu_matmul_dev_grouped(picolm_gpu_tensor_t *t, float *y_dev, const float 
             ctx->q8_k_bsums_cap = bsums_bytes;
         }
         picolm_quantize_q8_K<<<dim3((unsigned)n_super, 1), 256, 0, ctx->stream>>>(
-            ctx->q8_xd, ctx->q8_xq, ctx->q8_k_bsums, x_dev, G * I, 1);
+            ctx->q8_xd, ctx->q8_xq, ctx->q8_k_bsums, x_dev, G * I, 1, 0);
         if (!gpu_ok(gpuGetLastError(), "grouped q8_K quantize")) return 0;
         const dim3 grid((unsigned)Og, (unsigned)G);
         const int rb = (int)t->row_bytes;

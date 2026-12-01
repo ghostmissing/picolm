@@ -117,7 +117,7 @@ __global__ void picolm_q8_0_gemv_rows(picolm_gemv_rows_t rows, const int8_t *xq,
  * d_out/qs_out/bsums_out are arrays of (I/256)*S entries with strides
  * 1, 256 and 16 respectively. Byte-identical to quantize_row_q8_K(). */
 #define GPU_BLOCK_Q8_K_SIZE 292
-__global__ void picolm_quantize_q8_K(float *d_out, int8_t *qs_out, int16_t *bsums_out, const float *x, int I, int S);
+__global__ void picolm_quantize_q8_K(float *d_out, int8_t *qs_out, int16_t *bsums_out, const float *x, int I, int S, int x_stride);
 
 /* K-quant GEMV against Q8_K activations (decode, S=1). Same warp-per-row
  * shape as picolm_q8_0_gemv; transcriptions of the scalar reference paths in
