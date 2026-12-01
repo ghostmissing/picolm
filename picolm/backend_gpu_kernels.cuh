@@ -5,6 +5,8 @@
 #include "backend_gpu_dequant.cuh"
 
 
+__global__ void picolm_iq3_s_gemv(float *y, const int8_t *xq, const float *xd, const void *weights, int I, int O, int row_bytes);
+__global__ void picolm_iq3_s_q8_K_matmul_hmma(float *y, const int8_t *xq, const float *xd, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
 __global__ void picolm_quant_matmul(float *y, const float *x, const void *weights, gguf_type_t qtype, int S, int I, int O, int row_bytes, int x_stride, int y_stride);
 __global__ void picolm_q6_q8_matmul_imma(float *y, const int8_t *xq, const float *xd, const void *weights, int S, int I, int O, int row_bytes, int y_stride);
 #define Q6K_TILES_S 16
@@ -115,7 +117,7 @@ __global__ void picolm_q8_0_gemv_rows(picolm_gemv_rows_t rows, const int8_t *xq,
  * d_out/qs_out/bsums_out are arrays of (I/256)*S entries with strides
  * 1, 256 and 16 respectively. Byte-identical to quantize_row_q8_K(). */
 #define GPU_BLOCK_Q8_K_SIZE 292
-__global__ void picolm_quantize_q8_K(float *d_out, int8_t *qs_out, int16_t *bsums_out, const float *x, int I, int S);
+__global__ void picolm_quantize_q8_K(float *d_out, int8_t *qs_out, int16_t *bsums_out, const float *x, int I, int S, int x_stride);
 
 /* K-quant GEMV against Q8_K activations (decode, S=1). Same warp-per-row
  * shape as picolm_q8_0_gemv; transcriptions of the scalar reference paths in
