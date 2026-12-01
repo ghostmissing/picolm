@@ -143,6 +143,18 @@ static void pp_report(int n_tokens, int n_layers) {
 /* Tokens per batched-prefill compute chunk. See model.h for why this is
  * shared between the allocator and the forward pass. Cached because it is
  * read from an allocation path and from a per-prefill-call path. */
+int glm5_prefill_max_tokens(void) {
+    static int cached = 0;
+    if (cached > 0) return cached;
+    const char *ev = getenv("PICOLM_GLM5_UBATCH");
+    int n = ev ? atoi(ev) : 0;
+    if (n <= 0) n = 512;
+    if (n < 16) n = 16;
+    if (n > 8192) n = 8192;
+    cached = n;
+    return cached;
+}
+
 int picolm_prefill_ubatch(void) {
     static int cached = 0;
     if (cached > 0) return cached;
@@ -2126,6 +2138,17 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
             if (c->is_gemma3n) {
                 fprintf(stderr, "WARN: Gemma-3n architecture not supported on GPU (alt-up/laurel/per-layer-embd missing)\n");
                 fprintf(stderr, "WARN: Falling back to CPU inference\n");
+                goto gpu_skip;
+            }
+            /* GLM-5 has no GPU pipeline (el_reason 12 below). Its batched
+             * projections go to the GPU through the matmul_batch weight
+             * registry instead: allow every non-expert weight (uploaded on
+             * first use; routed experts stay in host RAM) and skip the generic
+             * upload, whose llama-shaped handles glm5 never uses. */
+            if (c->is_glm5) {
+                extern int glm5_gpu_allow_weights(model_t *m, int device);
+                fprintf(stderr, "INFO: GLM-5: %d weights eligible for GPU batched matmul (experts stay on CPU)\n",
+                        glm5_gpu_allow_weights(m, device));
                 goto gpu_skip;
             }
             int q_dim = c->n_heads * c->head_dim;
