@@ -1941,6 +1941,62 @@ picolm_q8_q8_matmul_hmma(float *y, const int8_t *xq, const float *xd,
             }
 }
 
+/* ---- IQ3_S: GEMV (decode, any GPU with DP4A) and GEMM (prefill, Volta tensor cores) ----
+ *
+ * IQ3_S, 110 bytes per 256 values: d(2) qs[64] qh[8] signs[32] scales[4]. A weight
+ * is d * (1 + 2 * scale) * grid byte * sign; the grid bytes (1..15, odd) come from
+ * the 512-entry picolm_iq3s_grid_dev, indexed by a qs byte plus one qh bit. An
+ * 8-value group l of half lo of pair p (values 64p + 32lo + 8l ..) takes two grid
+ * entries and one sign byte, as in dequant_iq3_s. iq3s_group() returns the group as
+ * two packed signed int8x4 (values 0..3, 4..7) and its integer scale 1 + 2*scale.
+ * The per-element picolm_quant_matmul fallback ran Qwen3.6-27B IQ3_M at ~2 tok/s. */
+#define IQ3S_BLK 110
+__device__ static inline int
+iq3s_group(const uint8_t *b, int p, int lo, int l, const uint32_t *grid, int *va, int *vb) {
+    const int qb = 2 + 16 * p + 8 * lo + 2 * l;
+    const uint32_t qhb = b[66 + 2 * p + lo];
+    const uint32_t ga = grid[b[qb]     | ((qhb << (8 - 2 * l)) & 256u)];
+    const uint32_t gb = grid[b[qb + 1] | ((qhb << (7 - 2 * l)) & 256u)];
+    const uint32_t sg = b[74 + 8 * p + 4 * lo + l];
+    /* sign bit j -> byte mask 0xFF; (g ^ 0xFF) + 1 = -g per byte, and no grid
+     * byte is 0, so nothing carries into the next byte. */
+    const uint32_t ma = (((sg & 15u) * 0x00204081u) & 0x01010101u) * 0xFFu;
+    const uint32_t mb = (((sg >> 4) * 0x00204081u) & 0x01010101u) * 0xFFu;
+    *va = (int)((ga ^ ma) + (ma & 0x01010101u));
+    *vb = (int)((gb ^ mb) + (mb & 0x01010101u));
+    const uint32_t slb = b[106 + p];
+    return 1 + 2 * (int)((lo ? slb >> 4 : slb) & 15u);
+}
+
+/* One warp per row, one super-block per step: lane = 8p + 4lo + l owns one 8-value
+ * group, so a warp reads a block's bytes together. 4 rows per 128-thread block. */
+__global__ void __launch_bounds__(128)
+picolm_iq3_s_gemv(float *y, const int8_t *xq, const float *xd, const void *weights,
+                  int I, int O, int row_bytes) {
+    __shared__ uint32_t grid[512];
+    for (int i = gpuThreadIdx_x; i < 512; i += gpuBlockDim_x) grid[i] = picolm_iq3s_grid_dev[i];
+    gpuSyncthreads();
+    const int lane = (int)(gpuThreadIdx_x & 31), warp = (int)(gpuThreadIdx_x >> 5);
+    const int o = (int)gpuBlockIdx_x * 4 + warp;
+    if (o >= O) return;
+    const int p = lane >> 3, lo = (lane >> 2) & 1, l = lane & 3;
+    const int off = 64 * p + 32 * lo + 8 * l;
+    const uint8_t *wrow = (const uint8_t *)weights + (size_t)o * row_bytes;
+    const int n_super = I / 256;
+    float sumf = 0.0f;
+    for (int sb = 0; sb < n_super; sb++) {
+        const uint8_t *b = wrow + (size_t)sb * IQ3S_BLK;
+        int va, vb;
+        const int sc = iq3s_group(b, p, lo, l, grid, &va, &vb);
+        const int2 a = *(const int2 *)(xq + (size_t)sb * 256 + off);
+        const int dot = gpu_dot4_i8_packed(vb, a.y, gpu_dot4_i8_packed(va, a.x, 0));
+        const float d = gpu_fp16_to_fp32((uint16_t)(b[0] | ((uint16_t)b[1] << 8)));
+        sumf += d * xd[sb] * (float)(sc * dot);
+    }
+    sumf = gemvw_warp_sum(sumf);
+    if (lane == 0) y[o] = sumf;
+}
+
 /* y[s*ys + o] = sum over the splits of part[z][s][o], in split order
  * (deterministic, unlike atomics). */
 __global__ void
@@ -2031,6 +2087,127 @@ picolm_iq6_k_q8_K_matmul_hmma(float *y, const int8_t *xq, const float *xd,
                     int q = lo | (((qh[j] >> shift) & 3) << 4);
                     dst[j] = __int2half_rn((int)lut_sh[q] - 128 + mn);
                 }
+            } else {
+                ws_sh[rr][gg] = 0.0f;
+                for (int j = 0; j < 16; j++) dst[j] = __int2half_rn(0);
+            }
+        }
+        /* Activations: one thread per token, 64 int8. */
+        for (int ls = tid; ls < I6H_TS; ls += I6H_THREADS) {
+            int s = s0 + ls;
+            uint32_t q[16];
+            if (s < S) {
+                const int4 *p = (const int4 *)(xq + (size_t)s * I + k0);
+                for (int i = 0; i < 4; i++) ((int4 *)q)[i] = p[i];
+                xd_sh[ls] = xd[(size_t)s * n_super + sb];
+            } else {
+                for (int i = 0; i < 16; i++) q[i] = 0;
+                xd_sh[ls] = 0.0f;
+            }
+            for (int i = 0; i < 16; i++) q8h_cvt4((__half2 *)&x_sh[ls][4 * i], q[i]);
+        }
+        gpuSyncthreads();
+
+        for (int gg = 0; gg < 4; gg++) {
+            float acc[I6H_WG][I6H_WH][8];
+            for (int g = 0; g < I6H_WG; g++)
+                for (int h = 0; h < I6H_WH; h++)
+                    for (int j = 0; j < 8; j++) acc[g][h][j] = 0.0f;
+#pragma unroll
+            for (int k = 16 * gg; k < 16 * gg + 16; k += 4) {
+                uint2 a[I6H_WG], b[I6H_WH];
+                for (int g = 0; g < I6H_WG; g++) a[g] = *(const uint2 *)&w_sh[arow[g]][k];
+                for (int h = 0; h < I6H_WH; h++) b[h] = *(const uint2 *)&x_sh[bcol[h]][k];
+                for (int g = 0; g < I6H_WG; g++)
+                    for (int h = 0; h < I6H_WH; h++) {
+                        float *c = acc[g][h];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(__HIP__)
+                        asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                            "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
+                            "{%0,%1,%2,%3,%4,%5,%6,%7};"
+                            : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]),
+                              "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
+                            : "r"(a[g].x), "r"(a[g].y), "r"(b[h].x), "r"(b[h].y));
+#endif
+                    }
+            }
+            float wsv[I6H_WG][2], xs[I6H_WH][4];
+            for (int g = 0; g < I6H_WG; g++)
+                for (int u = 0; u < 2; u++) wsv[g][u] = ws_sh[drow[g][u]][gg];
+            for (int h = 0; h < I6H_WH; h++)
+                for (int u = 0; u < 4; u++) xs[h][u] = xd_sh[dcol[h][u]];
+            for (int g = 0; g < I6H_WG; g++)
+                for (int h = 0; h < I6H_WH; h++)
+                    for (int j = 0; j < 8; j++)
+                        sum[g][h][j] += acc[g][h][j] * wsv[g][(j >> 1) & 1] * xs[h][(j & 1) | (j >> 2) << 1];
+        }
+    }
+
+    for (int g = 0; g < I6H_WG; g++)
+        for (int h = 0; h < I6H_WH; h++)
+            for (int j = 0; j < 8; j++) {
+                int o = o0 + drow[g][(j >> 1) & 1], s = s0 + dcol[h][(j & 1) | (j >> 2) << 1];
+                if (o < O && s < S) y[(size_t)s * ys + o] = sum[g][h][j];
+            }
+}
+
+/* ---- IQ3_S x Q8_K GEMM on Volta tensor cores (prefill) ----
+ * picolm_iq6_k_q8_K_matmul_hmma with the IQ3_S decode: a staged weight is
+ * grid byte * sign (|w| <= 15, exact in fp16) and each 16-value group is scaled
+ * by d * (1 + 2 * scale) of its 32-value half. */
+__global__ void __launch_bounds__(I6H_THREADS)
+picolm_iq3_s_q8_K_matmul_hmma(float *y, const int8_t *xq, const float *xd,
+                              const void *weights,
+                              int S, int I, int O, int row_bytes, int y_stride) {
+    __shared__ __align__(16) __half w_sh[I6H_TO][I6H_LD];
+    __shared__ __align__(16) __half x_sh[I6H_TS][I6H_LD];
+    __shared__ float ws_sh[I6H_TO][4];   /* d * scales[g] for this stage */
+    __shared__ float xd_sh[I6H_TS];
+    __shared__ uint32_t grid_sh[512];
+
+    int tid = gpuThreadIdx_x, lane = tid & 31, warp = tid >> 5;
+    int o0 = gpuBlockIdx_x * I6H_TO, s0 = gpuBlockIdx_y * I6H_TS;
+    int ys = y_stride > 0 ? y_stride : O;
+    int n_super = I / 256;
+    for (int i = tid; i < 512; i += I6H_THREADS) grid_sh[i] = picolm_iq3s_grid_dev[i];
+
+    int qp = (lane >> 2) & 3, r = (lane & 3) + 4 * (lane >> 4);
+    int wr = (warp % I6H_WR) * 16 * I6H_WG, wc = (warp / I6H_WR) * 16 * I6H_WH;
+    int arow[I6H_WG], bcol[I6H_WH], drow[I6H_WG][2], dcol[I6H_WH][4];
+    for (int g = 0; g < I6H_WG; g++) {
+        arow[g] = wr + 16 * g + 8 * (qp & 1) + r;
+        for (int u = 0; u < 2; u++)
+            drow[g][u] = wr + 16 * g + 8 * (qp & 1) + (lane & 1) + 2 * u + 4 * (lane >> 4);
+    }
+    for (int h = 0; h < I6H_WH; h++) {
+        bcol[h] = wc + 16 * h + 8 * (qp >> 1) + r;
+        for (int u = 0; u < 4; u++)
+            dcol[h][u] = wc + 16 * h + 8 * (qp >> 1) + (u & 1) + 2 * ((lane >> 1) & 1) + 4 * (u >> 1);
+    }
+
+    float sum[I6H_WG][I6H_WH][8];
+    for (int g = 0; g < I6H_WG; g++)
+        for (int h = 0; h < I6H_WH; h++)
+            for (int j = 0; j < 8; j++) sum[g][h][j] = 0.0f;
+
+    for (int k0 = 0; k0 < I; k0 += 64) {
+        int sb = k0 / 256, ib64 = (k0 / 64) & 3;
+        gpuSyncthreads();   /* grid_sh written / previous stage consumed */
+        /* Weights: one thread per (row, 16-value group). */
+        for (int it = tid; it < I6H_TO * 4; it += I6H_THREADS) {
+            int rr = it >> 2, gg = it & 3, o = o0 + rr;
+            __half *dst = &w_sh[rr][16 * gg];
+            if (o < O) {
+                /* 16 values = groups l, l+1 of half gg >> 1 of pair ib64 */
+                const uint8_t *b = (const uint8_t *)weights + (size_t)o * row_bytes + (size_t)sb * IQ3S_BLK;
+                const float d = gpu_fp16_to_fp32((uint16_t)(b[0] | (b[1] << 8)));
+                const int lo = gg >> 1, l = 2 * (gg & 1);
+                int v[4];
+                const int sc = iq3s_group(b, ib64, lo, l, grid_sh, &v[0], &v[1]);
+                iq3s_group(b, ib64, lo, l + 1, grid_sh, &v[2], &v[3]);
+                ws_sh[rr][gg] = d * (float)sc;
+                for (int j = 0; j < 16; j++)
+                    dst[j] = __int2half_rn((int)(int8_t)(v[j >> 2] >> (8 * (j & 3))));
             } else {
                 ws_sh[rr][gg] = 0.0f;
                 for (int j = 0; j < 16; j++) dst[j] = __int2half_rn(0);

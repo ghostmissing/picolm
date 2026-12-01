@@ -86,6 +86,7 @@ static int kquant_which(gguf_type_t qt) {
     case GGUF_TYPE_Q5_K: return 5;
     case GGUF_TYPE_Q6_K: return 6;
     case GGUF_TYPE_IQ6_K: return 141;
+    case GGUF_TYPE_IQ3_S: return 21;
     default: return 0;
     }
 }
@@ -1648,6 +1649,10 @@ kquant_hmma_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
         gpu_dispatch_print("matmul_iq6_hmma_dev");
         picolm_iq6_k_q8_K_matmul_hmma<<<grid, 128, 0, ctx->stream>>>(
             y_dev, ctx->q8_xq, ctx->q8_xd, t->weights, S, I, O, (int)t->row_bytes, ys);
+    } else if (t->qtype == GGUF_TYPE_IQ3_S) {
+        gpu_dispatch_print("matmul_iq3s_hmma_dev");
+        picolm_iq3_s_q8_K_matmul_hmma<<<grid, 128, 0, ctx->stream>>>(
+            y_dev, ctx->q8_xq, ctx->q8_xd, t->weights, S, I, O, (int)t->row_bytes, ys);
     } else {
         gpu_dispatch_print("matmul_kq_hmma_dev");
         /* Short chunk: split I as for Q8MM_HMMA (>= 4 super-blocks each). */
@@ -1704,7 +1709,7 @@ kquant_gemv_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
     if (getenv("PICOLM_GEMV_DBG"))
         fprintf(stderr, "[GEMV] L=%d which=%d I=%d O=%d row_bytes=%d\n",
                 picolm_gpu_dbg_layer, which, I, O, (int)t->row_bytes);
-    int _ps = picolm_gpu_prof_slot(which == 141 ? "gemv_iq6_K" : which == 2 ? "gemv_q2_K" : which == 3 ? "gemv_q3_K" : which == 4 ? "gemv_q4_K" : which == 5 ? "gemv_q5_K" : "gemv_q6_K");
+    int _ps = picolm_gpu_prof_slot(which == 141 ? "gemv_iq6_K" : which == 21 ? "gemv_iq3_S" : which == 2 ? "gemv_q2_K" : which == 3 ? "gemv_q3_K" : which == 4 ? "gemv_q4_K" : which == 5 ? "gemv_q5_K" : "gemv_q6_K");
     /* The begin must cover the activation quantize too: it is a real kernel on
      * this stream and, at one launch per matmul call, it is part of the cost
      * being attributed. This used to pass device 0 unconditionally as well,
@@ -1733,6 +1738,10 @@ kquant_gemv_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
         picolm_q3_K_gemv<<<grid, 32 * GEMV_WARPS, 0, ctx->stream>>>(
             y_dev, ctx->q8_xq, ctx->q8_xd, ctx->q8_k_bsums, t->weights,
             I, O, (int)t->row_bytes, ys);
+    } else if (which == 21) {
+        gpu_dispatch_print("matmul_iq3s_gemv_dev");
+        picolm_iq3_s_gemv<<<dim3((unsigned)((O + 3) / 4)), 128, 0, ctx->stream>>>(
+            y_dev, ctx->q8_xq, ctx->q8_xd, t->weights, I, O, (int)t->row_bytes);
     } else {
         gpu_dispatch_print(which == 4 ? "matmul_q4_gemv_dev" : which == 5 ? "matmul_q5_gemv_dev" : "matmul_q6_gemv_dev");
         picolm_kquant_gemv_w_launch(which, ctx->stream, y_dev, ctx->q8_xq, ctx->q8_xd,
@@ -2080,7 +2089,8 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
      * keeps the paths below. */
     if (S > 1 && ctx->has_hmma && picolm_gpu_q8_hmma() && (x_stride <= 0 || x_stride == I) &&
         O >= 8 && I % 256 == 0 &&
-        (t->qtype == GGUF_TYPE_Q4_K || t->qtype == GGUF_TYPE_Q5_K || t->qtype == GGUF_TYPE_Q6_K) &&
+        (t->qtype == GGUF_TYPE_Q4_K || t->qtype == GGUF_TYPE_Q5_K || t->qtype == GGUF_TYPE_Q6_K ||
+         t->qtype == GGUF_TYPE_IQ3_S) &&
         kquant_hmma_dev(ctx, t, y_dev, x_dev, S, I, O, ys))
         return 1;
 

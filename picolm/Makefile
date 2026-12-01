@@ -588,6 +588,11 @@ test-quant-matmul-gpu: tests/test_quant_matmul_gpu.cu backend_gpu_kernels-cuda.o
 	$(CC) -O2 -std=c11 -D_GNU_SOURCE -I. -c quant.c -o quant_ref_test.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_quant_matmul_gpu tests/test_quant_matmul_gpu.cu backend_gpu_kernels-cuda.o quant_ref_test.o -I.
 
+# GPU check: the IQ3_S GEMV and Volta tensor-core GEMM against quant.c.
+test-iq3s-gemm-gpu: tests/test_iq3s_gemm_gpu.cu backend_gpu_kernels-cuda.o quant.c quant.h
+	$(CC) -O2 -std=c11 -D_GNU_SOURCE -I. -c quant.c -o quant_ref_test.o
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_iq3s_gemm_gpu tests/test_iq3s_gemm_gpu.cu backend_gpu_kernels-cuda.o quant_ref_test.o -I.
+
 test-gemm-f16-gpu: tests/test_gemm_f16_gpu.cu backend_gpu_kernels-cuda.o quant.c quant.h
 	$(CC) -O2 -std=c11 -D_GNU_SOURCE -I. -c quant.c -o quant_ref_test.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_gemm_f16_gpu tests/test_gemm_f16_gpu.cu backend_gpu_kernels-cuda.o quant_ref_test.o -I.
