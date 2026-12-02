@@ -1564,11 +1564,19 @@ static int run_ppl(model_t *m, const int *tok, int n_tok, int n_ctx, int max_chu
         float *logits = NULL;
 #ifdef PICOLM_GPU
         const int gpu = getenv("PICOLM_GPU") && m->gpu.kv_active;
-        if (gpu) logits = model_forward_prefill_gpu(m, ct, first + 1, 0, NULL);
+        if (gpu && !getenv("TMP_PPL_DECODE_ONLY")) logits = model_forward_prefill_gpu(m, ct, first + 1, 0, NULL); /*TMPDBG*/
 #else
         const int gpu = 0;
 #endif
-        if (!logits) logits = model_forward_prefill(m, ct, first + 1, 0, NULL);
+        if (!logits && !getenv("TMP_PPL_DECODE_ONLY")) logits = model_forward_prefill(m, ct, first + 1, 0, NULL); /*TMPDBG*/
+        if (getenv("TMP_PPL_DECODE_ONLY")) { /*TMPDBG*/
+            logits = model_forward(m, ct[0], 0);
+            for (int j = 1; j <= first; j++) { logits = NULL;
+#ifdef PICOLM_GPU
+                if (gpu) logits = model_forward_gpu(m, ct[j], j);
+#endif
+                if (!logits) logits = model_forward(m, ct[j], j); }
+        } /*TMPDBG*/
         for (int j = first; j < n_ctx - 1; j++) {
             if (j > first) {
                 logits = NULL;
