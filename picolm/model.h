@@ -537,6 +537,7 @@ int glm5_prefill_max_tokens(void);
  * ubatches. Cosmetic divergence only; both report real token counts. See the
  * long comment in server.c's prefill_with_checkpoints(). */
 int picolm_prefill_ubatch(void);
+void picolm_prefill_ubatch_set_default(int n);
 
 typedef struct {
     const void *nextn_eh_proj;   /* [n_embd, 2*n_embd] */
