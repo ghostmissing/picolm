@@ -155,12 +155,17 @@ int glm5_prefill_max_tokens(void) {
     return cached;
 }
 
+/* Model-chosen default for picolm_prefill_ubatch() when PICOLM_UBATCH is not
+ * set; only effective before the first picolm_prefill_ubatch() call. */
+static int g_ubatch_default = PICOLM_PREFILL_UBATCH_DEFAULT;
+void picolm_prefill_ubatch_set_default(int n) { if (n > 0) g_ubatch_default = n; }
+
 int picolm_prefill_ubatch(void) {
     static int cached = 0;
     if (cached > 0) return cached;
     const char *ev = getenv("PICOLM_UBATCH");
     int n = ev ? atoi(ev) : 0;
-    if (n <= 0) n = PICOLM_PREFILL_UBATCH_DEFAULT;
+    if (n <= 0) n = g_ubatch_default;
     cached = n;
     return cached;
 }
@@ -2560,6 +2565,12 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                             int xb_stride = q_pipeline_dim;
                             if (ssm_conv_dim > xb_stride) xb_stride = ssm_conv_dim;
                             if (c->n_embd > xb_stride) xb_stride = c->n_embd;
+                            /* MoE on the GPU pipelines: the prefill streams every
+                             * layer's routed experts from host RAM once per ubatch,
+                             * so 2048-token ubatches move a quarter of the bytes per
+                             * token (Qwen3.6-35B-A3B on a V100: 230 -> 442 tok/s).
+                             * PICOLM_UBATCH still overrides. */
+                            if (c->has_moe) picolm_prefill_ubatch_set_default(2048);
                             int gpu_max_ubatch = picolm_prefill_ubatch();
                             if (gpu_max_ubatch > c->max_seq_len) gpu_max_ubatch = c->max_seq_len;
                             /* The SSM prefill also writes alpha/beta into the gate/up
