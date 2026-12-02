@@ -695,6 +695,13 @@ int picolm_gpu_moe_experts(int device, int NE, const int *count, const int *curs
                            const void *gate_w, const void *up_w, const void *down_w,
                            int qt_gate, int qt_up, int qt_down,
                            size_t gate_stride, size_t down_stride, float clamp_v, float *dwn);
+int picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *cursor, int pairs,
+                              int n, int K, int D, int FF, const float *x_dev, int x_stride,
+                              const int *src, const int *slot, const float *w,
+                              const void *gate_w, const void *up_w, const void *down_w,
+                              int qt_gate, int qt_up, int qt_down,
+                              size_t gate_stride, size_t down_stride);
+int picolm_gpu_moe_ffn_reduce(int device, float *out_dev, int out_stride, const float *sh_host);
 int picolm_gpu_rmsnorm_dev(float *out, const float *x, const float *weight,
                             int dim, float eps, int device);
 /* Host-side rmsnorm: takes host pointers, does H2D/D2H/sync. */
