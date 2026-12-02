@@ -2989,11 +2989,13 @@ int picolm_gpu_ssm_chunked_recurrence_dev(const float *conv_dev, const float *al
     int d=d_state, qk_dim=d_state*n_k_heads;
     gpu_device_ctx_t *ctx = find_ctx(device);
     if(!ctx||!select_ctx(ctx)) SSMCR_RET(0);
-    /* Restructured pipeline (backend_gpu_ssm_chunk2.cuh): opt in with PICOLM_SSM_CHUNK2=1 until it
-     * has been validated on the target GPU (tests/test_ssm_chunk2_gpu), then invert this check.
-     * Anything it cannot do (head size, scratch, launch config) is declined before the first
-     * launch, and the old pipeline below runs instead. */
-    if (getenv("PICOLM_SSM_CHUNK2") && cs == SSM2_CS &&
+    /* Restructured pipeline (backend_gpu_ssm_chunk2.cuh), on by default since
+     * tests/test_ssm_chunk2_gpu passes on a V100 (sm_70); PICOLM_SSM_CHUNK2=0 keeps the old
+     * pipeline below. Anything it cannot do (head size, scratch, launch config) is declined
+     * before the first launch, and the old pipeline runs instead. */
+    static int chunk2 = -1;
+    if (chunk2 < 0) { const char *e = getenv("PICOLM_SSM_CHUNK2"); chunk2 = !(e && atoi(e) == 0); }
+    if (chunk2 && cs == SSM2_CS &&
         ssm2_chunked_dev(ctx, conv_dev, alpha_dev, beta_dev, state_dev, xb2_dev, n_tokens, xb2_stride,
                          d_state, n_k_heads, n_v_heads, head_v_dim, repeat, device)) {
         picolm_gpu_prof_end(_ssmps);
