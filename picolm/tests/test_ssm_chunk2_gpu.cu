@@ -28,8 +28,11 @@ static float urand() { return (rnd() % 10001) / 10000.0f; }
 
 static int run(int T, float gate_lo, const char *name, int bench) {
     const int D = SSM2_D, n_k = 16, n_v = 48, repeat = n_v / n_k, qk_dim = n_k * D;
-    const int xb2_stride = n_v * D + 64;                 /* conv, gate and beta rows share this stride, as in the model */
-    const int conv_stride = xb2_stride > 2 * qk_dim + n_v * D ? xb2_stride : 2 * qk_dim + n_v * D;
+    /* conv, gate and beta rows share one stride, as in the model, where xb_stride covers
+     * the conv row (2*qk_dim + n_v*D); it was n_v*D + 64, shorter than a conv row, while
+     * the rows were filled at the conv width, so the kernels read misaligned rows. */
+    const int xb2_stride = 2 * qk_dim + n_v * D + 64;
+    const int conv_stride = xb2_stride;
     std::vector<float> conv((size_t)T * conv_stride, 0.f), alpha((size_t)T * conv_stride, 0.f), beta((size_t)T * conv_stride, 0.f);
     for (int t = 0; t < T; t++) {
         float *row = &conv[(size_t)t * conv_stride];
