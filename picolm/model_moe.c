@@ -191,15 +191,35 @@ static void moe_expert_worker(int i, void *vctx) {
 #define MOE_ROWS_MAX 17
 typedef struct {
     const block_q8_0 *qx; const float *qx_d;          /* x, Q8_0 */
+    const block_q8_K *xk;                             /* x, Q8_K (NULL: no K-quant path) */
     int dim, ffm, blk_gu, blk_dn;
     int ff[MOE_ROWS_MAX];
     const void *gate[MOE_ROWS_MAX], *up[MOE_ROWS_MAX], *down[MOE_ROWS_MAX];
     gguf_type_t tg[MOE_ROWS_MAX], tu[MOE_ROWS_MAX], td[MOE_ROWS_MAX];
     float *gu;                                        /* [slots][2][ffm]: gate, then up */
     const block_q8_0 *dq[MOE_ROWS_MAX];                /* down input per slot, Q8_0 */
+    const block_q8_K *dk[MOE_ROWS_MAX];                /* down input per slot, Q8_K */
     const float *dqd[MOE_ROWS_MAX];
     float *out;                                       /* [slots][dim] */
 } moe_rows_ctx;
+
+/* out[r0..r1) = rows r0..r1 of W . x. K-quant weights with a Q8_K x use the
+ * integer K-quant dots (~6x the throughput of the float vec_dot that
+ * matmul_q8_seq falls back to for them); anything else goes through
+ * matmul_q8_seq with the Q8_0 x. */
+static void moe_rows_dot(float *out, const void *W, gguf_type_t t, int n, int r0, int r1,
+                         const block_q8_K *xk, const block_q8_0 *qx, const float *qx_d) {
+    const size_t rb = gguf_type_row_size(t, n);
+    const uint8_t *w = (const uint8_t *)W + (size_t)r0 * rb;
+    if (xk && n % 256 == 0 && (t == GGUF_TYPE_Q4_K || t == GGUF_TYPE_Q5_K || t == GGUF_TYPE_Q6_K)) {
+        for (int r = r0; r < r1; r++, w += rb)
+            out[r] = t == GGUF_TYPE_Q4_K ? vec_dot_q4_K_q8_K(w, xk, n)
+                   : t == GGUF_TYPE_Q5_K ? vec_dot_q5_K_q8_K(w, xk, n)
+                   :                       vec_dot_q6_K_q8_K(w, xk, n);
+        return;
+    }
+    matmul_q8_seq(out + r0, qx, qx_d, w, n, r1 - r0, t);
+}
 
 static void moe_gu_task(int t, void *v) {
     const moe_rows_ctx *c = (const moe_rows_ctx *)v;
@@ -208,10 +228,8 @@ static void moe_gu_task(int t, void *v) {
     int r1 = r0 + c->blk_gu; if (r1 > c->ff[e]) r1 = c->ff[e];
     if (r0 >= r1) return;
     float *g = c->gu + (size_t)e * 2 * c->ffm, *u = g + c->ffm;
-    matmul_q8_seq(g + r0, c->qx, c->qx_d, (const uint8_t *)c->gate[e] + (size_t)r0 * gguf_type_row_size(c->tg[e], c->dim),
-                  c->dim, r1 - r0, c->tg[e]);
-    matmul_q8_seq(u + r0, c->qx, c->qx_d, (const uint8_t *)c->up[e] + (size_t)r0 * gguf_type_row_size(c->tu[e], c->dim),
-                  c->dim, r1 - r0, c->tu[e]);
+    moe_rows_dot(g, c->gate[e], c->tg[e], c->dim, r0, r1, c->xk, c->qx, c->qx_d);
+    moe_rows_dot(u, c->up[e], c->tu[e], c->dim, r0, r1, c->xk, c->qx, c->qx_d);
 }
 
 static void moe_dn_task(int t, void *v) {
@@ -219,9 +237,8 @@ static void moe_dn_task(int t, void *v) {
     const int per = (c->dim + c->blk_dn - 1) / c->blk_dn, e = t / per;
     const int r0 = (t % per) * c->blk_dn;
     int r1 = r0 + c->blk_dn; if (r1 > c->dim) r1 = c->dim;
-    matmul_q8_seq(c->out + (size_t)e * c->dim + r0, c->dq[e], c->dqd[e],
-                  (const uint8_t *)c->down[e] + (size_t)r0 * gguf_type_row_size(c->td[e], c->ff[e]),
-                  c->ff[e], r1 - r0, c->td[e]);
+    moe_rows_dot(c->out + (size_t)e * c->dim, c->down[e], c->td[e], c->ff[e], r0, r1,
+                 c->dk[e], c->dq[e], c->dqd[e]);
 }
 
 /* MoE forward pass: router + top-K expert selection + SwiGLU per expert + shared expert.
@@ -315,16 +332,22 @@ static void moe_forward_impl(model_t *m, run_state_t *s, const float *x, float *
         if (ne > MOE_ROWS_MAX) { fprintf(stderr, "moe_forward: %d experts per token not supported\n", n_used); return; }
         const int sff = has_sh ? c->n_ff_shexp : 0;
         const int ffm = n_ff > sff ? n_ff : sff;
-        static float *gu_buf, *out_buf; static uint8_t *dq_buf; static size_t gu_cap, out_cap, dq_cap;
+        static float *gu_buf, *out_buf; static uint8_t *dq_buf, *k_buf; static size_t gu_cap, out_cap, dq_cap, k_cap;
         const size_t dq_row = gguf_type_row_size(GGUF_TYPE_Q8_0, ffm), dq_slot = dq_row + (size_t)(ffm / 32 + 1) * sizeof(float);
         if (gu_cap < (size_t)ne * 2 * ffm) { free(gu_buf); gu_buf = (float *)malloc((size_t)ne * 2 * ffm * sizeof(float)); gu_cap = gu_buf ? (size_t)ne * 2 * ffm : 0; }
         if (out_cap < (size_t)ne * dim) { free(out_buf); out_buf = (float *)malloc((size_t)ne * dim * sizeof(float)); out_cap = out_buf ? (size_t)ne * dim : 0; }
         if (dq_cap < (size_t)ne * dq_slot) { free(dq_buf); dq_buf = (uint8_t *)malloc((size_t)ne * dq_slot); dq_cap = dq_buf ? (size_t)ne * dq_slot : 0; }
-        if (!gu_buf || !out_buf || !dq_buf) { fprintf(stderr, "OOM: moe_forward buffers\n"); return; }
+        const size_t xk_bytes = (size_t)(dim / 256) * sizeof(block_q8_K), dk_slot = (size_t)(ffm / 256 + 1) * sizeof(block_q8_K);
+        if (k_cap < xk_bytes + (size_t)ne * dk_slot) {
+            free(k_buf); k_buf = (uint8_t *)malloc(xk_bytes + (size_t)ne * dk_slot);
+            k_cap = k_buf ? xk_bytes + (size_t)ne * dk_slot : 0;
+        }
+        if (!gu_buf || !out_buf || !dq_buf || !k_buf) { fprintf(stderr, "OOM: moe_forward buffers\n"); return; }
 
         moe_rows_ctx rc;
         memset(&rc, 0, sizeof rc);
         rc.qx = s->shared_qx; rc.qx_d = s->shared_qx_d;
+        if (dim % 256 == 0) { quantize_row_q8_K(x, k_buf, dim); rc.xk = (const block_q8_K *)k_buf; }
         rc.dim = dim; rc.ffm = ffm; rc.blk_gu = 64; rc.blk_dn = 256;
         rc.gu = gu_buf; rc.out = out_buf;
         for (int e = 0; e < n_used; e++) {
@@ -351,6 +374,11 @@ static void moe_forward_impl(model_t *m, run_state_t *s, const float *x, float *
             quantize_row_q8_0(g, dq, rc.ff[e]);
             for (int b = 0; b < rc.ff[e] / 32; b++) dqd[b] = fp16_to_fp32(dq[b].d);
             rc.dq[e] = dq; rc.dqd[e] = dqd;
+            if (rc.ff[e] % 256 == 0) {
+                block_q8_K *dk = (block_q8_K *)(k_buf + xk_bytes + (size_t)e * dk_slot);
+                quantize_row_q8_K(g, dk, rc.ff[e]);
+                rc.dk[e] = dk;
+            }
         }
         tensor_parallel_for(ne * ((dim + rc.blk_dn - 1) / rc.blk_dn), moe_dn_task, &rc);
 
