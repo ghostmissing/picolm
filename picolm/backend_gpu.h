@@ -702,6 +702,7 @@ int picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *c
                               int qt_gate, int qt_up, int qt_down,
                               size_t gate_stride, size_t down_stride);
 int picolm_gpu_moe_ffn_reduce(int device, float *out_dev, int out_stride, const float *sh_host);
+int picolm_gpu_scale_add_dev(float *y, const float *x, float a, int n, int device);
 int picolm_gpu_rmsnorm_dev(float *out, const float *x, const float *weight,
                             int dim, float eps, int device);
 /* Host-side rmsnorm: takes host pointers, does H2D/D2H/sync. */
