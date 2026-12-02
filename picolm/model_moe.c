@@ -116,37 +116,13 @@ static void moe_expert_worker(int i, void *vctx) {
 
     /* Scale by expert weight */
 #ifdef PICOLM_AVX512
-    {
-        __m512 bw = _mm512_set1_ps(w_i);
-        int di = 0;
-        for (; di + 23 < dim; di += 16) {
-            __m512 v0 = _mm512_loadu_ps(out + di);
-            __m512 v1 = _mm512_loadu_ps(out + di + 8);
-            _mm512_storeu_ps(out + di, _mm512_mul_ps(bw, v0));
-            _mm512_storeu_ps(out + di + 8, _mm512_mul_ps(bw, v1));
-        }
-        for (; di + 15 < dim; di += 16) {
-            __m512 v = _mm512_loadu_ps(out + di);
-            _mm512_storeu_ps(out + di, _mm512_mul_ps(bw, v));
-        }
-        for (; di < dim; di++) out[di] *= w_i;
-    }
+    /* (Was 16-wide stores at offsets 0/8 per 16-step: overlapping, so 8 of
+     * every 16 values were scaled twice.) */
+    for (int d = 0; d < dim; d++) out[d] *= w_i;
 #elif defined(PICOLM_AVX2)
-    {
-        __m256 bw = _mm256_set1_ps(w_i);
-        int di = 0;
-        for (; di + 19 < dim; di += 16) {
-            __m256 v0 = _mm256_loadu_ps(out + di);
-            __m256 v1 = _mm256_loadu_ps(out + di + 4);
-            __m256 v2 = _mm256_loadu_ps(out + di + 8);
-            __m256 v3 = _mm256_loadu_ps(out + di + 12);
-            _mm256_storeu_ps(out + di, _mm256_mul_ps(bw, v0));
-            _mm256_storeu_ps(out + di + 4, _mm256_mul_ps(bw, v1));
-            _mm256_storeu_ps(out + di + 8, _mm256_mul_ps(bw, v2));
-            _mm256_storeu_ps(out + di + 12, _mm256_mul_ps(bw, v3));
-        }
-        for (; di < dim; di++) out[di] *= w_i;
-    }
+    /* (Was a 16-per-step loop of 8-wide stores at offsets 0/4/8/12, which
+     * scaled 4 of every 16 values twice.) */
+    for (int d = 0; d < dim; d++) out[d] *= w_i;
 #elif defined(PICOLM_AVX)
     {
         __m128 bw = _mm_set1_ps(w_i);
@@ -443,6 +419,17 @@ void moe_forward_batch(model_t *m, run_state_t *s,
         moe_forward(m, s, (const float *)x_batch, residual_batch, lw);
         return;
     }
+    /* The routing map keeps at most 256 tokens per expert (mm_id: assigned[256])
+     * and the shared-expert buffers hold 256 tokens, so larger batches (the CPU
+     * prefill's 512-token chunks) are done in slices; tokens past 256 on one
+     * expert used to get no expert output and sh_gate/sh_up overflowed. */
+    if (n_tokens > 256) {
+        for (int t0 = 0; t0 < n_tokens; t0 += 256) {
+            const int k = n_tokens - t0 < 256 ? n_tokens - t0 : 256;
+            moe_forward_batch(m, s, x_batch + (size_t)t0 * dim, residual_batch + (size_t)t0 * dim, k, lw);
+        }
+        return;
+    }
 
     int saved_threads = tensor_get_n_threads();
     /* Phase 1-2: routing and quantization are lightweight, keep single-threaded */
@@ -628,47 +615,14 @@ void moe_forward_batch(model_t *m, run_state_t *s,
                 float *expert_out = mm_down_out + (size_t)t * n_used * dim + (size_t)sl * dim;
 
 #ifdef PICOLM_AVX512
-                {
-                    __m512 bw = _mm512_set1_ps(w_i);
-                    int di = 0;
-                    for (; di + 23 < dim; di += 16) {
-                        __m512 v0 = _mm512_loadu_ps(out + di);
-                        __m512 v1 = _mm512_loadu_ps(expert_out + di);
-                        __m512 v2 = _mm512_loadu_ps(out + di + 8);
-                        __m512 v3 = _mm512_loadu_ps(expert_out + di + 8);
-                        _mm512_storeu_ps(out + di,
-                            _mm512_add_ps(v0, _mm512_mul_ps(bw, v1)));
-                        _mm512_storeu_ps(out + di + 8,
-                            _mm512_add_ps(v2, _mm512_mul_ps(bw, v3)));
-                    }
-                    for (; di < dim; di++)
-                        out[di] += w_i * expert_out[di];
-                }
+                /* (Was 16-wide stores at offsets 0/8 per 16-step: overlapping,
+                 * so w * expert was added twice to half the values.) */
+                for (int d = 0; d < dim; d++) out[d] += w_i * expert_out[d];
 #elif defined(PICOLM_AVX2)
-                {
-                    __m256 bw = _mm256_set1_ps(w_i);
-                    int di = 0;
-                    for (; di + 20 < dim; di += 16) {
-                        __m256 v0 = _mm256_loadu_ps(out + di);
-                        __m256 v1 = _mm256_loadu_ps(expert_out + di);
-                        __m256 v2 = _mm256_loadu_ps(out + di + 4);
-                        __m256 v3 = _mm256_loadu_ps(expert_out + di + 4);
-                        __m256 v4 = _mm256_loadu_ps(out + di + 8);
-                        __m256 v5 = _mm256_loadu_ps(expert_out + di + 8);
-                        __m256 v6 = _mm256_loadu_ps(out + di + 12);
-                        __m256 v7 = _mm256_loadu_ps(expert_out + di + 12);
-                        _mm256_storeu_ps(out + di,
-                            _mm256_add_ps(v0, _mm256_mul_ps(bw, v1)));
-                        _mm256_storeu_ps(out + di + 4,
-                            _mm256_add_ps(v2, _mm256_mul_ps(bw, v3)));
-                        _mm256_storeu_ps(out + di + 8,
-                            _mm256_add_ps(v4, _mm256_mul_ps(bw, v5)));
-                        _mm256_storeu_ps(out + di + 12,
-                            _mm256_add_ps(v6, _mm256_mul_ps(bw, v7)));
-                    }
-                    for (; di < dim; di++)
-                        out[di] += w_i * expert_out[di];
-                }
+                /* (Was a 16-per-step loop of 8-wide stores at offsets 0/4/8/12:
+                 * 4 of every 16 values got w * expert added twice, so every
+                 * batched MoE output -- the whole CPU prefill -- was wrong.) */
+                for (int d = 0; d < dim; d++) out[d] += w_i * expert_out[d];
 #elif defined(PICOLM_NEON)
                 {
                     float32x4_t bw = vdupq_n_f32(w_i);

@@ -1654,9 +1654,9 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
              * expert_counts[eid] = number of assigned tokens. */
             {
                 s->expert_assignments = (int *)p;
-                p += (size_t)c->n_expert * c->max_seq_len * sizeof(int);
+                p += (size_t)c->n_expert * c->max_seq_len;   /* p is a float *: one slot per int */
                 s->expert_counts = (int *)p;
-                p += (size_t)c->n_expert * sizeof(int);
+                p += (size_t)c->n_expert;
             }
         }
     }
