@@ -705,6 +705,7 @@ int picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *c
                               size_t next_gate_stride, size_t next_down_stride, int on_device);
 /* MoE with the routed experts resident in VRAM (model_core.c uploads them when they fit). */
 void *picolm_gpu_tensor_data(void *t);
+int picolm_gpu_device_has_hmma(int device);
 int picolm_gpu_moe_decode_dev(int device, void *gate_t, void *up_t, void *down_t, void *gi_t,
                               void *sh_gate_t, void *sh_up_t, void *sh_down_t,
                               const float *logits_dev, const float *x_dev, float *out_dev,

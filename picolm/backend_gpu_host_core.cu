@@ -1837,6 +1837,49 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
     int I = t->I, O = t->O;
     int ys = y_stride > 0 ? y_stride : O;
 
+    /* Volta prefill (has_hmma, S >= PICOLM_H16_MIN, default 128): the weights are
+     * dequantised to fp16 once per call, the activations converted to fp16, and one
+     * dense tensor-core GEMM (picolm_h16_gemm_volta) does the product. The fused
+     * kernels below decode every weight once per 128-token tile. Q4_K/Q5_K/Q6_K/
+     * Q8_0/IQ3_S; PICOLM_H16_GEMM=0 keeps the fused kernels. */
+    {
+        static int h16 = -1, h16_min = 128;
+        if (h16 < 0) {
+            const char *e = getenv("PICOLM_H16_GEMM"), *m = getenv("PICOLM_H16_MIN");
+            h16 = !(e && atoi(e) == 0);
+            if (m && atoi(m) > 0) h16_min = atoi(m);
+        }
+        if (h16 && ctx->has_hmma && S >= h16_min && picolm_h16_supported((int)t->qtype) && I % 256 == 0 &&
+            (x_stride <= 0 || x_stride >= I) && !picolm_gpu_force_f32()) {
+            static __half *wbuf[PICOLM_GPU_MAX_DEVICES], *xbuf[PICOLM_GPU_MAX_DEVICES];
+            static size_t wcap[PICOLM_GPU_MAX_DEVICES], xcap[PICOLM_GPU_MAX_DEVICES];
+            const int di = ctx->device >= 0 && ctx->device < PICOLM_GPU_MAX_DEVICES ? ctx->device : 0;
+            const size_t wn = (size_t)O * I, xn = (size_t)S * I + (size_t)2 * S + 64;   /* + per-row scales */
+            int ok = 1;
+            if (wcap[di] < wn) {
+                if (wbuf[di]) gpuFree(wbuf[di]);
+                wbuf[di] = NULL; wcap[di] = 0;
+                if (gpuMalloc((void **)&wbuf[di], wn * sizeof(__half)) == gpuSuccess) wcap[di] = wn;
+                else { (void)gpuGetLastError(); ok = 0; }
+            }
+            if (ok && xcap[di] < xn) {
+                if (xbuf[di]) gpuFree(xbuf[di]);
+                xbuf[di] = NULL; xcap[di] = 0;
+                if (gpuMalloc((void **)&xbuf[di], xn * sizeof(__half)) == gpuSuccess) xcap[di] = xn;
+                else { (void)gpuGetLastError(); ok = 0; }
+            }
+            if (ok) {
+                gpu_dispatch_print("matmul_h16_volta_dev");
+                float *xsc = (float *)(xbuf[di] + (((size_t)S * I + 63) & ~(size_t)63));
+                if (picolm_dequant_f16_launch(ctx->stream, wbuf[di], t->weights, (int)t->qtype, I, O, (int)t->row_bytes) &&
+                    picolm_f32_to_f16_launch(ctx->stream, xbuf[di], xsc, x_dev, S, I, x_stride) &&
+                    picolm_h16_gemm_launch(ctx->stream, y_dev, wbuf[di], xbuf[di], xsc, S, I, O, ys))
+                    return gpu_ok(gpuGetLastError(), "h16 gemm (dev)");
+                (void)gpuGetLastError();
+            }
+        }
+    }
+
     /* fp16 tensor-core GEMM with in-smem dequant (Q5_K / Q6_K / IQ6_K / IQ4_K / Q8_0)
      * for prefill batches. No Q8_0 activation quantisation and no per-sub-block
      * epilogue; see backend_gpu_gemm_f16.cuh. Opt in with PICOLM_F16_GEMM=1 until it
@@ -3602,6 +3645,12 @@ picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *curso
     g_moe_pend[di].dwn = ddwn; g_moe_pend[di].slot = dslot; g_moe_pend[di].w = dw; g_moe_pend[di].sh = dsh;
     g_moe_pend[di].n = n; g_moe_pend[di].K = K; g_moe_pend[di].D = D;
     return 1;
+}
+
+/* 1 when the device takes the Volta tensor-core paths (has_hmma). */
+extern "C" int picolm_gpu_device_has_hmma(int device) {
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    return ctx && ctx->has_hmma;
 }
 
 /* Device pointer of a resident tensor (the stacked MoE experts). */
