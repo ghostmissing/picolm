@@ -931,6 +931,7 @@ typedef struct {
 /* ri = 2 + layer * 9, max ri+6 for 64 layers = 577, so 580 is safe */
 #define MAX_REPACK_SLOTS  580
     void       *repack_buffers[MAX_REPACK_SLOTS]; /* per-layer repacked data + output norms */
+    float      *ssm_ab_f32[MAX_LAYERS][2];        /* ssm_alpha/beta dequantised to F32 for the GPU (owned) */
     int         repack_used[MAX_REPACK_SLOTS];    /* 1 if repacked, 0 if not */
 
     /* Weight pinning */

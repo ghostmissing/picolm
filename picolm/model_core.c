@@ -2317,6 +2317,23 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                     /* SSM F32 weights: conv1d [d_conv x conv_dim], ssm_a [dt_rank], ssm_dt [dt_rank],
                      * ssm_norm [head_v_dim], ssm_alpha [dim x dt_rank], ssm_beta [dim x dt_rank] */
                     {
+                        /* Quantised ssm_alpha/beta (JoyFox-Qwen3.6-35B-A3B ships Q4_K) become F32
+                         * first, for the GPU and the CPU alike (exact): the GPU's alpha/beta
+                         * vecdot is fast for F32 and walked a Q4_K row on one thread per head
+                         * (13 ms of a 21 ms decode token). 2 x dim x dt_rank floats per layer. */
+                        for (int ab = 0; ab < 2 && l < MAX_LAYERS; ab++) {
+                            const void **wp = ab ? &lw->ssm_beta : &lw->ssm_alpha;
+                            gguf_type_t *tp = ab ? &lw->type_ssm_beta : &lw->type_ssm_alpha;
+                            if (!*wp || *tp == GGUF_TYPE_F32 || m->ssm_ab_f32[l][ab]) continue;
+                            const size_t rb = gguf_type_row_size(*tp, c->n_embd);
+                            float *f = (float *)malloc((size_t)c->ssm_dt_rank * c->n_embd * sizeof(float));
+                            if (!f) continue;
+                            for (int r = 0; r < c->ssm_dt_rank; r++)
+                                dequantize_row((const uint8_t *)*wp + (size_t)r * rb, f + (size_t)r * c->n_embd, c->n_embd, *tp);
+                            m->ssm_ab_f32[l][ab] = f;
+                            *wp = f;
+                            *tp = GGUF_TYPE_F32;
+                        }
                         attempted++;
                         if (picolm_gpu_tensor_upload(&gl->ssm_conv1d,
                                 lw->ssm_conv1d, lw->type_ssm_conv1d, c->ssm_d_conv, conv_dim, device)) uploaded++;
@@ -4684,6 +4701,8 @@ void model_free(model_t *m) {
     }
     picolm_gpu_shutdown();
 #endif
+    for (int i = 0; i < MAX_LAYERS; i++)
+        for (int ab = 0; ab < 2; ab++) { free(m->ssm_ab_f32[i][ab]); m->ssm_ab_f32[i][ab] = NULL; }
     /* Free repacked weight buffers */
     for (int i = 0; i < MAX_LAYERS + 4; i++) {
         if (m->repack_buffers[i]) {
