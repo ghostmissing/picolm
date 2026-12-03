@@ -31,8 +31,9 @@ static void kv_encode(uint8_t *dst, const float *x, int D, int kvt) {
         }
     }
 }
+static int g_D = 128;   /* head_dim under test: 128 (static kernel) or 256 (template) */
 static int run(int start_pos, int n_tokens, int n_heads, int n_kv, int n_swa, int kvt) {
-    int D = 128, max_seq = start_pos + n_tokens + 64, layers = 1;
+    int D = g_D, max_seq = start_pos + n_tokens + 64, layers = 1;
     size_t head_stride = kv_row_bytes(kvt, D), pos_stride = (size_t)n_kv * head_stride;
     size_t kvn = (size_t)layers * max_seq * n_kv * D, kvb = (size_t)layers * max_seq * pos_stride;
     uint8_t *hk = (uint8_t *)malloc(kvb), *hv = (uint8_t *)malloc(kvb);
@@ -58,8 +59,15 @@ static int run(int start_pos, int n_tokens, int n_heads, int n_kv, int n_swa, in
     cudaMemcpy(o0, dy, qn * 4, cudaMemcpyDeviceToHost);
     cudaMemset(dy, 0xFF, qn * 4);
     cudaEventRecord(a);
-    picolm_gpu_attention_prefill_hmma_kernel<<<dim3(n_heads, (n_tokens + 63) / 64), 128>>>(
+    if (D == 128)
+        picolm_gpu_attention_prefill_hmma_kernel<<<dim3(n_heads, (n_tokens + 63) / 64), 128>>>(
         dy, dq, dk, dv, 0, start_pos, n_tokens, n_heads, n_kv, max_seq, pos_stride, head_stride, head_stride, n_swa, kvt);
+    else {
+        size_t sm = picolm_attn_hmma_smem(256);
+        cudaFuncSetAttribute((const void *)picolm_gpu_attention_prefill_hmma_kernel_t<256>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
+        picolm_gpu_attention_prefill_hmma_kernel_t<256><<<dim3(n_heads, (n_tokens + 63) / 64), 128, sm>>>(
+        dy, dq, dk, dv, 0, start_pos, n_tokens, n_heads, n_kv, max_seq, pos_stride, head_stride, head_stride, n_swa, kvt);
+    }
     cudaEventRecord(b); cudaEventSynchronize(b); cudaEventElapsedTime(&ms1, a, b);
     cudaMemcpy(o1, dy, qn * 4, cudaMemcpyDeviceToHost);
     cudaError_t err = cudaGetLastError();
@@ -90,6 +98,13 @@ int main(void) {
     for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 5, 32, 8, 0, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 27, 32, 8, 0, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(100, 2, 32, 8, 0, kvt);
+    /* head_dim 256 (Qwen3.5/3.6: 16 query heads on 2 KV heads) */
+    g_D = 256;
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 64, 4, 2, 0, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(37, 200, 16, 2, 0, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 1585, 16, 2, 0, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(2048, 27, 16, 2, 0, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(500, 129, 8, 8, 100, kvt);
     printf(f ? "FAILED\n" : "all ok\n");
     return f;
 }

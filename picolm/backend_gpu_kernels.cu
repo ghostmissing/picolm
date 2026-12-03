@@ -6949,6 +6949,162 @@ picolm_gpu_attention_prefill_hmma_kernel(
 #undef FAV_COL
 }
 
+/* The same for head_dim 256 (Qwen3.5/3.6 attention), dynamic shared memory. */
+template <int D>
+__global__ void __launch_bounds__(128)
+picolm_gpu_attention_prefill_hmma_kernel_t(
+        float *xb_out, const float *q_dev,
+        const uint16_t *kv_k, const uint16_t *kv_v,
+        int layer_ordinal, int start_pos, int n_tokens,
+        int n_heads, int n_kv_heads, int max_seq_len,
+        size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes,
+        int n_swa, int kv_type)
+{
+    /* dynamic shared memory: q_sh[FAV_TQ][D+4], k_sh[FAV_TK][D+4], vt_sh[D][FAV_LDV],
+     * p_sh[4][16][FAV_LDV] (72 KB at D = 256, over the static 48 KB limit) */
+    extern __shared__ __align__(16) __half fav_dyn[];
+    typedef __half rowq_t[D + 4];
+    typedef __half rowv_t[FAV_LDV];
+    rowq_t *q_sh = (rowq_t *)fav_dyn;
+    rowq_t *k_sh = q_sh + FAV_TQ;
+    rowv_t *vt_sh = (rowv_t *)(k_sh + FAV_TK);
+    rowv_t (*p_sh)[16] = (rowv_t (*)[16])(vt_sh + D);
+
+    int h = gpuBlockIdx_x, q0 = gpuBlockIdx_y * FAV_TQ;
+    int tid = gpuThreadIdx_x, lane = tid & 31, warp = tid >> 5;
+    int kv_h = h / (n_heads / n_kv_heads);
+    float scale = 1.0f / sqrtf((float)D);
+    size_t layer_base = (size_t)layer_ordinal * max_seq_len * (kv_pos_stride_bytes / 2);
+    const uint16_t *kbase = kv_k + layer_base + (size_t)kv_h * (kv_head_stride_bytes / 2);
+    const uint16_t *vbase = kv_v + layer_base + (size_t)kv_h * (kv_head_stride_v_bytes / 2);
+    size_t pos_stride = kv_pos_stride_bytes / 2;
+    size_t kbo = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes + (size_t)kv_h * kv_head_stride_bytes;
+    size_t vbo = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes + (size_t)kv_h * kv_head_stride_v_bytes;
+
+    int qp = (lane >> 2) & 3;
+    int r = (lane & 3) + 4 * (lane >> 4);                  /* A row / B col */
+    int arow = 8 * (qp & 1) + r;                           /* within the warp's 16 rows */
+    int drow[2];                                           /* rows of this lane's D */
+    for (int u = 0; u < 2; u++) drow[u] = 8 * (qp & 1) + (lane & 1) + 2 * u + 4 * (lane >> 4);
+    int dcol[4];                                           /* D columns within a 16-wide group */
+    for (int u = 0; u < 4; u++) dcol[u] = 8 * (qp >> 1) + (u & 1) + 2 * ((lane >> 1) & 1) + 4 * (u >> 1);
+#define FAV_COL(j) dcol[((j) & 1) | ((j) >> 2) << 1]
+
+    for (int i = tid; i < FAV_TQ * D; i += 128) {
+        int qi = i / D, d = i % D, q = q0 + qi;
+        float v = q < n_tokens ? q_dev[((size_t)q * n_heads + h) * D + d] : 0.0f;
+        q_sh[qi][d] = __float2half(v);
+    }
+
+    float o[D / 16][8], m[2], l[2];
+    for (int n = 0; n < D / 16; n++)
+        for (int j = 0; j < 8; j++) o[n][j] = 0.0f;
+    for (int u = 0; u < 2; u++) { m[u] = -INFINITY; l[u] = 0.0f; }
+    int qpos[2];
+    for (int u = 0; u < 2; u++) qpos[u] = start_pos + q0 + warp * 16 + drow[u];
+
+    int kv_end = min(start_pos + n_tokens, start_pos + q0 + FAV_TQ);
+    int kv_begin = n_swa > 0 ? max(0, start_pos + q0 - n_swa + 1) / FAV_TK * FAV_TK : 0;
+    for (int t0 = kv_begin; t0 < kv_end; t0 += FAV_TK) {
+        gpuSyncthreads();   /* previous tile's k_sh/vt_sh reads are done */
+        for (int i = tid; i < FAV_TK * D / 8; i += 128) {
+            int t = i / (D / 8), d = (i % (D / 8)) * 8;
+            uint4 kq = make_uint4(0, 0, 0, 0), vq = kq;
+            if (t0 + t < kv_end && kv_type == 0) {
+                kq = *(const uint4 *)(kbase + (size_t)(t0 + t) * pos_stride + d);
+                vq = *(const uint4 *)(vbase + (size_t)(t0 + t) * pos_stride + d);
+            } else if (t0 + t < kv_end) {   /* Q8_0 / Q4_0 */
+                size_t ko = kbo + (size_t)(t0 + t) * kv_pos_stride_bytes, vo = vbo + (size_t)(t0 + t) * kv_pos_stride_bytes;
+                __half *kh = (__half *)&kq, *vh = (__half *)&vq;
+                for (int e = 0; e < 8; e++) {
+                    kh[e] = __float2half(kv_row_dequant((const uint8_t *)kv_k, ko, kv_type, d + e));
+                    vh[e] = __float2half(kv_row_dequant((const uint8_t *)kv_v, vo, kv_type, d + e));
+                }
+            }
+            *(uint2 *)&k_sh[t][d] = make_uint2(kq.x, kq.y);
+            *(uint2 *)&k_sh[t][d + 4] = make_uint2(kq.z, kq.w);
+            const __half *vh = (const __half *)&vq;
+            for (int e = 0; e < 8; e++) vt_sh[d + e][t] = vh[e];
+        }
+        gpuSyncthreads();
+
+        /* S = Q K^T for this warp's 16 queries x 32 keys. */
+        float s[FAV_TK / 16][8];
+        for (int n = 0; n < FAV_TK / 16; n++)
+            for (int j = 0; j < 8; j++) s[n][j] = 0.0f;
+#pragma unroll 8
+        for (int k = 0; k < D; k += 4) {
+            uint2 a = *(const uint2 *)&q_sh[warp * 16 + arow][k];
+            for (int n = 0; n < FAV_TK / 16; n++)
+                fav_mma(s[n], a, *(const uint2 *)&k_sh[16 * n + 8 * (qp >> 1) + r][k]);
+        }
+
+        /* Scale, mask, row max. A row is spread over the 4 lanes that
+         * differ in lane bits 1 and 3. */
+        float mt[2] = {-INFINITY, -INFINITY};
+        for (int n = 0; n < FAV_TK / 16; n++)
+            for (int j = 0; j < 8; j++) {
+                int u = (j >> 1) & 1, key = t0 + 16 * n + FAV_COL(j);
+                float v = s[n][j] * scale;
+                if (key > qpos[u] || key >= kv_end || (n_swa > 0 && key < qpos[u] - n_swa + 1)) v = -INFINITY;
+                s[n][j] = v;
+                mt[u] = fmaxf(mt[u], v);
+            }
+        float alpha[2], mn[2], ls[2] = {0.0f, 0.0f};
+        for (int u = 0; u < 2; u++) {
+            mt[u] = fmaxf(mt[u], gpuShflXorSync(0xFFFFFFFFu, mt[u], 2));
+            mt[u] = fmaxf(mt[u], gpuShflXorSync(0xFFFFFFFFu, mt[u], 8));
+            mn[u] = fmaxf(m[u], mt[u]);
+            alpha[u] = mn[u] == -INFINITY ? 0.0f : expf(m[u] - mn[u]);
+            m[u] = mn[u];
+        }
+        /* P = exp(S - max) as fp16 into this warp's p_sh, for the A operand. */
+        for (int n = 0; n < FAV_TK / 16; n++)
+            for (int j = 0; j < 8; j++) {
+                int u = (j >> 1) & 1;
+                float p = mn[u] == -INFINITY ? 0.0f : expf(s[n][j] - mn[u]);
+                ls[u] += p;
+                p_sh[warp][drow[u]][16 * n + FAV_COL(j)] = __float2half(p);
+            }
+        for (int u = 0; u < 2; u++) {
+            ls[u] += gpuShflXorSync(0xFFFFFFFFu, ls[u], 2);
+            ls[u] += gpuShflXorSync(0xFFFFFFFFu, ls[u], 8);
+            l[u] = l[u] * alpha[u] + ls[u];
+        }
+        for (int n = 0; n < D / 16; n++)
+            for (int j = 0; j < 8; j++) o[n][j] *= alpha[(j >> 1) & 1];
+        gpuSyncwarp();
+
+        /* O += P V. */
+#pragma unroll
+        for (int k = 0; k < FAV_TK; k += 4) {
+            uint2 a = *(const uint2 *)&p_sh[warp][arow][k];
+            for (int n = 0; n < D / 16; n++)
+                fav_mma(o[n], a, *(const uint2 *)&vt_sh[16 * n + 8 * (qp >> 1) + r][k]);
+        }
+        gpuSyncwarp();   /* p_sh is rewritten next tile */
+    }
+
+    for (int u = 0; u < 2; u++) {
+        int q = q0 + warp * 16 + drow[u];
+        if (q >= n_tokens) continue;
+        float inv = l[u] > 0.0f ? 1.0f / l[u] : 0.0f;
+        float *out = xb_out + ((size_t)q * n_heads + h) * D;
+        for (int n = 0; n < D / 16; n++)
+            for (int j = 0; j < 8; j++)
+                if (((j >> 1) & 1) == u) out[16 * n + FAV_COL(j)] = o[n][j] * inv;
+    }
+#undef FAV_COL
+}
+template __global__ void picolm_gpu_attention_prefill_hmma_kernel_t<256>(
+        float *, const float *, const uint16_t *, const uint16_t *, int, int, int, int, int, int,
+        size_t, size_t, size_t, int, int);
+
+/* Shared memory of picolm_gpu_attention_prefill_hmma_kernel_t<D>. */
+extern "C" size_t picolm_attn_hmma_smem(int D) {
+    return ((size_t)(FAV_TQ + FAV_TK) * (D + 4) + (size_t)D * FAV_LDV + 4 * 16 * FAV_LDV) * sizeof(__half);
+}
+
 /* ---- Broadcast lane 0's value to every lane in a `width`-wide subgroup.
  * Used below to replace the old kernel's "thread 0 decides -> shared
  * scalar -> syncthreads -> everyone reads" pattern with a register-only

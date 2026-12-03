@@ -364,6 +364,12 @@ __global__ void picolm_gpu_attention_prefill_hmma_kernel(
     float *xb_out, const float *q_dev, const uint16_t *kv_k, const uint16_t *kv_v,
     int layer_ordinal, int start_pos, int n_tokens, int n_heads, int n_kv_heads, int max_seq_len,
     size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int n_swa, int kv_type);
+template <int D>
+__global__ void picolm_gpu_attention_prefill_hmma_kernel_t(
+    float *xb_out, const float *q_dev, const uint16_t *kv_k, const uint16_t *kv_v,
+    int layer_ordinal, int start_pos, int n_tokens, int n_heads, int n_kv_heads, int max_seq_len,
+    size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int n_swa, int kv_type);
+extern "C" size_t picolm_attn_hmma_smem(int D);
 __global__ void picolm_gpu_attention_prefill_warpgrp_kernel( float *xb_out,  const float *q_dev,  const uint16_t *kv_k,  const uint16_t *kv_v,  int layer_ordinal, int start_pos, int n_tokens, int n_heads, int n_kv_heads, int head_dim, int max_seq_len, size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int tile_q, int n_swa, int kv_type);
 
 /* dot2 variant: same signature, only defined when FAST_FP16_AVAILABLE
