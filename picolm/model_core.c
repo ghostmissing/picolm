@@ -2574,7 +2574,11 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                              * so 2048-token ubatches move a quarter of the bytes per
                              * token (Qwen3.6-35B-A3B on a V100: 230 -> 442 tok/s).
                              * PICOLM_UBATCH still overrides. */
-                            if (c->has_moe) picolm_prefill_ubatch_set_default(2048);
+                            /* MoE: the experts are streamed once per ubatch. Volta: the
+                             * prefill GEMMs dequantise each weight to fp16 once per
+                             * ubatch (picolm_h16_gemm_volta), so dense models gain too
+                             * (Qwen3.6-27B 1585 tokens: 473 -> 527 tok/s). */
+                            if (c->has_moe || picolm_gpu_device_has_hmma(device)) picolm_prefill_ubatch_set_default(2048);
                             int gpu_max_ubatch = picolm_prefill_ubatch();
                             if (gpu_max_ubatch > c->max_seq_len) gpu_max_ubatch = c->max_seq_len;
                             /* The SSM prefill also writes alpha/beta into the gate/up
