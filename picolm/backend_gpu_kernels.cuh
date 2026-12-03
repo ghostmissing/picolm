@@ -127,6 +127,12 @@ __global__ void picolm_q2_K_gemv(float *y, const int8_t *xq, const float *xd, co
 __global__ void picolm_iq6_K_gemv(float *y, const int8_t *xq, const float *xd, const int16_t *xbsums, const void *weights, int I, int O, int row_bytes, int y_stride);
 /* Q4_K / Q5_K / Q6_K (which 4/5/6) x Q8_K GEMV for decode, one warp per row
  * (or 2/4 per row, chosen from the shape). Returns 0 for any other which. */
+int picolm_kquant_gemv_moe_launch(int which, gpuStream_t stream, float *y, const int8_t *xq, const float *xd,
+                                  const void *weights, int I, int O, int row_bytes, const int *ids, int K,
+                                  int x_shared);
+__global__ void picolm_moe_topk_kernel(const float *logits, int NE, int K, const float *x, const float *gi, int D,
+                                       int *ids, float *w, float *sg);
+__global__ void picolm_moe_combine_kernel(float *out, const float *dn, const float *w, const float *sg, int K, int D);
 int picolm_kquant_gemv_w_launch(int which, gpuStream_t stream, float *y,
                                 const int8_t *xq, const float *xd, const void *weights,
                                 int I, int O, int row_bytes);

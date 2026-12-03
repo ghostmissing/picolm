@@ -702,7 +702,12 @@ int picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *c
                               int qt_gate, int qt_up, int qt_down,
                               size_t gate_stride, size_t down_stride,
                               const void *next_gate, const void *next_up, const void *next_down,
-                              size_t next_gate_stride, size_t next_down_stride);
+                              size_t next_gate_stride, size_t next_down_stride, int on_device);
+/* MoE with the routed experts resident in VRAM (model_core.c uploads them when they fit). */
+void *picolm_gpu_tensor_data(void *t);
+int picolm_gpu_moe_decode_dev(int device, void *gate_t, void *up_t, void *down_t, void *gi_t,
+                              const float *logits_dev, const float *x_dev, float *out_dev,
+                              int NE, int K, int D, int FF);
 int picolm_gpu_moe_ffn_reduce(int device, float *out_dev, int out_stride, const float *sh_host);
 int picolm_gpu_moe_ffn_reduce_dev(int device, float *out_dev, int out_stride, const float *sh_dev, const float *gv_dev);
 int picolm_gpu_scale_add_dev(float *y, const float *x, float a, int n, int device);

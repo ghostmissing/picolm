@@ -2934,17 +2934,20 @@ static int moe_batch_gpu(model_t *m, const layer_weights_t *lw, const float *x, 
         if (L + 1 < c->n_layers - c->n_mtp_layers) {
             const layer_weights_t *nl = lw + 1;
             const size_t gs_ = (size_t)FF * gguf_type_row_size(nl->type_ffn_gate_exps, D);
-            if (nl->ffn_gate_exps && nl->ffn_up_exps && nl->ffn_down_exps &&
+            if (nl->ffn_gate_exps && nl->ffn_up_exps && nl->ffn_down_exps && !m->gpu.layers[L + 1].exp_gate &&
                 (size_t)FF * gguf_type_row_size(nl->type_ffn_up_exps, D) == gs_) {
                 ng = nl->ffn_gate_exps; nu = nl->ffn_up_exps; nd = nl->ffn_down_exps;
                 ngs = gs_; nds = (size_t)D * gguf_type_row_size(nl->type_ffn_down_exps, FF);
             }
         }
     }
-    if (!picolm_gpu_moe_ffn_routed(dev, NE, cnt, cur, (int)pairs, n, K, D, FF, in_dev, stride,
-                                   src, slot, wt, lw->ffn_gate_exps, lw->ffn_up_exps, lw->ffn_down_exps,
+    const int vram = gl->exp_gate && gl->exp_up && gl->exp_down;   /* experts resident in VRAM */
+    if (!picolm_gpu_moe_ffn_routed(dev, NE, cnt, cur, (int)pairs, n, K, D, FF, in_dev, stride, src, slot, wt,
+                                   vram ? picolm_gpu_tensor_data(gl->exp_gate) : lw->ffn_gate_exps,
+                                   vram ? picolm_gpu_tensor_data(gl->exp_up) : lw->ffn_up_exps,
+                                   vram ? picolm_gpu_tensor_data(gl->exp_down) : lw->ffn_down_exps,
                                    (int)lw->type_ffn_gate_exps, (int)lw->type_ffn_up_exps,
-                                   (int)lw->type_ffn_down_exps, gate_stride, down_stride, ng, nu, nd, ngs, nds))
+                                   (int)lw->type_ffn_down_exps, gate_stride, down_stride, ng, nu, nd, ngs, nds, vram))
         return 0;
 
     if (!x) {   /* shared expert on the GPU, then one reduce with its sigmoid gate */
@@ -3052,6 +3055,19 @@ static int gpu_moe_decode(model_t *m, const layer_weights_t *lw, const gpu_layer
     float *gate = picolm_gpu_pipe_gate(dev), *up = picolm_gpu_pipe_up(dev);
     if (!gate || !up) return 0;
     if (!picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->moe_router, d_lg, in_dev, 1, dev, 0, 0)) return 0;
+    if (gl->exp_gate && gl->exp_up && gl->exp_down && (!lw->ffn_gate_inp_shexp || gl->shexp_gate_inp)) {
+        /* experts resident in VRAM: the whole MoE on the device, no host round trip */
+        if (!picolm_gpu_matmul_dev_gu((picolm_gpu_tensor_t *)gl->shexp_gate, (picolm_gpu_tensor_t *)gl->shexp_up,
+                                      gate, up, in_dev, 1, dev, 0, 0)) {
+            if (!picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_gate, gate, in_dev, 1, dev, 0, 0) ||
+                !picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_up, up, in_dev, 1, dev, 0, 0)) return 0;
+        }
+        return picolm_gpu_silu_mul_dev(gate, up, SFF, dev) &&
+               picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_down, out_dev, gate, 1, dev, 0, 0) &&
+               picolm_gpu_moe_decode_dev(dev, gl->exp_gate, gl->exp_up, gl->exp_down,
+                                         gl->shexp_gate_inp,
+                                         d_lg, in_dev, out_dev, NE, c->n_expert_used, D, c->n_ff_exp);
+    }
     picolm_gpu_sync(dev);   /* the D2H below runs on the default stream */
     if (!picolm_gpu_memcpy(hx, in_dev, (size_t)D * sizeof(float), -1, dev) ||
         !picolm_gpu_memcpy(hl, d_lg, (size_t)NE * sizeof(float), -1, dev)) return 0;
