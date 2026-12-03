@@ -128,11 +128,15 @@ __global__ void picolm_iq6_K_gemv(float *y, const int8_t *xq, const float *xd, c
 /* Q4_K / Q5_K / Q6_K (which 4/5/6) x Q8_K GEMV for decode, one warp per row
  * (or 2/4 per row, chosen from the shape). Returns 0 for any other which. */
 int picolm_kquant_gemv_moe_launch(int which, gpuStream_t stream, float *y, const int8_t *xq, const float *xd,
-                                  const void *weights, int I, int O, int row_bytes, const int *ids, int K,
-                                  int x_shared);
+                                  const void *const *wtab, int I, int O, int row_bytes, int K, int x_shared);
+template <int NV>
 __global__ void picolm_moe_topk_kernel(const float *logits, int NE, int K, const float *x, const float *gi, int D,
-                                       int *ids, float *w, float *sg);
-__global__ void picolm_moe_combine_kernel(float *out, const float *dn, const float *w, const float *sg, int K, int D);
+                       int *ids, float *w, float *sg,
+                       const uint8_t *bg, const uint8_t *bu, const uint8_t *bd, size_t gs, size_t ds,
+                       const void *shg, const void *shu, const void *shd, const void **tab_gu, const void **tab_d);
+__global__ void picolm_f32_gemv_block(float *y, const float *x, const float *w, int I, int O, const int *row_map);
+__global__ void picolm_moe_combine_kernel(float *out, const float *dn, const float *w, const float *sg, int K, int D,
+                                          int sh_in_dn);
 int picolm_kquant_gemv_w_launch(int which, gpuStream_t stream, float *y,
                                 const int8_t *xq, const float *xd, const void *weights,
                                 int I, int O, int row_bytes);
@@ -453,7 +457,7 @@ int picolm_gpu_gemm_f16_launch(gpuStream_t stream, int fmt, float *y, const floa
 
 __global__ void picolm_ssm_vecdot_kernel(float *out, const float *x, const void *weights, gguf_type_t qtype, int dim, int n_v_heads, int row_bytes, const int *head_map);
 
-#define VEC_WARP_HEADS 4
+#define VEC_WARP_HEADS 1   /* was 4: 8 blocks for 32 heads; each warp computes the same either way */
 
 /* Warp-per-head variant of the above. Same result to within summation order;
  * launch with VEC_WARP_HEADS warps (128 threads) per block and grid =
