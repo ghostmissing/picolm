@@ -700,8 +700,11 @@ int picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *c
                               const int *src, const int *slot, const float *w,
                               const void *gate_w, const void *up_w, const void *down_w,
                               int qt_gate, int qt_up, int qt_down,
-                              size_t gate_stride, size_t down_stride);
+                              size_t gate_stride, size_t down_stride,
+                              const void *next_gate, const void *next_up, const void *next_down,
+                              size_t next_gate_stride, size_t next_down_stride);
 int picolm_gpu_moe_ffn_reduce(int device, float *out_dev, int out_stride, const float *sh_host);
+int picolm_gpu_moe_ffn_reduce_dev(int device, float *out_dev, int out_stride, const float *sh_dev, const float *gv_dev);
 int picolm_gpu_scale_add_dev(float *y, const float *x, float a, int n, int device);
 int picolm_gpu_rmsnorm_dev(float *out, const float *x, const float *weight,
                             int dim, float eps, int device);
