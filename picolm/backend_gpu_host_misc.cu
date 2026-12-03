@@ -449,7 +449,10 @@ picolm_gpu_kv_pack_store_kernel(uint16_t *dst_row, const float *src, int n) {
  */
 __global__ void
 picolm_gpu_kv_quant_store_kernel(uint8_t *dst_row, const float *src,
-                                  int n_values, int kv_type) {
+                                  int n_values, int kv_type, size_t dst_stride, size_t src_stride) {
+    /* blockIdx.y: the position, rows dst_stride bytes / src_stride floats apart */
+    dst_row += (size_t)gpuBlockIdx_y * dst_stride;
+    src += (size_t)gpuBlockIdx_y * src_stride;
     /* Assign exactly one 32-value block to each warp. No shared memory and no
      * block-wide barriers: the absmax is exchanged with an XOR butterfly over
      * the warp, and there is no way for a partial warp to reach a barrier the
@@ -681,13 +684,11 @@ picolm_gpu_kv_store_dev_batched_strided(int is_k, int layer_ordinal, int start_p
         if ((kv_dim % 32) != 0) return 0;   /* host gate should prevent this */
         int n_threads = 128;                 /* 4 warps = 4 blocks per launch */
         int groups = kv_dim / 32;
-        int n_blocks = (groups + 3) / 4;
-        for (int t = 0; t < n_positions; t++) {
-            const float *src_pos = src_dev + (size_t)t * (src_stride > 0 ? src_stride : kv_dim);
-            uint8_t *dst_pos = dst_row + (size_t)t * row_bytes;
-            picolm_gpu_kv_quant_store_kernel<<<n_blocks, n_threads, 0, ctx->stream>>>(
-                dst_pos, src_pos, kv_dim, kv_type);
-        }
+        /* all positions in one launch (blockIdx.y): one launch per position
+         * was 1.2M launches for a 15K-token prompt on a 40-layer model */
+        dim3 grid((unsigned)((groups + 3) / 4), (unsigned)n_positions);
+        picolm_gpu_kv_quant_store_kernel<<<grid, n_threads, 0, ctx->stream>>>(
+            dst_row, src_dev, kv_dim, kv_type, row_bytes, (size_t)(src_stride > 0 ? src_stride : kv_dim));
         if (!gpu_ok(gpuGetLastError(), "kv quant store batched (dev)")) return 0;
         return 1;
     }
