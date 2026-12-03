@@ -6745,6 +6745,141 @@ picolm_gpu_attention_decode_warp_kernel(
     }
 }
 
+/* ---- Decode attention, key tiles (F16 KV) ----
+ *
+ * The warp-per-key kernel above spends each key on G warp-wide score
+ * reductions, G exps and a branchy softmax update: ~260 GB/s of KV on a V100
+ * at 15K keys (235 us per layer for Cydonia-24B, against ~77 to read it).
+ * Here a warp takes 32 keys at a time and lane j scores key j against all G
+ * query heads (Q pre-scaled in shared memory, broadcast reads, the K row
+ * through 16-byte loads): no reduction per key. The softmax is per tile
+ * (two warp reductions per head per 32 keys), the probabilities go through
+ * shared memory, and P.V walks the tile's V rows with coalesced loads, lane l
+ * owning DPL dimensions as in the warp kernel. Same partial format, so the
+ * merge kernel finishes it unchanged. */
+template <int G, int DPL>
+__global__ void __launch_bounds__(128)
+picolm_gpu_attention_decode_tile_kernel(
+        float *partial_max, float *partial_sum, float *partial_acc,
+        const float *q_dev,
+        const uint16_t *kv_k, const uint16_t *kv_v,
+        int layer_ordinal, int pos,
+        int n_heads, int n_kv_heads, int max_seq_len,
+        size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes,
+        int n_splits, int chunk_size, int n_swa)
+{
+    const int head_dim = 32 * DPL;
+    __shared__ __align__(16) float qs[G][32 * DPL];
+    __shared__ float ps[4][32][G];
+    __shared__ float wm[4][G], wl[4][G];
+    __shared__ float wacc[4][G * 32 * DPL];
+
+    const int kv_h = gpuBlockIdx_x, split = gpuBlockIdx_y;
+    const int tid = gpuThreadIdx_x, lane = tid & 31, warp = tid >> 5;
+    const int kv_mul = n_heads / n_kv_heads, first_qh = kv_h * kv_mul;
+    const int d0 = lane * DPL;
+    int t0 = split * chunk_size;
+    const int t1 = min(t0 + chunk_size, pos + 1);
+    if (n_swa > 0) t0 = max(t0, pos - n_swa + 1);
+
+    const size_t pos_stride = kv_pos_stride_bytes / 2;
+    const size_t layer_base = (size_t)layer_ordinal * max_seq_len * pos_stride;
+    const __half *kb = (const __half *)kv_k + layer_base + (size_t)kv_h * (kv_head_stride_bytes / 2);
+    const __half *vb = (const __half *)kv_v + layer_base + (size_t)kv_h * (kv_head_stride_v_bytes / 2) + d0;
+
+    const float scale = 1.0f / sqrtf((float)head_dim);
+    for (int e = tid; e < G * head_dim; e += 128) {
+        const int g = e / head_dim, d = e % head_dim;
+        qs[g][d] = g < kv_mul ? q_dev[(size_t)(first_qh + g) * head_dim + d] * scale : 0.0f;
+    }
+    gpuSyncthreads();
+
+    float acc[G][DPL], m[G], l[G];
+#pragma unroll
+    for (int g = 0; g < G; g++) {
+        m[g] = -1e30f; l[g] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < DPL; i++) acc[g][i] = 0.0f;
+    }
+
+    for (int tb = t0 + 32 * warp; tb < t1; tb += 128) {
+        const int t = tb + lane, nv = min(32, t1 - tb);
+        float sc[G];
+#pragma unroll
+        for (int g = 0; g < G; g++) sc[g] = 0.0f;
+        if (t < t1) {
+            const uint4 *kr = (const uint4 *)(kb + (size_t)t * pos_stride);
+#pragma unroll 4
+            for (int c = 0; c < head_dim / 8; c++) {
+                const uint4 raw = kr[c];
+                const __half2 *h2 = (const __half2 *)&raw;
+                float kf[8];
+#pragma unroll
+                for (int e = 0; e < 4; e++) { const float2 f = __half22float2(h2[e]); kf[2 * e] = f.x; kf[2 * e + 1] = f.y; }
+#pragma unroll
+                for (int g = 0; g < G; g++) {
+                    if (g >= kv_mul) break;
+                    const float4 qa = *(const float4 *)&qs[g][8 * c], qb = *(const float4 *)&qs[g][8 * c + 4];
+                    sc[g] = fmaf(qa.x, kf[0], fmaf(qa.y, kf[1], fmaf(qa.z, kf[2], fmaf(qa.w, kf[3], sc[g]))));
+                    sc[g] = fmaf(qb.x, kf[4], fmaf(qb.y, kf[5], fmaf(qb.z, kf[6], fmaf(qb.w, kf[7], sc[g]))));
+                }
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+            if (g >= kv_mul) break;
+            float mt = t < t1 ? sc[g] : -1e30f;
+            for (int off = 16; off > 0; off >>= 1) mt = fmaxf(mt, gpuShflXorSync(0xFFFFFFFFu, mt, off));
+            const float mn = fmaxf(m[g], mt), alpha = expf(m[g] - mn);
+            const float p = t < t1 ? expf(sc[g] - mn) : 0.0f;
+            float ls = p;
+            for (int off = 16; off > 0; off >>= 1) ls += gpuShflXorSync(0xFFFFFFFFu, ls, off);
+            l[g] = l[g] * alpha + ls;
+            m[g] = mn;
+#pragma unroll
+            for (int i = 0; i < DPL; i++) acc[g][i] *= alpha;
+            ps[warp][lane][g] = p;
+        }
+        gpuSyncwarp();
+#pragma unroll 4
+        for (int j = 0; j < nv; j++) {
+            float v[DPL];
+            adw_load<DPL>(v, vb + (size_t)(tb + j) * pos_stride);
+#pragma unroll
+            for (int g = 0; g < G; g++) {
+                if (g >= kv_mul) break;
+                const float pj = ps[warp][j][g];
+#pragma unroll
+                for (int i = 0; i < DPL; i++) acc[g][i] = fmaf(pj, v[i], acc[g][i]);
+            }
+        }
+        gpuSyncwarp();   /* ps is rewritten next tile */
+    }
+
+    /* Combine the 4 warps into this split's partial (as the warp kernel). */
+#pragma unroll
+    for (int g = 0; g < G; g++) {
+        if (g >= kv_mul) break;
+        if (lane == 0) { wm[warp][g] = m[g]; wl[warp][g] = l[g]; }
+#pragma unroll
+        for (int i = 0; i < DPL; i++) wacc[warp][g * head_dim + d0 + i] = acc[g][i];
+    }
+    gpuSyncthreads();
+    const int idx_base = (kv_h * n_splits + split) * kv_mul;
+    for (int e = tid; e < kv_mul * head_dim; e += 128) {
+        const int g = e / head_dim;
+        const float mx = fmaxf(fmaxf(wm[0][g], wm[1][g]), fmaxf(wm[2][g], wm[3][g]));
+        float a = 0.0f, sm = 0.0f;
+        for (int w = 0; w < 4; w++) {
+            const float f = expf(wm[w][g] - mx);
+            a += f * wacc[w][e];
+            sm += f * wl[w][g];
+        }
+        partial_acc[(size_t)idx_base * head_dim + e] = a;
+        if (e % head_dim == 0) { partial_max[idx_base + g] = mx; partial_sum[idx_base + g] = sm; }
+    }
+}
+
 /* Launch the instance for (kv_mul, head_dim); 0 if there is none. */
 int picolm_gpu_attention_decode_warp_launch(dim3 grid, gpuStream_t stream,
         float *partial_max, float *partial_sum, float *partial_acc, const float *q_dev,
@@ -6754,6 +6889,26 @@ int picolm_gpu_attention_decode_warp_launch(dim3 grid, gpuStream_t stream,
         int n_splits, int chunk_size, int n_swa, int kv_type) {
     int kv_mul = n_heads / n_kv_heads;
     int g = kv_mul <= 1 ? 1 : kv_mul <= 2 ? 2 : kv_mul <= 4 ? 4 : kv_mul <= 8 ? 8 : 0;
+    /* F16 KV with at least 64 keys per split: the key-tile kernel (fewer keys
+     * leave its 32-key tiles mostly empty; PICOLM_ATTN_DECODE_TILE=0: always
+     * the warp kernel) */
+    static int tile = -1;
+    if (tile < 0) { const char *e = getenv("PICOLM_ATTN_DECODE_TILE"); tile = !(e && atoi(e) == 0); }
+    if (tile && kv_type == 0 && chunk_size >= 64) {
+#define ADT_CASE(G, D) \
+        if (g == G && head_dim == 32 * D) { \
+            picolm_gpu_attention_decode_tile_kernel<G, D><<<grid, 128, 0, stream>>>( \
+                partial_max, partial_sum, partial_acc, q_dev, kv_k, kv_v, layer_ordinal, pos, \
+                n_heads, n_kv_heads, max_seq_len, kv_pos_stride_bytes, kv_head_stride_bytes, \
+                kv_head_stride_v_bytes, n_splits, chunk_size, n_swa); \
+            return 1; \
+        }
+        ADT_CASE(1, 2) ADT_CASE(1, 4) ADT_CASE(1, 8)
+        ADT_CASE(2, 2) ADT_CASE(2, 4) ADT_CASE(2, 8)
+        ADT_CASE(4, 2) ADT_CASE(4, 4) ADT_CASE(4, 8)
+        ADT_CASE(8, 2) ADT_CASE(8, 4) ADT_CASE(8, 8)
+#undef ADT_CASE
+    }
 #define ADW_CASE(G, D) \
     if (g == G && head_dim == 32 * D) { \
         picolm_gpu_attention_decode_warp_kernel<G, D><<<grid, 128, 0, stream>>>( \
