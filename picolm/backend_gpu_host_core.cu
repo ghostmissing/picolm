@@ -3289,7 +3289,6 @@ moe_expert_loop(gpu_device_ctx_t *ctx, int device, int di, int NE, const int *co
      * per-expert loop, whose copies overlap the GEMMs (grouped: 191 -> 173). */
     const int use_grouped = grouped && allow_grouped;
     const int kq3 = (qt_gate >= 12 && qt_gate <= 14) && (qt_up >= 12 && qt_up <= 14) && (qt_down >= 12 && qt_down <= 14);
-    if (resident && !(use_grouped && kq3 && ctx->has_hmma && picolm_gpu_q8_hmma() && D % 256 == 0 && FF % 256 == 0)) return 0;
     if (use_grouped && kq3 && ctx->has_hmma && picolm_gpu_q8_hmma() && D % 256 == 0 && FF % 256 == 0) {
         const int TS = 128;   /* == I6H_TS, the kernel's token tile */
         int pairs = 0, nt = 0;
@@ -3364,14 +3363,14 @@ moe_expert_loop(gpu_device_ctx_t *ctx, int device, int di, int NE, const int *co
     for (int e = 0; e < NE; e++) {
         if (!count[e]) continue;
         const size_t pos = (size_t)cursor[e], n = (size_t)count[e];
-        if (!gpu_ok(gpuMemcpyAsync(dg + e * gate_stride, (const uint8_t *)gate_w + e * gate_stride, gate_stride,
+        if (!resident && (!gpu_ok(gpuMemcpyAsync(dg + e * gate_stride, (const uint8_t *)gate_w + e * gate_stride, gate_stride,
                                    gpuMemcpyHostToDevice, cs[di]), "moe H2D gate") ||
             !gpu_ok(gpuMemcpyAsync(du + e * gate_stride, (const uint8_t *)up_w + e * gate_stride, gate_stride,
                                    gpuMemcpyHostToDevice, cs[di]), "moe H2D up") ||
             !gpu_ok(gpuMemcpyAsync(dd + e * down_stride, (const uint8_t *)down_w + e * down_stride, down_stride,
                                    gpuMemcpyHostToDevice, cs[di]), "moe H2D down") ||
             !gpu_ok(gpuEventRecord(cev[di], cs[di]), "moe copy record") ||
-            !gpu_ok(gpuStreamWaitEvent(ctx->stream, cev[di], 0), "moe copy wait"))
+            !gpu_ok(gpuStreamWaitEvent(ctx->stream, cev[di], 0), "moe copy wait")))
             return 0;
         tg.weights = dg + (size_t)e * gate_stride;
         tu.weights = du + (size_t)e * gate_stride;
@@ -3487,7 +3486,7 @@ picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *curso
                           int qt_gate, int qt_up, int qt_down,
                           size_t gate_stride, size_t down_stride,
                           const void *next_gate, const void *next_up, const void *next_down,
-                          size_t next_gate_stride, size_t next_down_stride) {
+                          size_t next_gate_stride, size_t next_down_stride, int on_device) {
     if (NE < 1 || pairs < 1 || n < 1 || K < 1 || D < 1 || FF < 1 || pairs != n * K) return 0;
     if (!moe_plain_type(qt_gate) || !moe_plain_type(qt_up) || !moe_plain_type(qt_down)) return 0;
     gpu_device_ctx_t *ctx = find_ctx(device);
@@ -3500,6 +3499,28 @@ picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *curso
     const size_t nbytes = next_gate ? (size_t)NE * (2 * next_gate_stride + next_down_stride) : 0;
     const size_t slot_bytes = wbytes > nbytes ? wbytes : nbytes;
     uint8_t *wb; float *ab;
+    if (on_device) {
+        /* the experts are resident in VRAM (gate_w/up_w/down_w are device
+         * pointers): no staging, no copies, no prefetch */
+        if (!moe_buffers(di, 0, fl * sizeof(float), &wb, &ab)) return 0;
+        float *dxg = ab, *dgu = dxg + (size_t)pairs * D, *dgu2 = dgu + (size_t)pairs * FF,
+              *ddwn = dgu2 + (size_t)pairs * FF;
+        int *dsrc = (int *)(ddwn + (size_t)pairs * D), *dslot = dsrc + pairs;
+        float *dw = (float *)(dslot + pairs), *dsh = dw + pairs;
+        if (!gpu_ok(gpuMemcpyAsync(dsrc, src, (size_t)pairs * sizeof(int), gpuMemcpyHostToDevice, ctx->stream), "moe H2D src") ||
+            !gpu_ok(gpuMemcpyAsync(dslot, slot, (size_t)pairs * sizeof(int), gpuMemcpyHostToDevice, ctx->stream), "moe H2D slot") ||
+            !gpu_ok(gpuMemcpyAsync(dw, w, (size_t)pairs * sizeof(float), gpuMemcpyHostToDevice, ctx->stream), "moe H2D w"))
+            return 0;
+        picolm_moe_gather_kernel<<<(unsigned)pairs, 256, 0, ctx->stream>>>(dxg, x_dev, dsrc, D, x_stride > 0 ? x_stride : D);
+        if (!gpu_ok(gpuGetLastError(), "moe gather")) return 0;
+        if (!moe_expert_loop(ctx, device, di, NE, count, cursor, D, FF, dxg, dgu, dgu2, ddwn,
+                             (uint8_t *)gate_w, (uint8_t *)up_w, (uint8_t *)down_w, gate_w, up_w, down_w,
+                             qt_gate, qt_up, qt_down, gate_stride, down_stride, 0.0f, 1, 1))
+            return 0;
+        g_moe_pend[di].dwn = ddwn; g_moe_pend[di].slot = dslot; g_moe_pend[di].w = dw; g_moe_pend[di].sh = dsh;
+        g_moe_pend[di].n = n; g_moe_pend[di].K = K; g_moe_pend[di].D = D;
+        return 1;
+    }
     if (!moe_buffers(di, slot_bytes, fl * sizeof(float), &wb, &ab)) return 0;
     static uint8_t *wb_seen[PICOLM_GPU_MAX_DEVICES];
     /* Two weight slots for prefetching the next layer's experts during this
@@ -3573,6 +3594,59 @@ picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *curso
     g_moe_pend[di].dwn = ddwn; g_moe_pend[di].slot = dslot; g_moe_pend[di].w = dw; g_moe_pend[di].sh = dsh;
     g_moe_pend[di].n = n; g_moe_pend[di].K = K; g_moe_pend[di].D = D;
     return 1;
+}
+
+/* Device pointer of a resident tensor (the stacked MoE experts). */
+extern "C" void *picolm_gpu_tensor_data(void *t) { return t ? ((picolm_gpu_tensor_t *)t)->weights : NULL; }
+
+/* MoE decode step from VRAM-resident experts (one token), all on the stream:
+ * top-K of the router logits (+ the shared gate sigmoid(x . gi)), gate and up
+ * over the K experts in one GEMV launch each, SwiGLU, down, then out =
+ * sum_k w_k * down_k + gate * out, where out holds the shared expert's output
+ * on entry (its gate tensor gi NULL: weight 1). Q4_K/Q5_K/Q6_K experts. */
+extern "C" int
+picolm_gpu_moe_decode_dev(int device, void *gate_t, void *up_t, void *down_t, void *gi_t,
+                          const float *logits_dev, const float *x_dev, float *out_dev,
+                          int NE, int K, int D, int FF) {
+    picolm_gpu_tensor_t *tg = (picolm_gpu_tensor_t *)gate_t, *tu = (picolm_gpu_tensor_t *)up_t,
+                        *td = (picolm_gpu_tensor_t *)down_t, *gi = (picolm_gpu_tensor_t *)gi_t;
+    if (!tg || !tu || !td || K < 1 || K > 16 || NE < K || NE > 1024 || D % 256 || FF % 256) return 0;
+    auto which = [](int q) { return q == 12 ? 4 : q == 13 ? 5 : q == 14 ? 6 : 0; };
+    const int wg = which((int)tg->qtype), wu = which((int)tu->qtype), wd = which((int)td->qtype);
+    if (!wg || !wu || !wd || (gi && gi->qtype != 0)) return 0;
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    const int di = device < PICOLM_GPU_MAX_DEVICES ? device : 0;
+    /* Q8_K xq [D], hq [K][FF] first (8-byte loads) | ids[16] w[16] sg[4] | gate, up [K][FF] |
+     * down [K][D] | xd, hd, bsums */
+    const size_t nsx = D / 256, nsh = (size_t)K * FF / 256;
+    const size_t bytes = 36 * 4 + ((size_t)2 * K * FF + (size_t)K * D + nsx + nsh) * 4 +
+                         (nsx > nsh ? nsx : nsh) * 32 + D + (size_t)K * FF + 64;
+    static uint8_t *buf[PICOLM_GPU_MAX_DEVICES]; static size_t cap[PICOLM_GPU_MAX_DEVICES];
+    if (cap[di] < bytes) {
+        if (buf[di]) gpuFree(buf[di]);
+        buf[di] = NULL; cap[di] = 0;
+        if (!gpu_ok(gpuMalloc((void **)&buf[di], bytes), "moe decode buffer")) return 0;
+        cap[di] = bytes;
+    }
+    int8_t *xq = (int8_t *)buf[di], *hq = xq + D;
+    int *ids = (int *)(hq + (size_t)K * FF);
+    float *w = (float *)(ids + 16), *sg = w + 16, *dg = sg + 4, *du = dg + (size_t)K * FF, *dn = du + (size_t)K * FF;
+    float *xd = dn + (size_t)K * D, *hd = xd + nsx;
+    int16_t *bs = (int16_t *)(hd + nsh);
+    picolm_moe_topk_kernel<<<1, 256, 0, ctx->stream>>>(logits_dev, NE, K, x_dev, gi ? (const float *)gi->weights : NULL,
+                                                        D, ids, w, sg);
+    picolm_quantize_q8_K<<<dim3((unsigned)nsx, 1), 256, 0, ctx->stream>>>(xd, xq, bs, x_dev, D, 1, 0);
+    if (!picolm_kquant_gemv_moe_launch(wg, ctx->stream, dg, xq, xd, tg->weights, D, FF, (int)tg->row_bytes, ids, K, 1) ||
+        !picolm_kquant_gemv_moe_launch(wu, ctx->stream, du, xq, xd, tu->weights, D, FF, (int)tu->row_bytes, ids, K, 1))
+        return 0;
+    const size_t m = (size_t)K * FF;
+    picolm_silu_mul<<<(unsigned)((m + 255) / 256), 256, 0, ctx->stream>>>(dg, du, m);
+    picolm_quantize_q8_K<<<dim3((unsigned)(FF / 256), (unsigned)K), 256, 0, ctx->stream>>>(hd, hq, bs, dg, FF, K, 0);
+    if (!picolm_kquant_gemv_moe_launch(wd, ctx->stream, dn, hq, hd, td->weights, FF, D, (int)td->row_bytes, ids, K, 0))
+        return 0;
+    picolm_moe_combine_kernel<<<(unsigned)((D + 255) / 256), 256, 0, ctx->stream>>>(out_dev, dn, w, sg, K, D);
+    return gpu_ok(gpuGetLastError(), "moe decode (dev)");
 }
 
 /* Weighted reduce with the shared expert on the device: out row t = sum_i
