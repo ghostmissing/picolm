@@ -34,7 +34,7 @@ static int run(int S, int I, int O, int xs = 0) {  /* xs: floats between x rows 
     cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
     cudaMemset(dy, 0xff, y.size() * 4);
     picolm_quantize_q8_K<<<dim3(ns, S), 256>>>(dxd, dxq, dbs, dx, I, S, xs);
-    if (S == 1) picolm_iq3_s_gemv<<<(O + 3) / 4, 128>>>(dy, dxq, dxd, dw, I, O, rb);
+    if (S == 1) picolm_iq3_s_gemv<<<(O + 7) / 8, 256>>>(dy, dxq, dxd, dw, I, O, rb);
     else picolm_iq3_s_q8_K_matmul_hmma<<<dim3((O + 63) / 64, (S + 127) / 128), 128>>>(dy, dxq, dxd, dw, S, I, O, rb, O);
     cudaError_t e = cudaDeviceSynchronize();
     std::vector<int8_t> xq((size_t)S * I); std::vector<float> xd((size_t)S * ns);

@@ -1748,7 +1748,7 @@ kquant_gemv_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
             I, O, (int)t->row_bytes, ys);
     } else if (which == 21) {
         gpu_dispatch_print("matmul_iq3s_gemv_dev");
-        picolm_iq3_s_gemv<<<dim3((unsigned)((O + 3) / 4)), 128, 0, ctx->stream>>>(
+        picolm_iq3_s_gemv<<<dim3((unsigned)((O + 7) / 8)), 256, 0, ctx->stream>>>(   /* IQ3S_GEMV_ROWS 8 */
             y_dev, ctx->q8_xq, ctx->q8_xd, t->weights, I, O, (int)t->row_bytes);
     } else {
         gpu_dispatch_print(which == 4 ? "matmul_q4_gemv_dev" : which == 5 ? "matmul_q5_gemv_dev" : "matmul_q6_gemv_dev");

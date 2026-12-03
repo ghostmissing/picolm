@@ -2110,29 +2110,56 @@ iq3s_group(const uint8_t *b, int p, int lo, int l, const uint32_t *grid, int *va
     return 1 + 2 * (int)((lo ? slb >> 4 : slb) & 15u);
 }
 
-/* One warp per row, one super-block per step: lane = 8p + 4lo + l owns one 8-value
- * group, so a warp reads a block's bytes together. 4 rows per 128-thread block. */
-__global__ void __launch_bounds__(128)
+/* One warp per row; each quarter-warp takes every fourth super-block, and in
+ * it lane u = 2p + lo owns the 32 values of half lo of pair p (4 groups): 8 qs
+ * bytes, one qh byte, 4 sign bytes, the scale byte, two 16-byte activation
+ * loads. (A lane per 8-value group, 4 rows per block: ~430 GB/s on a V100,
+ * byte loads and the per-block grid staging; 16 values per lane: ~520.) The
+ * grid is staged in shared memory once per IQ3S_GEMV_ROWS rows. */
+#define IQ3S_GEMV_ROWS 8
+__global__ void __launch_bounds__(32 * IQ3S_GEMV_ROWS)
 picolm_iq3_s_gemv(float *y, const int8_t *xq, const float *xd, const void *weights,
                   int I, int O, int row_bytes) {
     __shared__ uint32_t grid[512];
     for (int i = gpuThreadIdx_x; i < 512; i += gpuBlockDim_x) grid[i] = picolm_iq3s_grid_dev[i];
     gpuSyncthreads();
     const int lane = (int)(gpuThreadIdx_x & 31), warp = (int)(gpuThreadIdx_x >> 5);
-    const int o = (int)gpuBlockIdx_x * 4 + warp;
+    const int o = (int)gpuBlockIdx_x * IQ3S_GEMV_ROWS + warp;
     if (o >= O) return;
-    const int p = lane >> 3, lo = (lane >> 2) & 1, l = lane & 3;
-    const int off = 64 * p + 32 * lo + 8 * l;
+    const int qw = lane >> 3, u = lane & 7, p = u >> 1, lo = u & 1;
+    const int off = 64 * p + 32 * lo;
     const uint8_t *wrow = (const uint8_t *)weights + (size_t)o * row_bytes;
     const int n_super = I / 256;
     float sumf = 0.0f;
-    for (int sb = 0; sb < n_super; sb++) {
+#pragma unroll 2
+    for (int sb = qw; sb < n_super; sb += 4) {
         const uint8_t *b = wrow + (size_t)sb * IQ3S_BLK;
-        int va, vb;
-        const int sc = iq3s_group(b, p, lo, l, grid, &va, &vb);
-        const int2 a = *(const int2 *)(xq + (size_t)sb * 256 + off);
-        const int dot = gpu_dot4_i8_packed(vb, a.y, gpu_dot4_i8_packed(va, a.x, 0));
-        const float d = gpu_fp16_to_fp32((uint16_t)(b[0] | ((uint16_t)b[1] << 8)));
+        const uint16_t *b16 = (const uint16_t *)b;                       /* blocks are 2-byte aligned */
+        const int q0 = 1 + 8 * p + 4 * lo;                               /* qs bytes 2 + 16p + 8lo .. +7 */
+        const uint32_t qs0 = (uint32_t)b16[q0] | ((uint32_t)b16[q0 + 1] << 16);
+        const uint32_t qs1 = (uint32_t)b16[q0 + 2] | ((uint32_t)b16[q0 + 3] << 16);
+        const uint32_t qhb = b[66 + 2 * p + lo];
+        const int s0 = 37 + 4 * p + 2 * lo;                              /* sign bytes 74 + 8p + 4lo .. +3 */
+        const uint32_t sg = (uint32_t)b16[s0] | ((uint32_t)b16[s0 + 1] << 16);
+        const uint32_t slb = b[106 + p];
+        const int sc = 1 + 2 * (int)((lo ? slb >> 4 : slb) & 15u);
+        const float d = gpu_fp16_to_fp32(b16[0]);
+        const int8_t *xp = xq + (size_t)sb * 256 + off;
+        const int4 a0 = *(const int4 *)xp, a1 = *(const int4 *)(xp + 16);
+        int dot = 0;
+#pragma unroll
+        for (int l = 0; l < 4; l++) {
+            const uint32_t qs = l < 2 ? qs0 : qs1;
+            const int k = l & 1;
+            const uint32_t ga = grid[((qs >> (16 * k)) & 0xFFu)     | ((qhb << (8 - 2 * l)) & 256u)];
+            const uint32_t gb = grid[((qs >> (16 * k + 8)) & 0xFFu) | ((qhb << (7 - 2 * l)) & 256u)];
+            const uint32_t sgl = (sg >> (8 * l)) & 0xFFu;
+            const uint32_t ma = (((sgl & 15u) * 0x00204081u) & 0x01010101u) * 0xFFu;
+            const uint32_t mb = (((sgl >> 4) * 0x00204081u) & 0x01010101u) * 0xFFu;
+            const int va = (int)((ga ^ ma) + (ma & 0x01010101u)), vb = (int)((gb ^ mb) + (mb & 0x01010101u));
+            const int4 a = l < 2 ? a0 : a1;
+            dot = gpu_dot4_i8_packed(vb, k ? a.w : a.y, gpu_dot4_i8_packed(va, k ? a.z : a.x, dot));
+        }
         sumf += d * xd[sb] * (float)(sc * dot);
     }
     sumf = gemvw_warp_sum(sumf);
