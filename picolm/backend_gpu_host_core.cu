@@ -475,6 +475,14 @@ int picolm_gpu_init(const int *devices, int count) {
 #else
         ctx->has_imma = (prop.major >= 8);  /* NVIDIA: Turing+ sm_80 */
         ctx->has_hmma = (prop.major == 7 && prop.minor == 0);  /* Volta */
+        /* PICOLM_VOLTA_MMA=1: the Volta mma.m8n8k4 paths (K-quant/IQ prefill GEMMs,
+         * grouped MoE experts, head_dim 128/256 attention) on any sm_70+ GPU, where
+         * the instruction exists but is not the native tensor-core shape. For
+         * measuring them against the sm_80+ paths on a newer card. */
+        if (!ctx->has_hmma && prop.major >= 7 && getenv("PICOLM_VOLTA_MMA") && atoi(getenv("PICOLM_VOLTA_MMA")) > 0) {
+            ctx->has_hmma = 1;
+            fprintf(stderr, "[GPU] PICOLM_VOLTA_MMA: Volta tensor-core paths on sm_%d%d\n", prop.major, prop.minor);
+        }
 #endif
         if (!gpu_ok(gpuStreamCreateWithFlags(&ctx->stream,
 #ifdef __HIP__
