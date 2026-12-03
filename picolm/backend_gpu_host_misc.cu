@@ -1138,7 +1138,36 @@ static int picolm_gpu_attn_hmma(const gpu_device_ctx_t *ctx, int n_tokens, int h
      * new tokens on a long cached history) to the scalar warpgrp kernel --
      * 8.8 ms per layer for 27 tokens at position 2048 on Cydonia-24B, against
      * 0.38 for this one (make test-attn-hmma-gpu has those shapes). */
-    return !off && ctx->has_hmma && n_tokens >= 2 && head_dim == 128 && kv_type >= 0 && kv_type <= 2;
+    return !off && ctx->has_hmma && n_tokens >= 2 && (head_dim == 128 || head_dim == 256) &&
+           kv_type >= 0 && kv_type <= 2;
+}
+
+/* Launch the Volta tensor-core prefill attention for head_dim 128 (static
+ * shared memory) or 256 (Qwen3.5/3.6: picolm_gpu_attention_prefill_hmma_kernel_t,
+ * 72 KB of dynamic shared memory, opted in once per device). */
+static int attn_hmma_launch(gpu_device_ctx_t *ctx, int head_dim, dim3 grid, float *out, const float *q,
+                            const uint16_t *kk, const uint16_t *vv, int layer_ordinal, int start_pos, int n_tokens,
+                            int n_heads, int n_kv_heads, int max_seq_len, size_t pos_b, size_t head_b, size_t head_vb,
+                            int n_swa, int kv_type) {
+    if (head_dim == 128) {
+        picolm_gpu_attention_prefill_hmma_kernel<<<grid, 128, 0, ctx->stream>>>(out, q, kk, vv, layer_ordinal, start_pos,
+            n_tokens, n_heads, n_kv_heads, max_seq_len, pos_b, head_b, head_vb, n_swa, kv_type);
+    } else {
+        static int cfg[16];
+        const size_t sm = picolm_attn_hmma_smem(256);
+        const int d = ctx->device >= 0 && ctx->device < 16 ? ctx->device : 0;
+        if (!cfg[d]) {
+            if (gpuFuncSetAttribute((const void *)picolm_gpu_attention_prefill_hmma_kernel_t<256>,
+                                    gpuFuncAttributeMaxDynamicSharedMemorySize, (int)sm) != gpuSuccess) {
+                (void)gpuGetLastError();
+                return 0;
+            }
+            cfg[d] = 1;
+        }
+        picolm_gpu_attention_prefill_hmma_kernel_t<256><<<grid, 128, sm, ctx->stream>>>(out, q, kk, vv, layer_ordinal,
+            start_pos, n_tokens, n_heads, n_kv_heads, max_seq_len, pos_b, head_b, head_vb, n_swa, kv_type);
+    }
+    return gpu_ok(gpuGetLastError(), "attn prefill hmma");
 }
 
 static size_t
@@ -1273,12 +1302,9 @@ picolm_gpu_attention_prefill(float *xb_out, const float *q_host,
     if (!use_fa2 && picolm_gpu_attn_hmma(ctx, n_tokens, head_dim, kv_type)) {
         gpu_dispatch_print("attn_prefill_hmma_host");
         dim3 grid((unsigned)n_heads, (unsigned)((n_tokens + 63) / 64), 1);
-        picolm_gpu_attention_prefill_hmma_kernel<<<grid, 128, 0, ctx->stream>>>(
-            ctx->y, ctx->x,
-            g_kv_k_dev[device], g_kv_v_dev[device],
-            layer_ordinal, start_pos, n_tokens, n_heads, n_kv_heads, max_seq_len,
-            kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_swa, kv_type);
-        if (!gpu_ok(gpuGetLastError(), "attn prefill hmma (host)")) return 0;
+        if (!attn_hmma_launch(ctx, head_dim, grid, ctx->y, ctx->x, g_kv_k_dev[device], g_kv_v_dev[device],
+                layer_ordinal, start_pos, n_tokens, n_heads, n_kv_heads, max_seq_len,
+                kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_swa, kv_type)) return 0;
         use_fa2 = 1;   /* done: skip the scalar kernels below */
     }
 
@@ -1458,12 +1484,9 @@ attn_prefill_dev_impl(float *xb_out_dev, const float *q_dev,
     if (picolm_gpu_attn_hmma(ctx, n_tokens, head_dim, kv_type)) {
         gpu_dispatch_print("attn_prefill_hmma_dev");
         dim3 grid((unsigned)n_heads, (unsigned)((n_tokens + 63) / 64), 1);
-        picolm_gpu_attention_prefill_hmma_kernel<<<grid, 128, 0, ctx->stream>>>(
-            xb_out_dev, q_dev,
-            g_kv_k_dev[device], g_kv_v_dev[device],
-            layer_ordinal, start_pos, n_tokens, n_heads, n_kv_heads, max_seq_len,
-            kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_swa, kv_type);
-        if (!gpu_ok(gpuGetLastError(), "attn prefill hmma (dev)")) return 0;
+        if (!attn_hmma_launch(ctx, head_dim, grid, xb_out_dev, q_dev, g_kv_k_dev[device], g_kv_v_dev[device],
+                layer_ordinal, start_pos, n_tokens, n_heads, n_kv_heads, max_seq_len,
+                kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_swa, kv_type)) return 0;
         return 1;
     }
 
