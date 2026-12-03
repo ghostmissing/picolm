@@ -2862,6 +2862,20 @@ static int moe_batch_gpu(model_t *m, const layer_weights_t *lw, const float *x, 
     }
     if (!on || n < min_n || K < 1 || K > NE || !lw->ffn_gate_exps || !lw->ffn_up_exps ||
         !lw->ffn_down_exps || !lw->ffn_gate_inp) return 0;
+    /* x == NULL: router and shared expert on the GPU (decode's uploaded tensors);
+     * only the router logits come down. */
+    const gpu_layer_weights_t *gl = &m->gpu.layers[lw - m->weights.layers];
+    const int SFF = c->n_ff_shexp;
+    static float *dscr; static int dscr_n;
+    if (!x) {
+        if (!gl->moe_router || !gl->shexp_gate || !gl->shexp_up || !gl->shexp_down) return 0;
+        if (!dscr) {
+            dscr_n = picolm_prefill_ubatch();
+            dscr = (float *)picolm_gpu_alloc_device((size_t)dscr_n * (NE + 2 * SFF + D + 1) * sizeof(float), dev);
+            if (!dscr) { dscr_n = 0; return 0; }
+        }
+        if (n > dscr_n) return 0;
+    }
     const size_t gate_stride = (size_t)FF * gguf_type_row_size(lw->type_ffn_gate_exps, D);
     const size_t down_stride = (size_t)D * gguf_type_row_size(lw->type_ffn_down_exps, FF);
     if ((size_t)FF * gguf_type_row_size(lw->type_ffn_up_exps, D) != gate_stride) return 0;
@@ -2882,7 +2896,14 @@ static int moe_batch_gpu(model_t *m, const layer_weights_t *lw, const float *x, 
 
     /* Route every token (top-k by insertion, earlier expert first on ties, as
      * moe_forward_batch's selection), then group the (token, k) pairs by expert. */
-    matmul_batch(lg, x, n, lw->ffn_gate_inp, D, NE, lw->type_ffn_gate_inp);
+    float *d_lg = dscr, *d_sg = dscr + (size_t)dscr_n * NE, *d_su = d_sg + (size_t)dscr_n * SFF,
+          *d_sh = d_su + (size_t)dscr_n * SFF, *d_gv = d_sh + (size_t)dscr_n * D;
+    if (x) matmul_batch(lg, x, n, lw->ffn_gate_inp, D, NE, lw->type_ffn_gate_inp);
+    else {
+        if (!picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->moe_router, d_lg, in_dev, n, dev, NE, stride)) return 0;
+        picolm_gpu_sync(dev);   /* the D2H below runs on the default stream */
+        if (!picolm_gpu_memcpy(lg, d_lg, (size_t)n * NE * sizeof(float), -1, dev)) return 0;
+    }
     memset(cnt, 0, (size_t)NE * sizeof(int));
     for (int t = 0; t < n; t++) {
         float *l = lg + (size_t)t * NE, *w = wt + (size_t)t * K, wsum = 0.0f;
@@ -2905,12 +2926,43 @@ static int moe_batch_gpu(model_t *m, const layer_weights_t *lw, const float *x, 
         src[sl] = (int)(p / K);
     }
 
+    /* the next MoE layer's experts, prefetched during this one (same shapes/types) */
+    const void *ng = NULL, *nu = NULL, *nd = NULL;
+    size_t ngs = 0, nds = 0;
+    {
+        const int L = (int)(lw - m->weights.layers);
+        if (L + 1 < c->n_layers - c->n_mtp_layers) {
+            const layer_weights_t *nl = lw + 1;
+            const size_t gs_ = (size_t)FF * gguf_type_row_size(nl->type_ffn_gate_exps, D);
+            if (nl->ffn_gate_exps && nl->ffn_up_exps && nl->ffn_down_exps &&
+                (size_t)FF * gguf_type_row_size(nl->type_ffn_up_exps, D) == gs_) {
+                ng = nl->ffn_gate_exps; nu = nl->ffn_up_exps; nd = nl->ffn_down_exps;
+                ngs = gs_; nds = (size_t)D * gguf_type_row_size(nl->type_ffn_down_exps, FF);
+            }
+        }
+    }
     if (!picolm_gpu_moe_ffn_routed(dev, NE, cnt, cur, (int)pairs, n, K, D, FF, in_dev, stride,
                                    src, slot, wt, lw->ffn_gate_exps, lw->ffn_up_exps, lw->ffn_down_exps,
                                    (int)lw->type_ffn_gate_exps, (int)lw->type_ffn_up_exps,
-                                   (int)lw->type_ffn_down_exps, gate_stride, down_stride))
+                                   (int)lw->type_ffn_down_exps, gate_stride, down_stride, ng, nu, nd, ngs, nds))
         return 0;
 
+    if (!x) {   /* shared expert on the GPU, then one reduce with its sigmoid gate */
+        int ok = picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_gate, d_sg, in_dev, n, dev, SFF, stride) &&
+                 picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_up, d_su, in_dev, n, dev, SFF, stride) &&
+                 picolm_gpu_silu_mul_dev(d_sg, d_su, n * SFF, dev) &&
+                 picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_down, d_sh, d_sg, n, dev, D, SFF);
+        const float *gv = NULL;
+        if (ok && gl->shexp_gate_inp) {
+            ok = picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_gate_inp, d_gv, in_dev, n, dev, 1, stride);
+            gv = d_gv;
+        }
+        if (!ok) {   /* the routed work is queued: finish it without the shared expert would be wrong */
+            fprintf(stderr, "FATAL: GPU shared expert failed (layer %d)\n", (int)(lw - m->weights.layers));
+            abort();
+        }
+        return picolm_gpu_moe_ffn_reduce_dev(dev, out_dev, stride, d_sh, gv);
+    }
     /* Shared expert on the host while the GPU works:
      * sh = sigmoid(x . gate_inp_shexp) * down(silu(gate x) * up x). */
     const float *shp = NULL;
@@ -2942,6 +2994,7 @@ static int moe_batch_gpu(model_t *m, const layer_weights_t *lw, const float *x, 
 static int gpu_pipeline_moe_ffn(model_t *m, const layer_weights_t *lw,
                                 float *out_dev, const float *in_dev,
                                 int n, int stride, int dev) {
+    if (moe_batch_gpu(m, lw, NULL, n, in_dev, out_dev, stride, dev)) return 1;
     static float *buf;
     static size_t cap;
     int dim = m->config.n_embd;

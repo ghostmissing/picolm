@@ -3234,19 +3234,26 @@ static int moe_plain_type(int qt) {
  * weights go up from host RAM on a copy stream, then gate/up on its rows of dxg,
  * the (clamped) SwiGLU and down into its rows of ddwn, all queued on ctx->stream.
  * dg/du/dd: device weight staging, dgu/dgu2: [pairs][FF] scratch. No sync. */
+/* The expert-weight copy stream (and its event), per device. */
+static gpuStream_t g_moe_cs[PICOLM_GPU_MAX_DEVICES];
+static gpuEvent_t g_moe_cev[PICOLM_GPU_MAX_DEVICES];
+gpuStream_t picolm_moe_copy_stream(int di) { return g_moe_cs[di]; }
+
 static int
 moe_expert_loop(gpu_device_ctx_t *ctx, int device, int di, int NE, const int *count, const int *cursor,
                 int D, int FF, const float *dxg, float *dgu, float *dgu2, float *ddwn,
                 uint8_t *dg, uint8_t *du, uint8_t *dd,
                 const void *gate_w, const void *up_w, const void *down_w,
                 int qt_gate, int qt_up, int qt_down,
-                size_t gate_stride, size_t down_stride, float clamp_v) {
+                size_t gate_stride, size_t down_stride, float clamp_v, int resident = 0, int allow_grouped = 0) {
+    /* resident: dg/du/dd already hold this layer's experts (prefetched; the
+     * caller made ctx->stream wait for them), grouped path only. */
     /* Weights go up on a second stream, one expert at a time, so expert e's
      * GEMMs run while e+1 is in flight, and only experts this chunk routes to.
      * At full PCIe speed when the model mapping is pinned (picolm_gpu_pin_host),
      * ~5 GB/s from pageable mmap'd memory otherwise. */
-    static gpuStream_t cs[PICOLM_GPU_MAX_DEVICES];
-    static gpuEvent_t cev[PICOLM_GPU_MAX_DEVICES];
+    gpuStream_t *cs = g_moe_cs;
+    gpuEvent_t *cev = g_moe_cev;
     if (!cs[di] && (!gpu_ok(gpuStreamCreateWithFlags(&cs[di], gpuStreamNonBlocking), "moe copy stream") ||
                     !gpu_ok(gpuEventCreateWithFlags(&cev[di], gpuEventDisableTiming), "moe copy event"))) {
         cs[di] = 0; return 0;
@@ -3255,8 +3262,91 @@ moe_expert_loop(gpu_device_ctx_t *ctx, int device, int di, int NE, const int *co
      * start before this stream's earlier GEMMs (a previous layer) have read them. */
     static gpuEvent_t rev[PICOLM_GPU_MAX_DEVICES];
     if (!rev[di] && !gpu_ok(gpuEventCreateWithFlags(&rev[di], gpuEventDisableTiming), "moe reuse event")) return 0;
-    if (!gpu_ok(gpuEventRecord(rev[di], ctx->stream), "moe reuse record") ||
-        !gpu_ok(gpuStreamWaitEvent(cs[di], rev[di], 0), "moe reuse wait")) return 0;
+    if (!resident && (!gpu_ok(gpuEventRecord(rev[di], ctx->stream), "moe reuse record") ||
+                      !gpu_ok(gpuStreamWaitEvent(cs[di], rev[di], 0), "moe reuse wait"))) return 0;
+
+    /* Grouped path (Volta tensor cores, Q4_K/Q5_K/Q6_K experts): instead of a
+     * quantise + GEMM launch per expert and projection (each GEMM only
+     * ceil(O/64) blocks wide, the experts one after another), the rows are
+     * quantised to Q8_K once per projection and one grouped launch covers all
+     * experts: tile blockIdx.y = {expert, rows [s0, s1)} of the expert-grouped
+     * rows, the weights the expert's slice of the staging buffer. All of the
+     * chunk's expert weights are copied first. PICOLM_MOE_GROUPED=0 keeps the
+     * per-expert loop. */
+    static int grouped = -1;
+    if (grouped < 0) { const char *e = getenv("PICOLM_MOE_GROUPED"); grouped = !(e && atoi(e) == 0); }
+    /* Only the routed (Qwen) path asks for it: it prefetches the next layer, so
+     * copying all of a chunk's experts before the grouped GEMMs costs nothing
+     * there. picolm_gpu_moe_experts (GLM-5) has no prefetch and keeps the
+     * per-expert loop, whose copies overlap the GEMMs (grouped: 191 -> 173). */
+    const int use_grouped = grouped && allow_grouped;
+    const int kq3 = (qt_gate >= 12 && qt_gate <= 14) && (qt_up >= 12 && qt_up <= 14) && (qt_down >= 12 && qt_down <= 14);
+    if (resident && !(use_grouped && kq3 && ctx->has_hmma && picolm_gpu_q8_hmma() && D % 256 == 0 && FF % 256 == 0)) return 0;
+    if (use_grouped && kq3 && ctx->has_hmma && picolm_gpu_q8_hmma() && D % 256 == 0 && FF % 256 == 0) {
+        const int TS = 128;   /* == I6H_TS, the kernel's token tile */
+        int pairs = 0, nt = 0;
+        for (int e = 0; e < NE; e++) { pairs += count[e]; nt += (count[e] + TS - 1) / TS; }
+        if (pairs < 1) return 1;
+        static int *h_tiles; static size_t h_cap;
+        static int *d_tiles[PICOLM_GPU_MAX_DEVICES]; static size_t d_cap[PICOLM_GPU_MAX_DEVICES];
+        if (h_cap < (size_t)nt * 3) { free(h_tiles); h_tiles = (int *)malloc((size_t)nt * 3 * sizeof(int)); h_cap = h_tiles ? (size_t)nt * 3 : 0; }
+        if (!h_tiles) return 0;
+        if (d_cap[di] < (size_t)nt * 3) {
+            if (d_tiles[di]) gpuFree(d_tiles[di]);
+            d_tiles[di] = NULL; d_cap[di] = 0;
+            if (!gpu_ok(gpuMalloc((void **)&d_tiles[di], (size_t)nt * 3 * sizeof(int)), "moe tiles")) return 0;
+            d_cap[di] = (size_t)nt * 3;
+        }
+        int k = 0;
+        for (int e = 0; e < NE; e++)
+            for (int s0 = cursor[e]; s0 < cursor[e] + count[e]; s0 += TS) {
+                h_tiles[3 * k] = e; h_tiles[3 * k + 1] = s0;
+                h_tiles[3 * k + 2] = s0 + TS < cursor[e] + count[e] ? s0 + TS : cursor[e] + count[e];
+                k++;
+            }
+        if (!gpu_ok(gpuMemcpyAsync(d_tiles[di], h_tiles, (size_t)nt * 3 * sizeof(int), gpuMemcpyHostToDevice, ctx->stream), "moe H2D tiles"))
+            return 0;
+        for (int e = 0; e < NE && !resident; e++) {
+            if (!count[e]) continue;
+            if (!gpu_ok(gpuMemcpyAsync(dg + e * gate_stride, (const uint8_t *)gate_w + e * gate_stride, gate_stride,
+                                       gpuMemcpyHostToDevice, cs[di]), "moe H2D gate") ||
+                !gpu_ok(gpuMemcpyAsync(du + e * gate_stride, (const uint8_t *)up_w + e * gate_stride, gate_stride,
+                                       gpuMemcpyHostToDevice, cs[di]), "moe H2D up") ||
+                !gpu_ok(gpuMemcpyAsync(dd + e * down_stride, (const uint8_t *)down_w + e * down_stride, down_stride,
+                                       gpuMemcpyHostToDevice, cs[di]), "moe H2D down"))
+                return 0;
+        }
+        /* Q8_K of the gathered rows (shared by gate and up) while the weights copy */
+        const int maxI = D > FF ? D : FF;
+        const size_t nsb = (size_t)pairs * (maxI / 256);
+        if (!reserve_i8(&ctx->q8_xq, &ctx->q8_xq_cap, (size_t)pairs * maxI) ||
+            !reserve(&ctx->q8_xd, &ctx->q8_xd_cap, nsb * sizeof(float))) return 0;
+        if (ctx->q8_k_bsums_cap < nsb * 16 * sizeof(int16_t)) {
+            if (ctx->q8_k_bsums) gpuFree(ctx->q8_k_bsums);
+            if (!gpu_ok(gpuMalloc(&ctx->q8_k_bsums, nsb * 16 * sizeof(int16_t)), "moe q8_K bsums")) {
+                ctx->q8_k_bsums = NULL; ctx->q8_k_bsums_cap = 0; return 0;
+            }
+            ctx->q8_k_bsums_cap = nsb * 16 * sizeof(int16_t);
+        }
+        int16_t *bs = (int16_t *)ctx->q8_k_bsums;
+        picolm_quantize_q8_K<<<dim3((unsigned)(D / 256), (unsigned)pairs), 256, 0, ctx->stream>>>(
+            ctx->q8_xd, ctx->q8_xq, bs, dxg, D, pairs, 0);
+        if (!resident && (!gpu_ok(gpuEventRecord(cev[di], cs[di]), "moe copy record") ||
+                          !gpu_ok(gpuStreamWaitEvent(ctx->stream, cev[di], 0), "moe copy wait"))) return 0;
+        const dim3 g1((unsigned)((FF + 63) / 64), (unsigned)nt), g2((unsigned)((D + 63) / 64), (unsigned)nt);
+        if (!picolm_kq_q8_K_matmul_hmma_grouped_launch(qt_gate, g1, ctx->stream, dgu, ctx->q8_xq, ctx->q8_xd, bs,
+                dg, pairs, D, FF, (int)(gate_stride / FF), FF, d_tiles[di], gate_stride) ||
+            !picolm_kq_q8_K_matmul_hmma_grouped_launch(qt_up, g1, ctx->stream, dgu2, ctx->q8_xq, ctx->q8_xd, bs,
+                du, pairs, D, FF, (int)(gate_stride / FF), FF, d_tiles[di], gate_stride)) return 0;
+        const size_t m = (size_t)pairs * FF;
+        unsigned nb = (unsigned)((m + 255) / 256); if (nb > 4096) nb = 4096;
+        picolm_glm5_swiglu_kernel<<<nb, 256, 0, ctx->stream>>>(dgu, dgu2, m, clamp_v);
+        picolm_quantize_q8_K<<<dim3((unsigned)(FF / 256), (unsigned)pairs), 256, 0, ctx->stream>>>(
+            ctx->q8_xd, ctx->q8_xq, bs, dgu, FF, pairs, 0);
+        if (!picolm_kq_q8_K_matmul_hmma_grouped_launch(qt_down, g2, ctx->stream, ddwn, ctx->q8_xq, ctx->q8_xd, bs,
+                dd, pairs, FF, D, (int)(down_stride / D), D, d_tiles[di], down_stride)) return 0;
+        return gpu_ok(gpuGetLastError(), "moe grouped");
+    }
     picolm_gpu_tensor_t tg, tu, td;
     memset(&tg, 0, sizeof tg); tg.qtype = (gguf_type_t)qt_gate; tg.I = D; tg.O = FF; tg.device = device;
     tg.row_bytes = gate_stride / FF; tg.block_size = gguf_block_size((gguf_type_t)qt_gate);
@@ -3387,7 +3477,9 @@ picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *curso
                           const int *src, const int *slot, const float *w,
                           const void *gate_w, const void *up_w, const void *down_w,
                           int qt_gate, int qt_up, int qt_down,
-                          size_t gate_stride, size_t down_stride) {
+                          size_t gate_stride, size_t down_stride,
+                          const void *next_gate, const void *next_up, const void *next_down,
+                          size_t next_gate_stride, size_t next_down_stride) {
     if (NE < 1 || pairs < 1 || n < 1 || K < 1 || D < 1 || FF < 1 || pairs != n * K) return 0;
     if (!moe_plain_type(qt_gate) || !moe_plain_type(qt_up) || !moe_plain_type(qt_down)) return 0;
     gpu_device_ctx_t *ctx = find_ctx(device);
@@ -3396,9 +3488,48 @@ picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *curso
     const size_t wbytes = (size_t)NE * (2 * gate_stride + down_stride);
     /* xg, gu, gu2, dwn, then src/slot/w and the shared-expert rows */
     const size_t fl = (size_t)pairs * (2 * (size_t)D + 2 * (size_t)FF) + (size_t)pairs * 3 + (size_t)n * D;
+    /* the slots must also hold the next layer, whose types (strides) may differ */
+    const size_t nbytes = next_gate ? (size_t)NE * (2 * next_gate_stride + next_down_stride) : 0;
+    const size_t slot_bytes = wbytes > nbytes ? wbytes : nbytes;
     uint8_t *wb; float *ab;
-    if (!moe_buffers(di, wbytes, fl * sizeof(float), &wb, &ab)) return 0;
-    uint8_t *dg = wb, *du = dg + (size_t)NE * gate_stride, *dd = du + (size_t)NE * gate_stride;
+    if (!moe_buffers(di, slot_bytes, fl * sizeof(float), &wb, &ab)) return 0;
+    static uint8_t *wb_seen[PICOLM_GPU_MAX_DEVICES];
+    /* Two weight slots for prefetching the next layer's experts during this
+     * one (the chunk routes to practically every expert at >= 256 tokens, so
+     * the whole next layer goes up in three large copies). slot 0 is wb; slot 1
+     * is allocated on first use; without it there is no prefetch. */
+    static uint8_t *slot1[PICOLM_GPU_MAX_DEVICES]; static size_t slot1_cap[PICOLM_GPU_MAX_DEVICES];
+    static const void *owner[PICOLM_GPU_MAX_DEVICES][2];
+    static gpuEvent_t ready_ev[PICOLM_GPU_MAX_DEVICES][2], done_ev[PICOLM_GPU_MAX_DEVICES][2];
+    static int done_rec[PICOLM_GPU_MAX_DEVICES][2], ev_ok[PICOLM_GPU_MAX_DEVICES];
+    static int pf_min = -1;
+    if (pf_min < 0) { const char *e = getenv("PICOLM_MOE_PREFETCH_MIN"); pf_min = e ? atoi(e) : 256; }
+    if (!ev_ok[di]) {
+        ev_ok[di] = 1;
+        for (int i = 0; i < 2; i++)
+            if (gpuEventCreateWithFlags(&ready_ev[di][i], gpuEventDisableTiming) != gpuSuccess ||
+                gpuEventCreateWithFlags(&done_ev[di][i], gpuEventDisableTiming) != gpuSuccess) ev_ok[di] = -1;
+    }
+    const int kq3 = (qt_gate >= 12 && qt_gate <= 14) && (qt_up >= 12 && qt_up <= 14) && (qt_down >= 12 && qt_down <= 14);
+    const int pf_ok = ev_ok[di] == 1 && kq3 && ctx->has_hmma && picolm_gpu_q8_hmma() && D % 256 == 0 && FF % 256 == 0 &&
+                      pf_min > 0 && n >= pf_min && !(getenv("PICOLM_MOE_GROUPED") && atoi(getenv("PICOLM_MOE_GROUPED")) == 0);
+    if (wb != wb_seen[di]) { owner[di][0] = NULL; wb_seen[di] = wb; }   /* slot 0 was reallocated */
+    if (pf_ok && slot1_cap[di] < slot_bytes) {
+        if (slot1[di]) gpuFree(slot1[di]);
+        slot1[di] = NULL; slot1_cap[di] = 0; owner[di][1] = NULL;
+        if (gpuMalloc((void **)&slot1[di], slot_bytes) == gpuSuccess) slot1_cap[di] = slot_bytes;
+        else (void)gpuGetLastError();
+    }
+    uint8_t *slots[2] = { wb, slot1[di] };
+    int cur = -1, resident = 0;
+    if (pf_ok && slot1[di]) {
+        for (int i = 0; i < 2; i++) if (owner[di][i] == gate_w) { cur = i; resident = 1; }
+        if (cur < 0) cur = (owner[di][0] == next_gate) ? 1 : 0;
+    } else {
+        cur = 0; owner[di][0] = owner[di][1] = NULL;   /* plain path: slot 0, nothing resident */
+    }
+    if (!resident) owner[di][cur] = NULL;   /* overwritten by this call's copies */
+    uint8_t *dg = slots[cur], *du = dg + (size_t)NE * gate_stride, *dd = du + (size_t)NE * gate_stride;
     float *dxg = ab, *dgu = dxg + (size_t)pairs * D, *dgu2 = dgu + (size_t)pairs * FF,
           *ddwn = dgu2 + (size_t)pairs * FF;
     int *dsrc = (int *)(ddwn + (size_t)pairs * D), *dslot = dsrc + pairs;
@@ -3409,12 +3540,57 @@ picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *curso
         return 0;
     picolm_moe_gather_kernel<<<(unsigned)pairs, 256, 0, ctx->stream>>>(dxg, x_dev, dsrc, D, x_stride > 0 ? x_stride : D);
     if (!gpu_ok(gpuGetLastError(), "moe gather")) return 0;
+    if (resident && !gpu_ok(gpuStreamWaitEvent(ctx->stream, ready_ev[di][cur], 0), "moe prefetch wait")) return 0;
+    /* this layer's copies (when not prefetched) are queued on the copy stream first */
     if (!moe_expert_loop(ctx, device, di, NE, count, cursor, D, FF, dxg, dgu, dgu2, ddwn, dg, du, dd,
-                         gate_w, up_w, down_w, qt_gate, qt_up, qt_down, gate_stride, down_stride, 0.0f))
+                         gate_w, up_w, down_w, qt_gate, qt_up, qt_down, gate_stride, down_stride, 0.0f, resident, 1))
         return 0;
+    if (pf_ok && slot1[di]) {
+        if (!resident) owner[di][cur] = NULL;   /* slot cur holds only this chunk's routed experts */
+        if (!gpu_ok(gpuEventRecord(done_ev[di][cur], ctx->stream), "moe done record")) return 0;
+        done_rec[di][cur] = 1;
+        /* prefetch the next layer into the other slot once its last compute is done */
+        const int o = 1 - cur;
+        gpuStream_t cs = picolm_moe_copy_stream(di);
+        if (next_gate && next_up && next_down && cs && owner[di][o] != next_gate) {
+            uint8_t *pg = slots[o], *pu = pg + (size_t)NE * next_gate_stride, *pd = pu + (size_t)NE * next_gate_stride;
+            if ((done_rec[di][o] && !gpu_ok(gpuStreamWaitEvent(cs, done_ev[di][o], 0), "moe prefetch slot wait")) ||
+                !gpu_ok(gpuMemcpyAsync(pg, next_gate, (size_t)NE * next_gate_stride, gpuMemcpyHostToDevice, cs), "moe prefetch gate") ||
+                !gpu_ok(gpuMemcpyAsync(pu, next_up, (size_t)NE * next_gate_stride, gpuMemcpyHostToDevice, cs), "moe prefetch up") ||
+                !gpu_ok(gpuMemcpyAsync(pd, next_down, (size_t)NE * next_down_stride, gpuMemcpyHostToDevice, cs), "moe prefetch down") ||
+                !gpu_ok(gpuEventRecord(ready_ev[di][o], cs), "moe prefetch record")) { owner[di][o] = NULL; return 0; }
+            owner[di][o] = next_gate;
+        }
+    }
     g_moe_pend[di].dwn = ddwn; g_moe_pend[di].slot = dslot; g_moe_pend[di].w = dw; g_moe_pend[di].sh = dsh;
     g_moe_pend[di].n = n; g_moe_pend[di].K = K; g_moe_pend[di].D = D;
     return 1;
+}
+
+/* Weighted reduce with the shared expert on the device: out row t = sum_i
+ * w * dwn + sigmoid(gv[t]) * sh row t (gv NULL: gate 1). */
+__global__ void picolm_moe_reduce_dev_kernel(float *out, int out_stride, const float *dwn, const int *slot,
+                                             const float *w, const float *sh, const float *gv, int K, int D) {
+    const int t = (int)gpuBlockIdx_x;
+    const float g = gv ? 1.0f / (1.0f + expf(-gv[t])) : 1.0f;
+    for (int d = (int)gpuThreadIdx_x; d < D; d += (int)gpuBlockDim_x) {
+        float acc = 0.0f;
+        for (int i = 0; i < K; i++) acc += w[(size_t)t * K + i] * dwn[(size_t)slot[(size_t)t * K + i] * D + d];
+        out[(size_t)t * out_stride + d] = acc + g * sh[(size_t)t * D + d];
+    }
+}
+
+extern "C" int
+picolm_gpu_moe_ffn_reduce_dev(int device, float *out_dev, int out_stride, const float *sh_dev, const float *gv_dev) {
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    const int di = device < PICOLM_GPU_MAX_DEVICES ? device : 0;
+    const int n = g_moe_pend[di].n, K = g_moe_pend[di].K, D = g_moe_pend[di].D;
+    if (n < 1 || !sh_dev) return 0;
+    picolm_moe_reduce_dev_kernel<<<(unsigned)n, 256, 0, ctx->stream>>>(out_dev, out_stride > 0 ? out_stride : D,
+        g_moe_pend[di].dwn, g_moe_pend[di].slot, g_moe_pend[di].w, sh_dev, gv_dev, K, D);
+    g_moe_pend[di].n = 0;
+    return gpu_ok(gpuGetLastError(), "moe reduce dev");
 }
 
 /* Finish picolm_gpu_moe_ffn_routed: out_dev rows (out_stride floats apart) = the

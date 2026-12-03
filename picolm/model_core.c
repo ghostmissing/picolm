@@ -2294,11 +2294,15 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                                           c->n_embd, c->n_ff_shexp, device);
                     ok_ = ok_ && picolm_gpu_tensor_upload(&gl->shexp_down, lw->ffn_down_shexp, lw->type_ffn_down_shexp,
                                                           c->n_ff_shexp, c->n_embd, device);
+                    if (ok_ && lw->ffn_gate_inp_shexp)   /* optional: decode computes the gate on the host */
+                        picolm_gpu_tensor_upload(&gl->shexp_gate_inp, lw->ffn_gate_inp_shexp, lw->type_ffn_gate_inp_shexp,
+                                                 c->n_embd, 1, device);
                     if (!ok_) {
                         if (gl->moe_router) { picolm_gpu_tensor_free(gl->moe_router); gl->moe_router = NULL; }
                         if (gl->shexp_gate) { picolm_gpu_tensor_free(gl->shexp_gate); gl->shexp_gate = NULL; }
                         if (gl->shexp_up) { picolm_gpu_tensor_free(gl->shexp_up); gl->shexp_up = NULL; }
                         if (gl->shexp_down) { picolm_gpu_tensor_free(gl->shexp_down); gl->shexp_down = NULL; }
+        if (gl->shexp_gate_inp) { picolm_gpu_tensor_free(gl->shexp_gate_inp); gl->shexp_gate_inp = NULL; }
                     }
                 }
                 /* SSM layer tensors (Qwen3.5) */
@@ -4616,6 +4620,7 @@ void model_free(model_t *m) {
         if (gl->shexp_gate) { picolm_gpu_tensor_free(gl->shexp_gate); gl->shexp_gate = NULL; }
         if (gl->shexp_up) { picolm_gpu_tensor_free(gl->shexp_up); gl->shexp_up = NULL; }
         if (gl->shexp_down) { picolm_gpu_tensor_free(gl->shexp_down); gl->shexp_down = NULL; }
+        if (gl->shexp_gate_inp) { picolm_gpu_tensor_free(gl->shexp_gate_inp); gl->shexp_gate_inp = NULL; }
         if (gl->ffn_up) { picolm_gpu_tensor_free(gl->ffn_up); gl->ffn_up = NULL; }
         if (gl->ffn_down) { picolm_gpu_tensor_free(gl->ffn_down); gl->ffn_down = NULL; }
     }
