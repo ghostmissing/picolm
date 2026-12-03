@@ -6745,7 +6745,24 @@ picolm_gpu_attention_decode_warp_kernel(
     }
 }
 
-/* ---- Decode attention, key tiles (F16 KV) ----
+/* N (2/4/8) consecutive values of a Q8_0 KV row from value d (d % N == 0, so
+ * they sit in one 34-byte block): the scale once, the int8s as 16-bit loads
+ * (blocks are 2-byte aligned). kv_row_dequant() per value cost the attention
+ * kernels most of their time on a Q8_0 cache. */
+template <int N>
+__device__ static inline void q8kv_loadn(float *out, const uint8_t *row, int d) {
+    const uint8_t *b = row + (size_t)(d >> 5) * 34;
+    const float sc = gpu_fp16_to_fp32(*(const uint16_t *)b);
+    const uint16_t *q = (const uint16_t *)(b + 2 + (d & 31));
+#pragma unroll
+    for (int i = 0; i < N / 2; i++) {
+        const uint16_t u = q[i];
+        out[2 * i] = sc * (float)(int8_t)(u & 0xFF);
+        out[2 * i + 1] = sc * (float)(int8_t)(u >> 8);
+    }
+}
+
+/* ---- Decode attention, key tiles (F16 or Q8_0 KV) ----
  *
  * The warp-per-key kernel above spends each key on G warp-wide score
  * reductions, G exps and a branchy softmax update: ~260 GB/s of KV on a V100
@@ -6757,7 +6774,7 @@ picolm_gpu_attention_decode_warp_kernel(
  * shared memory, and P.V walks the tile's V rows with coalesced loads, lane l
  * owning DPL dimensions as in the warp kernel. Same partial format, so the
  * merge kernel finishes it unchanged. */
-template <int G, int DPL>
+template <int G, int DPL, int Q8>
 __global__ void __launch_bounds__(128)
 picolm_gpu_attention_decode_tile_kernel(
         float *partial_max, float *partial_sum, float *partial_acc,
@@ -6786,6 +6803,9 @@ picolm_gpu_attention_decode_tile_kernel(
     const size_t layer_base = (size_t)layer_ordinal * max_seq_len * pos_stride;
     const __half *kb = (const __half *)kv_k + layer_base + (size_t)kv_h * (kv_head_stride_bytes / 2);
     const __half *vb = (const __half *)kv_v + layer_base + (size_t)kv_h * (kv_head_stride_v_bytes / 2) + d0;
+    /* Q8_0: byte addressing, kv_pos_stride_bytes per position */
+    const uint8_t *kb8 = (const uint8_t *)kv_k + (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes + (size_t)kv_h * kv_head_stride_bytes;
+    const uint8_t *vb8 = (const uint8_t *)kv_v + (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes + (size_t)kv_h * kv_head_stride_v_bytes;
 
     const float scale = 1.0f / sqrtf((float)head_dim);
     for (int e = tid; e < G * head_dim; e += 128) {
@@ -6809,13 +6829,17 @@ picolm_gpu_attention_decode_tile_kernel(
         for (int g = 0; g < G; g++) sc[g] = 0.0f;
         if (t < t1) {
             const uint4 *kr = (const uint4 *)(kb + (size_t)t * pos_stride);
+            const uint8_t *kr8 = kb8 + (size_t)t * kv_pos_stride_bytes;
 #pragma unroll 4
             for (int c = 0; c < head_dim / 8; c++) {
-                const uint4 raw = kr[c];
-                const __half2 *h2 = (const __half2 *)&raw;
                 float kf[8];
+                if (Q8) q8kv_loadn<8>(kf, kr8, 8 * c);
+                else {
+                    const uint4 raw = kr[c];
+                    const __half2 *h2 = (const __half2 *)&raw;
 #pragma unroll
-                for (int e = 0; e < 4; e++) { const float2 f = __half22float2(h2[e]); kf[2 * e] = f.x; kf[2 * e + 1] = f.y; }
+                    for (int e = 0; e < 4; e++) { const float2 f = __half22float2(h2[e]); kf[2 * e] = f.x; kf[2 * e + 1] = f.y; }
+                }
 #pragma unroll
                 for (int g = 0; g < G; g++) {
                     if (g >= kv_mul) break;
@@ -6844,7 +6868,8 @@ picolm_gpu_attention_decode_tile_kernel(
 #pragma unroll 4
         for (int j = 0; j < nv; j++) {
             float v[DPL];
-            adw_load<DPL>(v, vb + (size_t)(tb + j) * pos_stride);
+            if (Q8) q8kv_loadn<DPL>(v, vb8 + (size_t)(tb + j) * kv_pos_stride_bytes, d0);
+            else adw_load<DPL>(v, vb + (size_t)(tb + j) * pos_stride);
 #pragma unroll
             for (int g = 0; g < G; g++) {
                 if (g >= kv_mul) break;
@@ -6894,10 +6919,14 @@ int picolm_gpu_attention_decode_warp_launch(dim3 grid, gpuStream_t stream,
      * the warp kernel) */
     static int tile = -1;
     if (tile < 0) { const char *e = getenv("PICOLM_ATTN_DECODE_TILE"); tile = !(e && atoi(e) == 0); }
-    if (tile && kv_type == 0 && chunk_size >= 64) {
+    if (tile && (kv_type == 0 || kv_type == 1) && chunk_size >= 64) {
 #define ADT_CASE(G, D) \
         if (g == G && head_dim == 32 * D) { \
-            picolm_gpu_attention_decode_tile_kernel<G, D><<<grid, 128, 0, stream>>>( \
+            if (kv_type) picolm_gpu_attention_decode_tile_kernel<G, D, 1><<<grid, 128, 0, stream>>>( \
+                partial_max, partial_sum, partial_acc, q_dev, kv_k, kv_v, layer_ordinal, pos, \
+                n_heads, n_kv_heads, max_seq_len, kv_pos_stride_bytes, kv_head_stride_bytes, \
+                kv_head_stride_v_bytes, n_splits, chunk_size, n_swa); \
+            else picolm_gpu_attention_decode_tile_kernel<G, D, 0><<<grid, 128, 0, stream>>>( \
                 partial_max, partial_sum, partial_acc, q_dev, kv_k, kv_v, layer_ordinal, pos, \
                 n_heads, n_kv_heads, max_seq_len, kv_pos_stride_bytes, kv_head_stride_bytes, \
                 kv_head_stride_v_bytes, n_splits, chunk_size, n_swa); \
@@ -7402,7 +7431,14 @@ picolm_gpu_attention_prefill_hmma_kernel(
             if (t0 + t < kv_end && kv_type == 0) {
                 kq = *(const uint4 *)(kbase + (size_t)(t0 + t) * pos_stride + d);
                 vq = *(const uint4 *)(vbase + (size_t)(t0 + t) * pos_stride + d);
-            } else if (t0 + t < kv_end) {   /* Q8_0 / Q4_0 */
+            } else if (t0 + t < kv_end && kv_type == 1) {   /* Q8_0: one scale, 16-bit loads */
+                size_t ko = kbo + (size_t)(t0 + t) * kv_pos_stride_bytes, vo = vbo + (size_t)(t0 + t) * kv_pos_stride_bytes;
+                __half *kh = (__half *)&kq, *vh = (__half *)&vq;
+                float kf[8], vf[8];
+                q8kv_loadn<8>(kf, (const uint8_t *)kv_k + ko, d);
+                q8kv_loadn<8>(vf, (const uint8_t *)kv_v + vo, d);
+                for (int e = 0; e < 8; e++) { kh[e] = __float2half(kf[e]); vh[e] = __float2half(vf[e]); }
+            } else if (t0 + t < kv_end) {   /* Q4_0 */
                 size_t ko = kbo + (size_t)(t0 + t) * kv_pos_stride_bytes, vo = vbo + (size_t)(t0 + t) * kv_pos_stride_bytes;
                 __half *kh = (__half *)&kq, *vh = (__half *)&vq;
                 for (int e = 0; e < 8; e++) {
@@ -7550,7 +7586,14 @@ picolm_gpu_attention_prefill_hmma_kernel_t(
             if (t0 + t < kv_end && kv_type == 0) {
                 kq = *(const uint4 *)(kbase + (size_t)(t0 + t) * pos_stride + d);
                 vq = *(const uint4 *)(vbase + (size_t)(t0 + t) * pos_stride + d);
-            } else if (t0 + t < kv_end) {   /* Q8_0 / Q4_0 */
+            } else if (t0 + t < kv_end && kv_type == 1) {   /* Q8_0: one scale, 16-bit loads */
+                size_t ko = kbo + (size_t)(t0 + t) * kv_pos_stride_bytes, vo = vbo + (size_t)(t0 + t) * kv_pos_stride_bytes;
+                __half *kh = (__half *)&kq, *vh = (__half *)&vq;
+                float kf[8], vf[8];
+                q8kv_loadn<8>(kf, (const uint8_t *)kv_k + ko, d);
+                q8kv_loadn<8>(vf, (const uint8_t *)kv_v + vo, d);
+                for (int e = 0; e < 8; e++) { kh[e] = __float2half(kf[e]); vh[e] = __float2half(vf[e]); }
+            } else if (t0 + t < kv_end) {   /* Q4_0 */
                 size_t ko = kbo + (size_t)(t0 + t) * kv_pos_stride_bytes, vo = vbo + (size_t)(t0 + t) * kv_pos_stride_bytes;
                 __half *kh = (__half *)&kq, *vh = (__half *)&vq;
                 for (int e = 0; e < 8; e++) {
