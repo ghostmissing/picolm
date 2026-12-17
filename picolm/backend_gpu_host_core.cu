@@ -2,7 +2,8 @@
 #include "backend_gpu_kernels.cuh"
 /* Upload IQ4_NL as is (no Q8_0 conversion): the VRAM-resident MoE experts,
  * which only the IQ expert kernels read. */
-/* y[s][o] = W[o] . x[s] for F32 W [O][I]: block s, x row in shared memory, warp per output. */
+/* y[s][o] = W[o] . x[s] for F32 W [O][I]: block s, x row in shared memory, warp per output,
+ * double accumulation. */
 __global__ void __launch_bounds__(256)
 picolm_f32_gemm_rows(float *y, const float *x, const float *w, int I, int O, int xs, int ys) {
     extern __shared__ float xr[];
@@ -12,13 +13,15 @@ picolm_f32_gemm_rows(float *y, const float *x, const float *w, int I, int O, int
     gpuSyncthreads();
     for (int o = warp; o < O; o += 8) {
         const float4 *w4 = (const float4 *)(w + (size_t)o * I);
-        float a = 0.0f;
+        /* double accumulation, as picolm_quant_matmul: router logits sit on
+         * near-ties, and a float sum flips experts (PPL +0.2% on a Qwen MoE) */
+        double a = 0.0;
         for (int i = lane; i < I / 4; i += 32) {
             const float4 wv = w4[i], xv = ((const float4 *)xr)[i];
-            a = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, a))));
+            a += (double)(wv.x * xv.x) + (double)(wv.y * xv.y) + (double)(wv.z * xv.z) + (double)(wv.w * xv.w);
         }
-        for (int m = 16; m > 0; m >>= 1) a += gpuShflXorSync(0xFFFFFFFFu, a, m);
-        if (lane == 0) y[(size_t)s * ys + o] = a;
+        for (int m = 16; m > 0; m >>= 1) a += __shfl_xor_sync(0xFFFFFFFFu, a, m);
+        if (lane == 0) y[(size_t)s * ys + o] = (float)a;
     }
 }
 
@@ -3720,8 +3723,13 @@ picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *curso
                 gpuEventCreateWithFlags(&done_ev[di][i], gpuEventDisableTiming) != gpuSuccess) ev_ok[di] = -1;
     }
     const int kq3 = (qt_gate >= 12 && qt_gate <= 14) && (qt_up >= 12 && qt_up <= 14) && (qt_down >= 12 && qt_down <= 14);
-    const int pf_ok = ev_ok[di] == 1 && kq3 && ctx->has_hmma && picolm_gpu_q8_hmma() && D % 256 == 0 && FF % 256 == 0 &&
-                      pf_min > 0 && n >= pf_min && !(getenv("PICOLM_MOE_GROUPED") && atoi(getenv("PICOLM_MOE_GROUPED")) == 0);
+    /* the fp16 expert path (IQ types) also reads whole layers from the slots */
+    const int h16x = ctx->has_hmma && (moe_h16_type(qt_gate) || moe_h16_type(qt_up) || moe_h16_type(qt_down)) &&
+                     picolm_h16_supported(qt_gate) && picolm_h16_supported(qt_up) && picolm_h16_supported(qt_down) &&
+                     D % 256 == 0 && FF % 32 == 0;
+    const int pf_ok = ev_ok[di] == 1 && pf_min > 0 && n >= pf_min &&
+                      ((kq3 && ctx->has_hmma && picolm_gpu_q8_hmma() && D % 256 == 0 && FF % 256 == 0 &&
+                        !(getenv("PICOLM_MOE_GROUPED") && atoi(getenv("PICOLM_MOE_GROUPED")) == 0)) || h16x);
     if (wb != wb_seen[di]) { owner[di][0] = NULL; wb_seen[di] = wb; }   /* slot 0 was reallocated */
     if (pf_ok && slot1_cap[di] < slot_bytes) {
         if (slot1[di]) gpuFree(slot1[di]);

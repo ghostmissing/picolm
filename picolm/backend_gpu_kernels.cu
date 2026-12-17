@@ -2338,22 +2338,6 @@ picolm_dequant_f16(__half *dst, const void *weights, int qtype, int I, int O, in
                 const int q = (int)(((k >> 1) ? (ql[l] >> 4) : (ql[l] & 0xF)) | (((qh[l] >> (2 * k)) & 3) << 4)) - 32;
                 v[l] = d * (float)scs[8 * ch + l / 16 + 2 * k] * (float)q;
             }
-        } else if (qtype == 20) {                           /* IQ4_NL: d qs[16], 32 values */
-            const uint8_t *b = wr + (size_t)c * 18;
-            const float d = gpu_fp16_to_fp32((uint16_t)(b[0] | (b[1] << 8)));
-            for (int l = 0; l < 16; l++) {
-                v[l] = d * (float)kvalues_iq4nl_dev[b[2 + l] & 0xF];
-                v[l + 16] = d * (float)kvalues_iq4nl_dev[b[2 + l] >> 4];
-            }
-        } else if (qtype == 16 || qtype == 17 || qtype == 18 || qtype == 22) {   /* IQ2_XXS/IQ2_XS/IQ3_XXS/IQ2_S */
-            const int j = c & 7, sb = c >> 3;
-            const int bs = qtype == 16 ? 66 : qtype == 17 ? 74 : qtype == 18 ? 98 : 82;
-            const uint8_t *b = wr + (size_t)sb * bs;
-            for (int l = 0; l < 32; l++)
-                v[l] = qtype == 16 ? dequant_iq2_xxs(b, 32 * j + l)
-                     : qtype == 17 ? dequant_iq2_xs(b, 32 * j + l)
-                     : qtype == 18 ? dequant_iq3_xxs(b, 32 * j + l)
-                     :               dequant_iq2_s(b, 32 * j + l);
         } else {                                            /* IQ3_S (21) */
             const int j = c & 7, sb = c >> 3, pp = j >> 1, lo = j & 1;
             const uint8_t *b = wr + (size_t)sb * IQ3S_BLK;
@@ -2372,6 +2356,39 @@ picolm_dequant_f16(__half *dst, const void *weights, int qtype, int I, int O, in
     }
 }
 
+/* The IQ grid types and IQ4_NL to fp16 (glm4moe experts and projections), kept
+ * out of picolm_dequant_f16 so its K-quant/Q8_0 code is not affected. One
+ * thread per 32 values, as there. */
+template <int QT>
+__global__ void __launch_bounds__(256)
+picolm_dequant_f16_iq(__half *dst, const void *weights, int I, int O, int row_bytes) {
+    const int per_row = I / 32;
+    const size_t n = (size_t)O * per_row;
+    for (size_t t = gpuBlockIdx_x * (size_t)gpuBlockDim_x + gpuThreadIdx_x; t < n; t += (size_t)gpuGridDim_x * gpuBlockDim_x) {
+        const int row = (int)(t / per_row), c = (int)(t % per_row);
+        const uint8_t *wr = (const uint8_t *)weights + (size_t)row * row_bytes;
+        float v[32];
+        if (QT == 20) {                                     /* IQ4_NL: d qs[16] */
+            const uint8_t *b = wr + (size_t)c * 18;
+            const float d = gpu_fp16_to_fp32((uint16_t)(b[0] | (b[1] << 8)));
+            for (int l = 0; l < 16; l++) {
+                v[l] = d * (float)kvalues_iq4nl_dev[b[2 + l] & 0xF];
+                v[l + 16] = d * (float)kvalues_iq4nl_dev[b[2 + l] >> 4];
+            }
+        } else {
+            const int j = c & 7, sb = c >> 3;
+            const int bs = QT == 16 ? 66 : QT == 17 ? 74 : QT == 18 ? 98 : 82;
+            const uint8_t *b = wr + (size_t)sb * bs;
+            for (int l = 0; l < 32; l++)
+                v[l] = QT == 16 ? dequant_iq2_xxs(b, 32 * j + l)
+                     : QT == 17 ? dequant_iq2_xs(b, 32 * j + l)
+                     : QT == 18 ? dequant_iq3_xxs(b, 32 * j + l)
+                     :            dequant_iq2_s(b, 32 * j + l);
+        }
+        h16_store32(dst + (size_t)row * I + 32 * c, v);
+    }
+}
+
 int picolm_h16_supported(int qtype) {
     return qtype == 8 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 21 ||
            qtype == 16 || qtype == 17 || qtype == 18 || qtype == 20 || qtype == 22;
@@ -2383,7 +2400,14 @@ int picolm_dequant_f16_launch(gpuStream_t stream, __half *dst, const void *weigh
     if (!picolm_h16_supported(qtype) || I % picolm_h16_block(qtype)) return 0;
     const size_t n = (size_t)O * (I / 32);
     unsigned nb = (unsigned)((n + 255) / 256); if (nb > 4096) nb = 4096;
-    picolm_dequant_f16<<<nb, 256, 0, stream>>>(dst, weights, qtype, I, O, row_bytes);
+    switch (qtype) {
+    case 16: picolm_dequant_f16_iq<16><<<nb, 256, 0, stream>>>(dst, weights, I, O, row_bytes); break;
+    case 17: picolm_dequant_f16_iq<17><<<nb, 256, 0, stream>>>(dst, weights, I, O, row_bytes); break;
+    case 18: picolm_dequant_f16_iq<18><<<nb, 256, 0, stream>>>(dst, weights, I, O, row_bytes); break;
+    case 20: picolm_dequant_f16_iq<20><<<nb, 256, 0, stream>>>(dst, weights, I, O, row_bytes); break;
+    case 22: picolm_dequant_f16_iq<22><<<nb, 256, 0, stream>>>(dst, weights, I, O, row_bytes); break;
+    default: picolm_dequant_f16<<<nb, 256, 0, stream>>>(dst, weights, qtype, I, O, row_bytes); break;
+    }
     return 1;
 }
 
