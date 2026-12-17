@@ -765,6 +765,15 @@ int picolm_gpu_rope_apply_batched(float *x, int n_heads, int head_dim,
                                    int half_dim, int start_pos, int S,
                                    int rope_type, int device);
 
+/* Next tensor uploads keep IQ4_NL native (no Q8_0 conversion). */
+void picolm_gpu_upload_native(int on);
+int picolm_gpu_moe_decode_iq_dev(int device, void *gate_t, void *up_t, void *down_t, const float *bias_dev,
+                                 float scale, int norm, const float *logits_dev, const float *x_dev, float *out_dev,
+                                 int NE, int K, int D, int FF);
+
+/* Row bias on device: x[r*stride + i] += bias[i], r < n, i < dim (stride 0 = dim). */
+int picolm_gpu_bias_add_rows(float *x, const float *bias, int n, int dim, int stride, int device);
+
 /* Residual add on device: out[i] = a[i] + b[i] for i = 0..n-1.
  * All device pointers. Returns 1 on success. */
 int picolm_gpu_residual_add(float *out, const float *a, const float *b,

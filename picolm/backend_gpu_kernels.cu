@@ -2338,6 +2338,22 @@ picolm_dequant_f16(__half *dst, const void *weights, int qtype, int I, int O, in
                 const int q = (int)(((k >> 1) ? (ql[l] >> 4) : (ql[l] & 0xF)) | (((qh[l] >> (2 * k)) & 3) << 4)) - 32;
                 v[l] = d * (float)scs[8 * ch + l / 16 + 2 * k] * (float)q;
             }
+        } else if (qtype == 20) {                           /* IQ4_NL: d qs[16], 32 values */
+            const uint8_t *b = wr + (size_t)c * 18;
+            const float d = gpu_fp16_to_fp32((uint16_t)(b[0] | (b[1] << 8)));
+            for (int l = 0; l < 16; l++) {
+                v[l] = d * (float)kvalues_iq4nl_dev[b[2 + l] & 0xF];
+                v[l + 16] = d * (float)kvalues_iq4nl_dev[b[2 + l] >> 4];
+            }
+        } else if (qtype == 16 || qtype == 17 || qtype == 18 || qtype == 22) {   /* IQ2_XXS/IQ2_XS/IQ3_XXS/IQ2_S */
+            const int j = c & 7, sb = c >> 3;
+            const int bs = qtype == 16 ? 66 : qtype == 17 ? 74 : qtype == 18 ? 98 : 82;
+            const uint8_t *b = wr + (size_t)sb * bs;
+            for (int l = 0; l < 32; l++)
+                v[l] = qtype == 16 ? dequant_iq2_xxs(b, 32 * j + l)
+                     : qtype == 17 ? dequant_iq2_xs(b, 32 * j + l)
+                     : qtype == 18 ? dequant_iq3_xxs(b, 32 * j + l)
+                     :               dequant_iq2_s(b, 32 * j + l);
         } else {                                            /* IQ3_S (21) */
             const int j = c & 7, sb = c >> 3, pp = j >> 1, lo = j & 1;
             const uint8_t *b = wr + (size_t)sb * IQ3S_BLK;
@@ -2356,10 +2372,15 @@ picolm_dequant_f16(__half *dst, const void *weights, int qtype, int I, int O, in
     }
 }
 
-int picolm_h16_supported(int qtype) { return qtype == 8 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 21; }
+int picolm_h16_supported(int qtype) {
+    return qtype == 8 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 21 ||
+           qtype == 16 || qtype == 17 || qtype == 18 || qtype == 20 || qtype == 22;
+}
+/* Values per quant block along I: 32 for Q8_0 / IQ4_NL, else 256. */
+int picolm_h16_block(int qtype) { return (qtype == 8 || qtype == 20) ? 32 : 256; }
 
 int picolm_dequant_f16_launch(gpuStream_t stream, __half *dst, const void *weights, int qtype, int I, int O, int row_bytes) {
-    if (!picolm_h16_supported(qtype) || I % (qtype == 8 ? 32 : 256)) return 0;
+    if (!picolm_h16_supported(qtype) || I % picolm_h16_block(qtype)) return 0;
     const size_t n = (size_t)O * (I / 32);
     unsigned nb = (unsigned)((n + 255) / 256); if (nb > 4096) nb = 4096;
     picolm_dequant_f16<<<nb, 256, 0, stream>>>(dst, weights, qtype, I, O, row_bytes);
@@ -6913,7 +6934,7 @@ int picolm_gpu_attention_decode_warp_launch(dim3 grid, gpuStream_t stream,
         size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes,
         int n_splits, int chunk_size, int n_swa, int kv_type) {
     int kv_mul = n_heads / n_kv_heads;
-    int g = kv_mul <= 1 ? 1 : kv_mul <= 2 ? 2 : kv_mul <= 4 ? 4 : kv_mul <= 8 ? 8 : 0;
+    int g = kv_mul <= 1 ? 1 : kv_mul <= 2 ? 2 : kv_mul <= 4 ? 4 : kv_mul <= 8 ? 8 : kv_mul <= 16 ? 16 : 0;
     /* F16 KV with at least 64 keys per split: the key-tile kernel (fewer keys
      * leave its 32-key tiles mostly empty; PICOLM_ATTN_DECODE_TILE=0: always
      * the warp kernel) */
@@ -6950,6 +6971,7 @@ int picolm_gpu_attention_decode_warp_launch(dim3 grid, gpuStream_t stream,
     ADW_CASE(2, 2) ADW_CASE(2, 4) ADW_CASE(2, 8)
     ADW_CASE(4, 2) ADW_CASE(4, 4) ADW_CASE(4, 8)
     ADW_CASE(8, 2) ADW_CASE(8, 4) ADW_CASE(8, 8)
+    ADW_CASE(16, 2) ADW_CASE(16, 4)   /* GLM-4.5-Air: 12 query heads per KV head (head_dim <= 128) */
 #undef ADW_CASE
     return 0;
 }
@@ -9365,4 +9387,148 @@ extern "C" void
 picolm_gpu_set_attn_scale(float scale) {
     gpuMemcpyToSymbol(picolm_gpu_d_attn_scale, &scale, sizeof(float), 0,
                       gpuMemcpyHostToDevice);
+}
+
+/* ---- MoE decode, IQ experts resident in VRAM (GLM-4.5-Air IQ2_M-style mixes) ----
+ * picolm_moe_topk_sig_kernel: sigmoid router with expert bias (glm4moe /
+ * DeepSeek-V3 noaux_tc without groups): select the top K of sigmoid(l) + bias,
+ * weights = sigmoid(l) of the chosen, renormalised (norm) and times scale.
+ * Fills the GEMV weight tables like picolm_moe_topk_kernel (no shared slot).
+ * One warp. */
+template <int NV>
+__global__ void __launch_bounds__(32)
+picolm_moe_topk_sig_kernel(const float *logits, const float *bias, int NE, int K, float scale, int norm,
+                           int *ids, float *w, float *sg,
+                           const uint8_t *bg, const uint8_t *bu, const uint8_t *bd, size_t gs, size_t ds,
+                           const void **tab_gu, const void **tab_d) {
+    const int lane = (int)gpuThreadIdx_x;
+    float lv[NV];
+#pragma unroll
+    for (int j = 0; j < NV; j++) {
+        const int e = 32 * j + lane;
+        lv[j] = e < NE ? 1.0f / (1.0f + expf(-logits[e])) + (bias ? bias[e] : 0.0f) : -INFINITY;
+    }
+    float sum = 0.0f, sel = 0.0f;
+    int myid = 0;
+    for (int k = 0; k < K; k++) {
+        float bv = -INFINITY; int bi = 0x7fffffff;
+#pragma unroll
+        for (int j = 0; j < NV; j++) if (lv[j] > bv) { bv = lv[j]; bi = 32 * j + lane; }
+        for (int m = 16; m > 0; m >>= 1) {
+            const float ov = gpuShflXorSync(0xFFFFFFFFu, bv, m);
+            const int oi = gpuShflXorSync(0xFFFFFFFFu, bi, m);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if ((bi & 31) == lane) {
+#pragma unroll
+            for (int j = 0; j < NV; j++) if (32 * j + lane == bi) lv[j] = -INFINITY;
+        }
+        const float p = 1.0f / (1.0f + expf(-logits[bi]));
+        sum += p;
+        if (lane == k) { myid = bi; sel = p; }
+    }
+    if (norm) scale /= fmaxf(sum, 6.103515625e-5f);
+    if (lane < K) {
+        ids[lane] = myid;
+        w[lane] = sel * scale;
+        tab_gu[lane] = bg + (size_t)myid * gs;
+        tab_gu[K + lane] = bu + (size_t)myid * gs;
+        tab_d[lane] = bd + (size_t)myid * ds;
+    }
+    if (lane == 0) *sg = 1.0f;
+}
+
+/* y[slot][o] = W_slot[o] . x_slot, float x (x_shared: one x for all slots,
+ * else x + slot * I). One warp per row; per 256-value super-block lane g
+ * decodes 8 values (one grid code), for IQ4_NL one 32-value block per lane.
+ * The grid tables are staged in shared memory. QT: 17 IQ2_XS, 18 IQ3_XXS,
+ * 20 IQ4_NL, 22 IQ2_S. */
+#define IQG_ROWS 8
+template <int QT>
+__global__ void __launch_bounds__(32 * IQG_ROWS)
+picolm_iq_gemv_moe(float *y, const float *x, const void *const *wtab, int I, int O, int row_bytes, int x_shared) {
+    __shared__ uint64_t g64[QT == 22 ? 1024 : QT == 17 ? 512 : 1];
+    __shared__ uint32_t g32[QT == 18 ? 256 : 1];
+    __shared__ uint8_t ks[128];
+    const int tid = (int)gpuThreadIdx_x, lane = tid & 31, warp = tid >> 5;
+    if (QT == 17) for (int i = tid; i < 512; i += 32 * IQG_ROWS) g64[i] = picolm_iq2xs_grid_dev[i];
+    if (QT == 22) for (int i = tid; i < 1024; i += 32 * IQG_ROWS) g64[i] = picolm_iq2s_grid_dev[i];
+    if (QT == 18) for (int i = tid; i < 256; i += 32 * IQG_ROWS) g32[i] = picolm_iq3xxs_grid_dev[i];
+    if (QT == 17 || QT == 18) for (int i = tid; i < 128; i += 32 * IQG_ROWS) ks[i] = picolm_ksigns_iq2xs_dev[i];
+    gpuSyncthreads();
+    const int slot = (int)gpuBlockIdx_y, o = (int)gpuBlockIdx_x * IQG_ROWS + warp;
+    if (o >= O) return;
+    const uint8_t *wr = (const uint8_t *)wtab[slot] + (size_t)o * row_bytes;
+    const float *xs = x + (x_shared ? 0 : (size_t)slot * I);
+    float acc = 0.0f;
+    if (QT == 20) {
+        for (int b = lane; b < I / 32; b += 32) {
+            const uint8_t *bp = wr + (size_t)b * 18;
+            const float d = gpu_fp16_to_fp32((uint16_t)(bp[0] | (bp[1] << 8)));
+            const float *xb = xs + 32 * b;
+            float s = 0.0f;
+#pragma unroll
+            for (int l = 0; l < 16; l++) {
+                const uint8_t q = bp[2 + l];
+                s += (float)kvalues_iq4nl_dev[q & 0xF] * xb[l] + (float)kvalues_iq4nl_dev[q >> 4] * xb[l + 16];
+            }
+            acc += d * s;
+        }
+    } else {
+        const int bs = QT == 17 ? 74 : QT == 18 ? 98 : 82;
+        const int ib32 = lane >> 2, l = lane & 3;
+        for (int b = 0; b < I / 256; b++) {
+            const uint8_t *bp = wr + (size_t)b * bs;
+            const float d = gpu_fp16_to_fp32((uint16_t)(bp[0] | (bp[1] << 8)));
+            const float *xg = xs + 256 * b + 8 * lane;
+            uint64_t g; uint8_t sgn; float db;
+            if (QT == 17) {
+                const uint16_t code = (uint16_t)(bp[2 + 2 * lane] | (bp[3 + 2 * lane] << 8));
+                const uint8_t sc = bp[66 + ib32];
+                db = d * (0.5f + (float)(((l >> 1) ? (sc >> 4) : sc) & 0xF)) * 0.25f;
+                g = g64[code & 511u]; sgn = ks[code >> 9];
+            } else if (QT == 22) {
+                const int gi = (int)bp[2 + lane] | (((int)bp[66 + ib32] << (8 - 2 * l)) & 0x300);
+                const uint8_t sc = bp[74 + ib32];
+                db = d * (0.5f + (float)(((l >> 1) ? (sc >> 4) : sc) & 0xF)) * 0.25f;
+                g = g64[gi]; sgn = bp[34 + lane];
+            } else {   /* IQ3_XXS */
+                const uint8_t *sas = bp + 2 + 64 + 4 * ib32;
+                const uint32_t aux = (uint32_t)sas[0] | ((uint32_t)sas[1] << 8) | ((uint32_t)sas[2] << 16) | ((uint32_t)sas[3] << 24);
+                db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+                g = (uint64_t)g32[bp[2 + 2 * lane]] | ((uint64_t)g32[bp[3 + 2 * lane]] << 32);
+                sgn = ks[(aux >> (7 * l)) & 127];
+            }
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                const float v = (float)(uint8_t)(g >> (8 * j));
+                s += ((sgn >> j) & 1 ? -v : v) * xg[j];
+            }
+            acc += db * s;
+        }
+    }
+    for (int m = 16; m > 0; m >>= 1) acc += gpuShflXorSync(0xFFFFFFFFu, acc, m);
+    if (lane == 0) y[(size_t)slot * O + o] = acc;
+}
+
+int picolm_iq_gemv_moe_launch(int qt, gpuStream_t stream, float *y, const float *x, const void *const *wtab,
+                              int I, int O, int row_bytes, int S, int x_shared) {
+    dim3 grid((unsigned)((O + IQG_ROWS - 1) / IQG_ROWS), (unsigned)S);
+    if (qt == 20) { if (I % 32) return 0; picolm_iq_gemv_moe<20><<<grid, 32 * IQG_ROWS, 0, stream>>>(y, x, wtab, I, O, row_bytes, x_shared); }
+    else if (I % 256) return 0;
+    else if (qt == 17) picolm_iq_gemv_moe<17><<<grid, 32 * IQG_ROWS, 0, stream>>>(y, x, wtab, I, O, row_bytes, x_shared);
+    else if (qt == 18) picolm_iq_gemv_moe<18><<<grid, 32 * IQG_ROWS, 0, stream>>>(y, x, wtab, I, O, row_bytes, x_shared);
+    else if (qt == 22) picolm_iq_gemv_moe<22><<<grid, 32 * IQG_ROWS, 0, stream>>>(y, x, wtab, I, O, row_bytes, x_shared);
+    else return 0;
+    return 1;
+}
+
+int picolm_moe_topk_sig_launch(gpuStream_t stream, const float *logits, const float *bias, int NE, int K, float scale,
+                               int norm, int *ids, float *w, float *sg, const uint8_t *bg, const uint8_t *bu,
+                               const uint8_t *bd, size_t gs, size_t ds, const void **tab_gu, const void **tab_d) {
+    if (NE <= 256) picolm_moe_topk_sig_kernel<8><<<1, 32, 0, stream>>>(logits, bias, NE, K, scale, norm, ids, w, sg, bg, bu, bd, gs, ds, tab_gu, tab_d);
+    else if (NE <= 1024) picolm_moe_topk_sig_kernel<32><<<1, 32, 0, stream>>>(logits, bias, NE, K, scale, norm, ids, w, sg, bg, bu, bd, gs, ds, tab_gu, tab_d);
+    else return 0;
+    return 1;
 }
