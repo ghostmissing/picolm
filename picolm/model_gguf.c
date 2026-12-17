@@ -1442,6 +1442,10 @@ int parse_gguf(model_t *m, int max_seq_len) {
                 if (arch.len == 7 && memcmp(arch.str, "granite", 7) == 0) {
                     cfg->is_granite = 1;
                 }
+                /* Check for Gemma 4: "gemma4" (own loader, model_gemma4.c) */
+                if (arch.len == 6 && memcmp(arch.str, "gemma4", 6) == 0) {
+                    cfg->is_gemma4 = 1;
+                }
                 /* Check for Mistral/Ministral 3: "mistral3" */
                 if (arch.len == 8 && memcmp(arch.str, "mistral3", 8) == 0) {
                     cfg->is_mistral3 = 1;
@@ -2196,6 +2200,9 @@ int parse_gguf(model_t *m, int max_seq_len) {
             int dummy; skip_meta_value(&r, vtype, &dummy);
         }
     }
+
+    /* Gemma 4: the gemma4.* keys are read by model_gemma4.c */
+    if (cfg->is_gemma4 && gemma4_parse_meta(m) != 0) return -1;
 
     /* Resolve YaRN original context length: if the GGUF didn't give an
      * explicit "*.rope.scaling.original_context_length", default to the
