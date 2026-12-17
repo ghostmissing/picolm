@@ -424,19 +424,19 @@ __global__ void g4k_attn_combine(float *out, const float *pm, const float *pl, c
 
 /* ---------------------------------------------------------------- MoE */
 
-/* logits[t][e] = Wr[e] . xr[t]  (Wr F32 [E][D]); grid S, block 256 */
+/* logits[t][e] = Wr[e] . xr[t]  (Wr F32 [E][D]); grid (ceil(E/8), S), block 256 */
 __global__ void g4k_router(float *logits, const float *xr, const float *Wr, int D, int E) {
     extern __shared__ float xs[];
-    const int t = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    const int t = blockIdx.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int i = threadIdx.x; i < D; i += blockDim.x) xs[i] = xr[(size_t)t * D + i];
     __syncthreads();
-    for (int e = w; e < E; e += nw) {
+    { int e = blockIdx.x * 8 + w; if (e < E) {
         const float *wr = Wr + (size_t)e * D;
         float s = 0.0f;
         for (int i = lane; i < D; i += 32) s += wr[i] * xs[i];
         s = g4_warp_sum(s);
         if (lane == 0) logits[(size_t)t * E + e] = s;
-    }
+    } }
 }
 
 /* softmax over E, top-K, renormalise, times the per-expert scale. grid S, block 32. */
@@ -539,6 +539,218 @@ __global__ void g4k_moe_combine(float *y, const float *dn, const int *pidx, cons
     }
 }
 
+/* ------------------------------------- attention prefill as two GEMMs
+ *
+ * S = Q K^T (f32), P = masked softmax(S) (f16, normalised), O = P V, per
+ * query head. The GEMM is picolm's Volta fp16 tile (128 x 128, 8 warps,
+ * mma.m8n8k4, K steps of 32 double-buffered through registers), extended
+ * with strides, a batch index (blockIdx.z = head) and a transposed-W loader
+ * for V, which is stored [key][dim]. Keys are cache slots: for the sliding-
+ * window ring a slot's position is recovered from the newest position. */
+#define G4G_BM 128
+#define G4G_BN 128
+#define G4G_BK 32
+#define G4G_LD (G4G_BK + 4)
+
+__device__ static inline void g4_mma(float *c, uint2 a, uint2 b) {
+    asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
+        : "r"(a.x), "r"(a.y), "r"(b.x), "r"(b.y));
+}
+
+/* y[s][o] = sum_i X[s][i] W(o, i); W(o,i) = W[o*ldw + i] (WT: W[i*ldw + o]).
+ * Per z: W += ((z0+z)/gqa)*w_zs, X += z*x_zs, y += z*y_zs. I % 32 == 0. */
+template <bool WT>
+__global__ void __launch_bounds__(256)
+g4k_gemm(float *y, const __half *W, const __half *X, int S, int I, int O, int ldw, int ldx, int ys,
+         size_t w_zs, size_t x_zs, size_t y_zs, int gqa, int z0) {
+    __shared__ __align__(16) __half As[2][G4G_BM][G4G_LD];
+    __shared__ __align__(16) __half Bs[2][G4G_BN][G4G_LD];
+    const int z = blockIdx.z;
+    W += (size_t)((z0 + z) / gqa) * w_zs; X += (size_t)z * x_zs; y += (size_t)z * y_zs;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp & 1, wn = warp >> 1;
+    const int o0 = blockIdx.x * G4G_BM, s0 = blockIdx.y * G4G_BN;
+    const int lr = tid >> 2, lc = (tid & 3) * 8;
+    const int ti = tid >> 3, to = (tid & 7) * 16;      /* WT loader: key row ti, 16 dims at to */
+    const int qp = (lane >> 2) & 3;
+    const int r = (lane & 3) + 4 * (lane >> 4);
+    const int arow = 8 * (qp & 1) + r;
+    int drow[2], dcol[4];
+    for (int u = 0; u < 2; u++) drow[u] = 8 * (qp & 1) + (lane & 1) + 2 * u + 4 * (lane >> 4);
+    for (int u = 0; u < 4; u++) dcol[u] = 8 * (qp >> 1) + (u & 1) + 2 * ((lane >> 1) & 1) + 4 * (u >> 1);
+    uint4 ra[2], rb[2];
+    const uint4 z4 = make_uint4(0, 0, 0, 0);
+#define G4G_GLOAD(k0) do { \
+        if (WT) { for (int h_ = 0; h_ < 2; h_++) { const int oo_ = o0 + to + 8 * h_; \
+            ra[h_] = oo_ < O ? *(const uint4 *)(W + (size_t)((k0) + ti) * ldw + oo_) : z4; } } \
+        else { for (int h_ = 0; h_ < 2; h_++) { const int rr_ = lr + 64 * h_; \
+            ra[h_] = o0 + rr_ < O ? *(const uint4 *)(W + (size_t)(o0 + rr_) * ldw + (k0) + lc) : z4; } } \
+        for (int h_ = 0; h_ < 2; h_++) { const int rr_ = lr + 64 * h_; \
+            rb[h_] = s0 + rr_ < S ? *(const uint4 *)(X + (size_t)(s0 + rr_) * ldx + (k0) + lc) : z4; } } while (0)
+#define G4G_SSTORE(bf) do { \
+        if (WT) { for (int h_ = 0; h_ < 2; h_++) { const __half *v_ = (const __half *)&ra[h_]; \
+            for (int e_ = 0; e_ < 8; e_++) As[bf][to + 8 * h_ + e_][ti] = v_[e_]; } } \
+        else { for (int h_ = 0; h_ < 2; h_++) { const int rr_ = lr + 64 * h_; \
+            *(uint2 *)&As[bf][rr_][lc] = make_uint2(ra[h_].x, ra[h_].y); *(uint2 *)&As[bf][rr_][lc + 4] = make_uint2(ra[h_].z, ra[h_].w); } } \
+        for (int h_ = 0; h_ < 2; h_++) { const int rr_ = lr + 64 * h_; \
+            *(uint2 *)&Bs[bf][rr_][lc] = make_uint2(rb[h_].x, rb[h_].y); *(uint2 *)&Bs[bf][rr_][lc + 4] = make_uint2(rb[h_].z, rb[h_].w); } } while (0)
+    float acc[4][2][8];
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int n = 0; n < 2; n++)
+#pragma unroll
+            for (int j = 0; j < 8; j++) acc[i][n][j] = 0.0f;
+    const int nk = I / G4G_BK;
+    G4G_GLOAD(0);
+    G4G_SSTORE(0);
+    __syncthreads();
+    for (int kt = 0; kt < nk; kt++) {
+        const int bf = kt & 1;
+        if (kt + 1 < nk) G4G_GLOAD((kt + 1) * G4G_BK);
+#pragma unroll
+        for (int k = 0; k < G4G_BK; k += 4) {
+            uint2 a[4], b[2];
+#pragma unroll
+            for (int i = 0; i < 4; i++) a[i] = *(const uint2 *)&As[bf][wm * 64 + 16 * i + arow][k];
+#pragma unroll
+            for (int n = 0; n < 2; n++) b[n] = *(const uint2 *)&Bs[bf][wn * 32 + 16 * n + 8 * (qp >> 1) + r][k];
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+#pragma unroll
+                for (int n = 0; n < 2; n++) g4_mma(acc[i][n], a[i], b[n]);
+        }
+        if (kt + 1 < nk) G4G_SSTORE(bf ^ 1);
+        __syncthreads();
+    }
+#undef G4G_GLOAD
+#undef G4G_SSTORE
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+#pragma unroll
+        for (int n = 0; n < 2; n++)
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                const int o = o0 + wm * 64 + 16 * i + drow[(j >> 1) & 1];
+                const int s = s0 + wn * 32 + 16 * n + dcol[(j & 1) | ((j >> 2) << 1)];
+                if (o < O && s < S) y[(size_t)s * ys + o] = acc[i][n][j];
+            }
+}
+
+/* P[z][t][j] = softmax over valid keys of S[z][t][j] (f16, normalised; masked 0).
+ * grid (Sc, hg), block 256 */
+__global__ void g4k_attn_softmax(__half *P, const float *Sb, int Sc, int ncols, int p0, int slots, int n_swa) {
+    __shared__ float red[32];
+    const int t = blockIdx.x, z = blockIdx.y;
+    const float *row = Sb + ((size_t)z * Sc + t) * ncols;
+    __half *prow = P + ((size_t)z * Sc + t) * ncols;
+    const int last = p0 + Sc - 1, p = p0 + t;
+    float mx = -FLT_MAX;
+    for (int j = threadIdx.x; j < ncols; j += blockDim.x) {
+        int dj = (last - j) % slots; if (dj < 0) dj += slots;
+        int pj = last - dj;
+        bool ok = pj >= 0 && pj <= p && (n_swa <= 0 || pj > p - n_swa);
+        if (ok) mx = fmaxf(mx, row[j]);
+    }
+    mx = g4_warp_max(mx);
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = mx;
+    __syncthreads();
+    mx = red[0];
+    for (int i = 1; i < (int)(blockDim.x >> 5); i++) mx = fmaxf(mx, red[i]);
+    float sum = 0.0f;
+    for (int j = threadIdx.x; j < ncols; j += blockDim.x) {
+        int dj = (last - j) % slots; if (dj < 0) dj += slots;
+        int pj = last - dj;
+        bool ok = pj >= 0 && pj <= p && (n_swa <= 0 || pj > p - n_swa);
+        if (ok) sum += __expf(row[j] - mx);
+    }
+    __syncthreads();
+    sum = g4_block_sum(sum, red);
+    const float inv = 1.0f / sum;
+    for (int j = threadIdx.x; j < ncols; j += blockDim.x) {
+        int dj = (last - j) % slots; if (dj < 0) dj += slots;
+        int pj = last - dj;
+        bool ok = pj >= 0 && pj <= p && (n_swa <= 0 || pj > p - n_swa);
+        prow[j] = __float2half_rn(ok ? __expf(row[j] - mx) * inv : 0.0f);
+    }
+}
+
+/* ---------------------------------------------- MoE decode, int8 dp4a */
+
+/* Q8_0 activations: xq [S][n] int8, xd [S][n/32]. grid (n/32, S), block 32 */
+__global__ void g4k_quant_q8(int8_t *xq, float *xd, const float *x, int n) {
+    const int b = blockIdx.x, s = blockIdx.y, lane = threadIdx.x;
+    float v = x[(size_t)s * n + b * 32 + lane];
+    float amax = g4_warp_max(fabsf(v));
+    float d = amax / 127.0f, id = amax > 0.0f ? 127.0f / amax : 0.0f;
+    int q = __float2int_rn(v * id);
+    q = max(-127, min(127, q));
+    xq[(size_t)s * n + b * 32 + lane] = (int8_t)q;
+    if (lane == 0) xd[(size_t)s * (n / 32) + b] = d;
+}
+
+__device__ static inline int g4_ld_i32_a2(const int8_t *p) {   /* 2-byte aligned */
+    const uint16_t *h = (const uint16_t *)p;
+    return (int)((uint32_t)h[0] | ((uint32_t)h[1] << 16));
+}
+
+/* sum over Q8_0 blocks [b0, nb) step 32 (4 threads per block, 8 bytes each) */
+__device__ static inline float g4_q8_dot_part(const uint8_t *wrow, const int8_t *xq, const float *xd, int nb, int t) {
+    const int sub = t & 3;
+    float s = 0.0f;
+    for (int b = t >> 2; b < nb; b += 32) {
+        const uint8_t *blk = wrow + (size_t)b * 34;
+        const float d = __half2float(*(const __half *)blk) * xd[b];
+        const int8_t *wq = (const int8_t *)(blk + 2) + sub * 8;
+        const int *xi = (const int *)(xq + b * 32 + sub * 8);
+        int acc = __dp4a(g4_ld_i32_a2(wq), xi[0], 0);
+        acc = __dp4a(g4_ld_i32_a2(wq + 4), xi[1], acc);
+        s += d * (float)acc;
+    }
+    return s;
+}
+
+/* gu[k][r] = Wgu[ids[k]] row r . x; grid (R, K), block 128 */
+__global__ void __launch_bounds__(128)
+g4k_moe_gu_dp4a(float *gu, const int8_t *xq, const float *xd, const uint8_t *W, size_t row_bytes, int D, int R,
+                const int *ids) {
+    __shared__ float red[4];
+    const int r = blockIdx.x, k = blockIdx.y;
+    const uint8_t *row = W + ((size_t)ids[k] * R + r) * row_bytes;
+    float s = g4_q8_dot_part(row, xq, xd, D / 32, threadIdx.x);
+    s = g4_warp_sum(s);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x == 0) gu[(size_t)k * R + r] = red[0] + red[1] + red[2] + red[3];
+}
+
+/* y[r] = sum_k wts[k] * Wd[ids[k]] row r . h[k]  (h quantised [K][F]); grid D, block 128 */
+__global__ void __launch_bounds__(128)
+g4k_moe_down_dp4a(float *y, const int8_t *hq, const float *hd, const uint8_t *W, size_t row_bytes, int F, int D,
+                  const int *ids, const float *wts, int K) {
+    __shared__ float red[4];
+    const int r = blockIdx.x, nb = F / 32;
+    const int sub = threadIdx.x & 3;
+    float s = 0.0f;
+    for (int p = threadIdx.x >> 2; p < K * nb; p += 32) {
+        const int k = p / nb, b = p % nb;
+        const uint8_t *blk = W + ((size_t)ids[k] * D + r) * row_bytes + (size_t)b * 34;
+        const float d = __half2float(*(const __half *)blk) * hd[k * nb + b] * wts[k];
+        const int8_t *wq = (const int8_t *)(blk + 2) + sub * 8;
+        const int *xi = (const int *)(hq + (size_t)k * F + b * 32 + sub * 8);
+        int acc = __dp4a(g4_ld_i32_a2(wq), xi[0], 0);
+        acc = __dp4a(g4_ld_i32_a2(wq + 4), xi[1], acc);
+        s += d * (float)acc;
+    }
+    s = g4_warp_sum(s);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x == 0) y[r] = red[0] + red[1] + red[2] + red[3];
+}
+
 /* ================================================================ host */
 
 template <int HD>
@@ -618,6 +830,33 @@ int g4gpu_attn_prefill(float *out, const void *qh, const void *kc, const void *v
     return 0;
 }
 
+/* Attention for Sc queries (positions p0..) via GEMMs. scratch: f32 S + f16 P. */
+int g4gpu_attn_gemm(float *out, const void *qh, const void *kc, const void *vc, int Sc, int p0, int H, int nkv,
+                    int HD, int slots, int n_swa, void *scratch, size_t scratch_bytes, int device) {
+    gpu_device_ctx_t *ctx = g4_ctx(device); if (!ctx) return 0;
+    if (HD % 128 || slots % 32) return 0;
+    int ncols = ((p0 + Sc + 31) / 32) * 32;
+    if (ncols > slots) ncols = slots;
+    size_t per_head = (size_t)Sc * ncols * 6;
+    int hg = (int)(scratch_bytes / per_head);
+    if (hg < 1) return 0;
+    if (hg > H) hg = H;
+    float *Sb = (float *)scratch;
+    __half *Pb = (__half *)((char *)scratch + (size_t)hg * Sc * ncols * 4);
+    const int gqa = H / nkv;
+    for (int h0 = 0; h0 < H; h0 += hg) {
+        int n = H - h0 < hg ? H - h0 : hg;
+        dim3 g1((unsigned)((ncols + G4G_BM - 1) / G4G_BM), (unsigned)((Sc + G4G_BN - 1) / G4G_BN), (unsigned)n);
+        g4k_gemm<false><<<g1, 256, 0, ctx->stream>>>(Sb, (const __half *)kc, (const __half *)qh + (size_t)h0 * HD,
+            Sc, HD, ncols, nkv * HD, H * HD, ncols, (size_t)HD, (size_t)HD, (size_t)Sc * ncols, gqa, h0);
+        g4k_attn_softmax<<<dim3((unsigned)Sc, (unsigned)n), 256, 0, ctx->stream>>>(Pb, Sb, Sc, ncols, p0, slots, n_swa);
+        dim3 g2((unsigned)((HD + G4G_BM - 1) / G4G_BM), (unsigned)((Sc + G4G_BN - 1) / G4G_BN), (unsigned)n);
+        g4k_gemm<true><<<g2, 256, 0, ctx->stream>>>(out + (size_t)h0 * HD, (const __half *)vc, Pb,
+            Sc, ncols, HD, nkv * HD, ncols, H * HD, (size_t)HD, (size_t)Sc * ncols, (size_t)HD, gqa, h0);
+    }
+    return gpu_ok(gpuGetLastError(), "g4 attn gemm");
+}
+
 /* scratch for the decode partials: [H][nsplit] m, l and [H][nsplit][HD] acc */
 int g4gpu_attn_decode(float *out, const float *q, const void *kc, const void *vc, int pos,
                       int H, int nkv, int HD, int slots, int n_swa, float *scratch, size_t scratch_floats,
@@ -647,7 +886,7 @@ int g4gpu_attn_decode(float *out, const float *q, const void *kc, const void *vc
 
 int g4gpu_router(float *logits, const float *xr, const float *Wr, int S, int D, int E, int device) {
     gpu_device_ctx_t *ctx = g4_ctx(device); if (!ctx) return 0;
-    g4k_router<<<S, 256, (size_t)D * sizeof(float), ctx->stream>>>(logits, xr, Wr, D, E);
+    g4k_router<<<dim3((unsigned)((E + 7) / 8), (unsigned)S), 256, (size_t)D * sizeof(float), ctx->stream>>>(logits, xr, Wr, D, E);
     return gpu_ok(gpuGetLastError(), "g4 router");
 }
 
@@ -661,11 +900,20 @@ int g4gpu_topk(int *ids, float *wts, const float *logits, const float *escale, i
 int g4gpu_moe_decode(float *y, const float *x, const void *Wgu, size_t gu_row_bytes, const void *Wd, size_t d_row_bytes,
                      const int *ids, const float *wts, int K, int D, int F, float *gu, float *h, int device) {
     gpu_device_ctx_t *ctx = g4_ctx(device); if (!ctx) return 0;
-    dim3 g1((unsigned)((2 * F + 7) / 8), (unsigned)K);
-    g4k_moe_gemv_gu<<<g1, 256, (size_t)D * sizeof(float), ctx->stream>>>(gu, x, (const uint8_t *)Wgu, gu_row_bytes, D, 2 * F, ids);
+    if (D % 32 || F % 32) return 0;
+    /* h (K*F floats) holds: hf [K][F] f32 | xq [D] | xd [D/32] | hq [K][F] | hd [K][F/32] -- caller sizes it */
+    float *hf = h;
+    int8_t *xq = (int8_t *)(hf + (size_t)K * F);
+    float *xd = (float *)(xq + D);
+    int8_t *hq = (int8_t *)(xd + D / 32);
+    float *hdd = (float *)(hq + (size_t)K * F);
+    g4k_quant_q8<<<dim3((unsigned)(D / 32), 1), 32, 0, ctx->stream>>>(xq, xd, x, D);
+    g4k_moe_gu_dp4a<<<dim3((unsigned)(2 * F), (unsigned)K), 128, 0, ctx->stream>>>(gu, xq, xd, (const uint8_t *)Wgu,
+                                                                                gu_row_bytes, D, 2 * F, ids);
     if (!gpu_ok(gpuGetLastError(), "g4 moe gu")) return 0;
-    if (!g4gpu_gelu_mul_merged(h, gu, K, F, device)) return 0;
-    g4k_moe_gemv_down<<<(D + 7) / 8, 256, 0, ctx->stream>>>(y, h, (const uint8_t *)Wd, d_row_bytes, F, D, ids, wts, K);
+    if (!g4gpu_gelu_mul_merged(hf, gu, K, F, device)) return 0;
+    g4k_quant_q8<<<dim3((unsigned)(F / 32), (unsigned)K), 32, 0, ctx->stream>>>(hq, hdd, hf, F);
+    g4k_moe_down_dp4a<<<D, 128, 0, ctx->stream>>>(y, hq, hdd, (const uint8_t *)Wd, d_row_bytes, F, D, ids, wts, K);
     return gpu_ok(gpuGetLastError(), "g4 moe down");
 }
 

@@ -347,6 +347,11 @@ int gemma4_load(model_t *m) {
         const char *e = getenv("PICOLM_G4_UB");
         g->ub = e ? atoi(e) : 512;
         if (g->ub < 1) g->ub = 1;
+        const char *ea = getenv("PICOLM_G4_UA");
+        g->ua = ea ? atoi(ea) : 512;
+        if (g->ua < 32) g->ua = 32;
+        g->ua &= ~31;
+        if (g->ub > g->ua) g->ub = g->ua;   /* the CPU stores a whole batch before attending */
     }
     int max_q = 0, max_kv = 0, max_ff = 0;
     for (int l = 0; l < g->n_layer; l++) {
@@ -360,8 +365,8 @@ int gemma4_load(model_t *m) {
         if (L->nkv * L->hd > max_kv) max_kv = L->nkv * L->hd;
         if (L->n_ff > max_ff) max_ff = L->n_ff;
         /* KV slots: a ring of n_swa + one ubatch for sliding-window layers */
-        int slots = g->n_pos;
-        if (L->swa && g->n_swa > 0 && g->n_swa + g->ub < slots) slots = g->n_swa + g->ub;
+        int slots = (g->n_pos + 31) & ~31;
+        if (L->swa && g->n_swa > 0 && g->n_swa + g->ua < slots) slots = g->n_swa + g->ua;
         L->slots = slots;
     }
     g->max_q = max_q; g->max_kv = max_kv; g->max_ff = max_ff;
@@ -856,13 +861,14 @@ typedef struct {
 } g4g_layer_t;
 
 typedef struct {
-    int dev, rows;
+    int dev, rows, ub;
     g4g_layer_t L[MAX_LAYERS];
     void *out;
     float *out_norm, *rc_full, *rs_full, *rc_swa, *rs_swa;
     float *x, *xn, *q, *k, *v, *att, *ao, *mo, *ga, *up, *logits;
     void *qh;
     float *dscr; size_t dscr_n;
+    void *ascr; size_t ascr_n;          /* attention S/P scratch */
     /* MoE */
     float *rl, *wts, *xg, *gu, *hh, *dn; int *ids, *src, *pidx;
     int *h_ids; float *h_wts; int *h_src, *h_pidx, *h_cnt;
@@ -979,12 +985,38 @@ int gemma4_gpu_init(model_t *m) {
         g4_layer_t *L = &g->L[l];
         size_t n = (size_t)L->slots * L->nkv * L->hd * 2;
         G->L[l].kc = g4g_alloc(G, n); G->L[l].vc = g4g_alloc(G, n);
-        ok = G->L[l].kc && G->L[l].vc;
+        ok = G->L[l].kc && G->L[l].vc &&
+             picolm_gpu_device_memset(G->L[l].kc, 0, n, G->dev) && picolm_gpu_device_memset(G->L[l].vc, 0, n, G->dev);
     }
     /* scratch */
     if (ok) {
-        int R = (g->ub + 31) & ~31;
+        /* batch size: PICOLM_G4_GPU_UB, else the largest of 2048/1024/512 whose
+         * scratch fits next to the weights (plus ~0.9 GB for the GEMM's fp16
+         * weight copy and activation buffers) */
+        size_t per_row = (size_t)4 * (4 * D + 2 * g->max_q + 2 * g->max_kv + 2 * g->max_ff) + (size_t)2 * g->max_q;
+        if (g->n_expert > 0)
+            per_row += (size_t)4 * (g->n_expert + (size_t)g->n_expert_used * (3 + 2 * (size_t)D + 3 * (size_t)g->n_ff_exp));
+        const char *eu = getenv("PICOLM_G4_GPU_UB");
+        int ub = eu ? atoi(eu) : 0;
+        if (ub <= 0) {
+            size_t fr = 0, tot = 0;
+            picolm_gpu_mem_info(G->dev, &fr, &tot);
+            size_t margin = (size_t)900 << 20;
+            ub = 512;
+            for (int c = 2048; c > 512; c /= 2)
+                if (fr > margin && (size_t)c * per_row < fr - margin) { ub = c; break; }
+        }
+        if (ub < 1) ub = 1;
+        G->ub = ub;
+        int R = (ub + 31) & ~31;
         G->rows = R;
+        /* attention S (f32) + P (f16) for a few heads of one ua-row chunk */
+        G->ascr_n = (size_t)256 << 20;
+        {
+            size_t one = (size_t)g->ua * (size_t)g->n_pos * 6 + ((size_t)32 << 20);
+            if (one > G->ascr_n) G->ascr_n = one;
+        }
+        G->ascr = g4g_alloc(G, G->ascr_n);
         size_t ffw = (size_t)g->max_ff;
         G->x = g4g_alloc(G, (size_t)R * D * 4);   G->xn = g4g_alloc(G, (size_t)R * D * 4);
         G->ao = g4g_alloc(G, (size_t)R * D * 4);  G->mo = g4g_alloc(G, (size_t)R * D * 4);
@@ -1002,7 +1034,7 @@ int gemma4_gpu_init(model_t *m) {
         }
         G->dscr_n = dn; G->dscr = g4g_alloc(G, dn * 4);
         ok = G->x && G->xn && G->ao && G->mo && G->q && G->att && G->qh && G->k && G->v && G->ga && G->up &&
-             G->logits && G->dscr;
+             G->logits && G->dscr && G->ascr;
         if (ok && g->n_expert > 0) {
             int E = g->n_expert, K = g->n_expert_used, F = g->n_ff_exp;
             size_t P = (size_t)R * K;
@@ -1026,7 +1058,7 @@ int gemma4_gpu_init(model_t *m) {
     m->gpu.active = 1;
     m->gpu.kv_active = 1;
     fprintf(stderr, "gemma4: on GPU %d, %.1f MiB (weights, KV cache, scratch for %d-token batches)\n",
-            G->dev, G->bytes / 1048576.0, g->ub);
+            G->dev, G->bytes / 1048576.0, G->ub);
     return 0;
 }
 
@@ -1112,17 +1144,30 @@ static int g4_run_gpu(model_t *m, const int *tok, int S, int p0, int want_logits
         G4CK(picolm_gpu_matmul_dev(L->wq, G->q, G->xn, S, dev, 0, 0));
         G4CK(picolm_gpu_matmul_dev(L->wk, G->k, G->xn, S, dev, 0, 0));
         if (L->wv) G4CK(picolm_gpu_matmul_dev(L->wv, G->v, G->xn, S, dev, 0, 0));
-        G4CK(g4gpu_qkv(G->q, G->qh, G->k, L->wv ? G->v : NULL, L->kc, L->vc, L->q_norm, L->k_norm,
-                       Lc->swa ? G->rc_swa : G->rc_full, Lc->swa ? G->rs_swa : G->rs_full,
-                       S, p0, H, Lc->nkv, hd, Lc->n_rot, Lc->slots, eps, dev));
         int nswa = Lc->swa ? g->n_swa : 0;
+        /* norms + RoPE + KV store, then attention, in chunks of ua rows: the
+         * sliding-window ring only has ua slots of headroom */
+        for (int c = 0; c < S; c += g->ua) {
+            int Sc = S - c; if (Sc > g->ua) Sc = g->ua;
+            size_t qo = (size_t)c * H * hd, ko = (size_t)c * Lc->nkv * hd;
+            G4CK(g4gpu_qkv(G->q + qo, (uint16_t *)G->qh + qo, G->k + ko, L->wv ? G->v + ko : NULL, L->kc, L->vc,
+                           L->q_norm, L->k_norm, Lc->swa ? G->rc_swa : G->rc_full, Lc->swa ? G->rs_swa : G->rs_full,
+                           Sc, p0 + c, H, Lc->nkv, hd, Lc->n_rot, Lc->slots, eps, dev));
+            if (S == 1) break;
+            static int attn_mode = -1;
+            if (attn_mode < 0) { const char *e = getenv("PICOLM_G4_ATTN"); attn_mode = e ? atoi(e) : 1; }
+            if (attn_mode == 0 || !g4gpu_attn_gemm(G->att + qo, (uint16_t *)G->qh + qo, L->kc, L->vc, Sc, p0 + c, H,
+                                                   Lc->nkv, hd, Lc->slots, nswa, G->ascr, G->ascr_n, dev))
+                G4CK(g4gpu_attn_prefill(G->att + qo, (uint16_t *)G->qh + qo, L->kc, L->vc, Sc, p0 + c, H, Lc->nkv, hd,
+                                        Lc->slots, nswa, dev));
+        }
         static int dec_pf = -1;
         if (dec_pf < 0) dec_pf = getenv("PICOLM_G4_DEC_PREFILL") ? 1 : 0;
         if (S == 1 && !dec_pf)
             G4CK(g4gpu_attn_decode(G->att, G->q, L->kc, L->vc, p0, H, Lc->nkv, hd, Lc->slots, nswa,
                                    G->dscr, G->dscr_n, dev));
-        else
-            G4CK(g4gpu_attn_prefill(G->att, G->qh, L->kc, L->vc, S, p0, H, Lc->nkv, hd, Lc->slots, nswa, dev));
+        else if (S == 1)
+            G4CK(g4gpu_attn_prefill(G->att, G->qh, L->kc, L->vc, 1, p0, H, Lc->nkv, hd, Lc->slots, nswa, dev));
         G4CK(picolm_gpu_matmul_dev(L->wo, G->ao, G->att, S, dev, 0, 0));
         G4CK(g4gpu_norm_add(G->x, G->ao, L->post_attn_norm, S, D, eps, 1.0f, dev));
         /* FFN (dense, or the shared MLP of an MoE layer) */
@@ -1136,6 +1181,26 @@ static int g4_run_gpu(model_t *m, const int *tok, int S, int p0, int want_logits
             G4CK(g4gpu_norm2_sum(G->ao, G->mo, L->post1, L->post2, S, D, eps, dev));
         }
         G4CK(g4gpu_norm_add(G->x, G->ao, L->post_ffw_norm, S, D, eps, Lc->out_scale, dev));
+    }
+    {   /* PICOLM_G4_DUMP_ALL=<file>: logits of every row (f32), debug only */
+        static FILE *fa = NULL; static int fa_init = 0;
+        if (!fa_init) { const char *e = getenv("PICOLM_G4_DUMP_ALL"); fa_init = 1; if (e) fa = fopen(e, "wb"); }
+        if (fa) {
+            float *lg = (float *)malloc((size_t)g->vocab * sizeof(float));
+            static int from = -2;
+            if (from == -2) { const char *e = getenv("PICOLM_G4_DUMP_FROM"); from = e ? atoi(e) : 0; }
+            for (int t = 0; lg && t < S; t++) {
+                if (p0 + t < from) continue;
+                G4CK(g4gpu_rmsnorm_rows(G->xn, G->x + (size_t)t * D, G->out_norm, 1, D, eps, 0, 0, dev));
+                G4CK(picolm_gpu_matmul_dev(G->out, G->logits, G->xn, 1, dev, 0, 0));
+                if (g->softcap > 0) G4CK(g4gpu_softcap(G->logits, g->vocab, g->softcap, dev));
+                G4CK(picolm_gpu_memcpy_async(lg, G->logits, (size_t)g->vocab * sizeof(float), -1, dev));
+                G4CK(picolm_gpu_sync(dev));
+                fwrite(lg, sizeof(float), (size_t)g->vocab, fa);
+            }
+            fflush(fa);
+            free(lg);
+        }
     }
     if (want_logits) {
         G4CK(g4gpu_rmsnorm_rows(G->xn, G->x + (size_t)(S - 1) * D, G->out_norm, 1, D, eps, 0, 0, dev));
@@ -1158,8 +1223,9 @@ float *gemma4_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, i
     gemma4_t *g = m->gemma4;
     if (!g || !g->gpu) return NULL;
     if (start_pos + n_tokens > g->n_pos) { fprintf(stderr, "gemma4: prompt exceeds the context (%d)\n", g->n_pos); return NULL; }
-    for (int off = 0; off < n_tokens; off += g->ub) {
-        int cnt = n_tokens - off; if (cnt > g->ub) cnt = g->ub;
+    g4gpu_t *G = (g4gpu_t *)g->gpu;
+    for (int off = 0; off < n_tokens; off += G->ub) {
+        int cnt = n_tokens - off; if (cnt > G->ub) cnt = G->ub;
         if (!g4_run_gpu(m, tokens + off, cnt, start_pos + off, off + cnt == n_tokens)) return NULL;
     }
     return m->state.logits;

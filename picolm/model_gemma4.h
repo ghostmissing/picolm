@@ -31,7 +31,7 @@ typedef struct gemma4_s {
     const float *out_norm, *rope_freqs; int n_rope_freqs;
     g4_layer_t L[MAX_LAYERS];
     /* runtime */
-    int n_pos, vocab, ub, max_q, max_kv, max_ff;
+    int n_pos, vocab, ub, ua, max_q, max_kv, max_ff;   /* ub: CPU batch; ua: attention chunk (ring headroom) */
     size_t kv_bytes;
     float *rc_full, *rs_full, *rc_swa, *rs_swa;   /* [n_pos][n_rot/2] */
     int cpu_kv_ready;
@@ -60,6 +60,8 @@ int g4gpu_qkv(float *q, void *qh, const float *k, const float *v, void *kc, void
               int S, int p0, int H, int nkv, int HD, int n_rot, int slots, float eps, int device);
 int g4gpu_attn_prefill(float *out, const void *qh, const void *kc, const void *vc,
                        int S, int p0, int H, int nkv, int HD, int slots, int n_swa, int device);
+int g4gpu_attn_gemm(float *out, const void *qh, const void *kc, const void *vc, int Sc, int p0, int H, int nkv,
+                    int HD, int slots, int n_swa, void *scratch, size_t scratch_bytes, int device);
 int g4gpu_attn_decode(float *out, const float *q, const void *kc, const void *vc, int pos,
                       int H, int nkv, int HD, int slots, int n_swa, float *scratch, size_t scratch_floats, int device);
 int g4gpu_router(float *logits, const float *xr, const float *Wr, int S, int D, int E, int device);
