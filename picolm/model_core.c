@@ -2721,9 +2721,11 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                         size_t us = (size_t)c->n_expert * c->n_ff_exp * gguf_type_row_size(lw->type_ffn_up_exps, c->n_embd);
                                         size_t ds = (size_t)c->n_expert * c->n_embd * gguf_type_row_size(lw->type_ffn_down_exps, c->n_ff_exp);
                                         if (pinned + gs + us + ds > pin_cap) break;
-                                        if (picolm_gpu_pin_host(lw->ffn_gate_exps, gs)) pinned += gs;
-                                        if (picolm_gpu_pin_host(lw->ffn_up_exps, us)) pinned += us;
-                                        if (picolm_gpu_pin_host(lw->ffn_down_exps, ds)) pinned += ds;
+                                        int np_ = 0;
+                                        if (picolm_gpu_pin_host(lw->ffn_gate_exps, gs)) { pinned += gs; np_++; }
+                                        if (picolm_gpu_pin_host(lw->ffn_up_exps, us)) { pinned += us; np_++; }
+                                        if (picolm_gpu_pin_host(lw->ffn_down_exps, ds)) { pinned += ds; np_++; }
+                                        m->gpu.moe_pinned[l] = np_ == 3;
                                     }
                                     clock_gettime(CLOCK_MONOTONIC, &t1);
                                     if (pinned)

@@ -313,6 +313,7 @@ typedef struct {
      * address the same row. Equals the model-wide attention count when
      * n_gpu_layers covers everything. */
     int gpu_kv_layers;
+    uint8_t moe_pinned[MAX_LAYERS];       /* routed experts of layer l page-locked in host RAM */
 } gpu_weights_t;
 #endif /* PICOLM_GPU */
 
