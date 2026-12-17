@@ -3080,6 +3080,8 @@ static int gpu_moe_decode(model_t *m, const layer_weights_t *lw, const gpu_layer
                                          d_lg, in_dev, out_dev, NE, c->n_expert_used, D, c->n_ff_exp))
             return 1;
         /* other expert types: the host path below (the experts are also mapped in RAM) */
+        static int warned_;
+        if (!warned_) { warned_ = 1; fprintf(stderr, "INFO: glm4moe: resident-expert GPU decode declined, host experts (slow)\n"); }
     }
     if (gl->exp_gate && gl->exp_up && gl->exp_down && (!lw->ffn_gate_inp_shexp || gl->shexp_gate_inp) &&
         !c->is_glm4moe /* the device top-k is softmax-only */) {
