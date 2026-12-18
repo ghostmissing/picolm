@@ -82,6 +82,67 @@ __global__ void g4k_norm2_sum(float *a, const float *b, const float *wa, const f
     for (int i = threadIdx.x; i < D; i += blockDim.x) ar[i] = ar[i] * ca * wa[i] + br[i] * cb * wb[i];
 }
 
+/* After attention: x += rmsnorm(ao) * w_pa; then with s = rsqrt(mean(x^2)+eps):
+ * xn = x s w_ffn, and when given xr = x s w_r, xn2 = x s w_2. grid S, block 512,
+ * dynamic smem D floats. */
+__global__ void __launch_bounds__(512)
+g4k_post_attn(float *x, const float *ao, const float *w_pa, float *xn, const float *w_ffn,
+              float *xr, const float *w_r, float *xn2, const float *w_2, int D, float eps) {
+    extern __shared__ float xs[];
+    __shared__ float red[32];
+    const size_t o = (size_t)blockIdx.x * D;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) { float a = ao[o + i]; ss += a * a; }
+    ss = g4_block_sum(ss, red);
+    float sa = rsqrtf(ss / D + eps), sx = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float v = x[o + i] + ao[o + i] * sa * w_pa[i];
+        xs[i] = v; x[o + i] = v; sx += v * v;
+    }
+    sx = g4_block_sum(sx, red);
+    float s = rsqrtf(sx / D + eps);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float v = xs[i] * s;
+        xn[o + i] = v * w_ffn[i];
+        if (xr) xr[o + i] = v * w_r[i];
+        if (xn2) xn2[o + i] = v * w_2[i];
+    }
+}
+
+/* After the FFN: c = b ? rmsnorm(a) w1 + rmsnorm(b) w2 : a;
+ * x = (x + rmsnorm(c) w_p) * scale; xn = rmsnorm(x) w_n (when xn). grid S, block 512,
+ * dynamic smem D floats. */
+__global__ void __launch_bounds__(512)
+g4k_post_ffn(float *x, const float *a, const float *b, const float *w1, const float *w2, const float *w_p,
+             float scale, float *xn, const float *w_n, int D, float eps) {
+    extern __shared__ float cs[];
+    __shared__ float red[32];
+    const size_t o = (size_t)blockIdx.x * D;
+    if (b) {
+        float sa = 0.0f, sb = 0.0f;
+        for (int i = threadIdx.x; i < D; i += blockDim.x) { float u = a[o + i], v = b[o + i]; sa += u * u; sb += v * v; }
+        sa = g4_block_sum(sa, red);
+        sb = g4_block_sum(sb, red);
+        float ca = rsqrtf(sa / D + eps), cb = rsqrtf(sb / D + eps);
+        for (int i = threadIdx.x; i < D; i += blockDim.x) cs[i] = a[o + i] * ca * w1[i] + b[o + i] * cb * w2[i];
+    } else {
+        for (int i = threadIdx.x; i < D; i += blockDim.x) cs[i] = a[o + i];
+    }
+    __syncthreads();
+    float sc = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) sc += cs[i] * cs[i];
+    sc = g4_block_sum(sc, red);
+    float c = rsqrtf(sc / D + eps), sx = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float v = (x[o + i] + cs[i] * c * w_p[i]) * scale;
+        x[o + i] = v; cs[i] = v; sx += v * v;
+    }
+    if (!xn) return;
+    sx = g4_block_sum(sx, red);
+    float s = rsqrtf(sx / D + eps);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) xn[o + i] = cs[i] * s * w_n[i];
+}
+
 __device__ static inline float g4_gelu(float x) {
     const float c = 0.7978845608028654f;
     return 0.5f * x * (1.0f + tanhf(c * (x + 0.044715f * x * x * x)));
@@ -853,6 +914,22 @@ int g4gpu_rmsnorm_rows(float *out, const float *x, const float *w, int S, int D,
     return gpu_ok(gpuGetLastError(), "g4 rmsnorm");
 }
 
+int g4gpu_post_attn(float *x, const float *ao, const float *w_pa, float *xn, const float *w_ffn,
+                    float *xr, const float *w_r, float *xn2, const float *w_2, int S, int D, float eps, int device) {
+    gpu_device_ctx_t *ctx = g4_ctx(device); if (!ctx) return 0;
+    if ((size_t)D * 4 > 48 * 1024) return 0;
+    g4k_post_attn<<<S, 512, (size_t)D * sizeof(float), ctx->stream>>>(x, ao, w_pa, xn, w_ffn, xr, w_r, xn2, w_2, D, eps);
+    return gpu_ok(gpuGetLastError(), "g4 post_attn");
+}
+
+int g4gpu_post_ffn(float *x, const float *a, const float *b, const float *w1, const float *w2, const float *w_p,
+                   float scale, float *xn, const float *w_n, int S, int D, float eps, int device) {
+    gpu_device_ctx_t *ctx = g4_ctx(device); if (!ctx) return 0;
+    if ((size_t)D * 4 > 48 * 1024) return 0;
+    g4k_post_ffn<<<S, 512, (size_t)D * sizeof(float), ctx->stream>>>(x, a, b, w1, w2, w_p, scale, xn, w_n, D, eps);
+    return gpu_ok(gpuGetLastError(), "g4 post_ffn");
+}
+
 int g4gpu_norm_add(float *x, const float *a, const float *w, int S, int D, float eps, float scale, int device) {
     gpu_device_ctx_t *ctx = g4_ctx(device); if (!ctx) return 0;
     g4k_norm_add<<<S, 256, 0, ctx->stream>>>(x, a, w, D, eps, scale);
@@ -973,6 +1050,7 @@ int g4gpu_attn_decode(float *out, const float *q, const void *kc, const void *vc
 int g4gpu_router(float *logits, const float *xr, const float *Wr, int S, int D, int E, int device) {
     gpu_device_ctx_t *ctx = g4_ctx(device); if (!ctx) return 0;
     g4k_router<<<dim3((unsigned)((E + 7) / 8), (unsigned)S), 256, (size_t)D * sizeof(float), ctx->stream>>>(logits, xr, Wr, D, E);
+    (void)0;
     return gpu_ok(gpuGetLastError(), "g4 router");
 }
 

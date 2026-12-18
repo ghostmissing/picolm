@@ -50,6 +50,10 @@ int  gemma4_gpu_init(model_t *m);
 #if defined(PICOLM_GPU) && defined(PICOLM_CUDA)
 /* backend_gpu_gemma4.cu */
 int g4gpu_rmsnorm_rows(float *out, const float *x, const float *w, int S, int D, float eps, int xs, int os, int device);
+int g4gpu_post_attn(float *x, const float *ao, const float *w_pa, float *xn, const float *w_ffn,
+                    float *xr, const float *w_r, float *xn2, const float *w_2, int S, int D, float eps, int device);
+int g4gpu_post_ffn(float *x, const float *a, const float *b, const float *w1, const float *w2, const float *w_p,
+                   float scale, float *xn, const float *w_n, int S, int D, float eps, int device);
 int g4gpu_norm_add(float *x, const float *a, const float *w, int S, int D, float eps, float scale, int device);
 int g4gpu_norm2_sum(float *a, const float *b, const float *wa, const float *wb, int S, int D, float eps, int device);
 int g4gpu_gelu_mul(float *g, const float *u, int S, int F, int gs, int us, int device);

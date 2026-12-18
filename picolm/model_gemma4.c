@@ -865,7 +865,7 @@ typedef struct {
     g4g_layer_t L[MAX_LAYERS];
     void *out;
     float *out_norm, *rc_full, *rs_full, *rc_swa, *rs_swa;
-    float *x, *xn, *q, *k, *v, *att, *ao, *mo, *ga, *up, *logits;
+    float *x, *xn, *xn2, *q, *k, *v, *att, *ao, *mo, *ga, *up, *logits;
     void *qh;
     float *dscr; size_t dscr_n;
     void *ascr; size_t ascr_n;          /* attention S/P scratch */
@@ -1020,6 +1020,7 @@ int gemma4_gpu_init(model_t *m) {
         size_t ffw = (size_t)g->max_ff;
         G->x = g4g_alloc(G, (size_t)R * D * 4);   G->xn = g4g_alloc(G, (size_t)R * D * 4);
         G->ao = g4g_alloc(G, (size_t)R * D * 4);  G->mo = g4g_alloc(G, (size_t)R * D * 4);
+        if (g->n_expert > 0) G->xn2 = g4g_alloc(G, (size_t)R * D * 4);
         G->q = g4g_alloc(G, (size_t)R * g->max_q * 4); G->att = g4g_alloc(G, (size_t)R * g->max_q * 4);
         G->qh = g4g_alloc(G, (size_t)R * g->max_q * 2);
         G->k = g4g_alloc(G, (size_t)R * g->max_kv * 4); G->v = g4g_alloc(G, (size_t)R * g->max_kv * 4);
@@ -1033,7 +1034,7 @@ int gemma4_gpu_init(model_t *m) {
             if (need > dn) dn = need;
         }
         G->dscr_n = dn; G->dscr = g4g_alloc(G, dn * 4);
-        ok = G->x && G->xn && G->ao && G->mo && G->q && G->att && G->qh && G->k && G->v && G->ga && G->up &&
+        ok = (g->n_expert == 0 || G->xn2) && G->x && G->xn && G->ao && G->mo && G->q && G->att && G->qh && G->k && G->v && G->ga && G->up &&
              G->logits && G->dscr && G->ascr;
         if (ok && g->n_expert > 0) {
             int E = g->n_expert, K = g->n_expert_used, F = g->n_ff_exp;
@@ -1069,15 +1070,14 @@ int gemma4_gpu_init(model_t *m) {
 static int g4g_moe(gemma4_t *g, g4gpu_t *G, g4_layer_t *Lc, g4g_layer_t *L, int S, int l) {
     const int D = g->n_embd, E = g->n_expert, K = g->n_expert_used, F = g->n_ff_exp, dev = G->dev;
     (void)Lc;
-    /* router: W_r (rmsnorm(x) / sqrt(D) * scale), softmax, top-k (scale folded into weights) */
-    G4CK(g4gpu_rmsnorm_rows(G->mo, G->x, L->rscale, S, D, g->eps, 0, 0, dev));
+    /* router: W_r (rmsnorm(x) / sqrt(D) * scale) [in G->mo], softmax, top-k (scale
+     * folded into the weights); expert input rmsnorm(x) * pre_ffw_norm_2 in G->xn2 */
     G4CK(g4gpu_router(G->rl, G->mo, L->router, S, D, E, dev));
     G4CK(g4gpu_topk(G->ids, G->wts, G->rl, L->dscale, S, E, K, dev));
-    G4CK(g4gpu_rmsnorm_rows(G->xn, G->x, L->pre2, S, D, g->eps, 0, 0, dev));
     const void *wgu = picolm_gpu_tensor_weights((picolm_gpu_tensor_t *)L->gu_exps);
     const void *wd = picolm_gpu_tensor_weights((picolm_gpu_tensor_t *)L->down_exps);
     if (S == 1)
-        return g4gpu_moe_decode(G->mo, G->xn, wgu, g4gpu_tensor_row_bytes(L->gu_exps), wd,
+        return g4gpu_moe_decode(G->mo, G->xn2, wgu, g4gpu_tensor_row_bytes(L->gu_exps), wd,
                                 g4gpu_tensor_row_bytes(L->down_exps), G->ids, G->wts, K, D, F, G->gu, G->hh, dev);
     /* prefill: group the (token, slot) pairs by expert on the host */
     const int P = S * K;
@@ -1100,7 +1100,7 @@ static int g4g_moe(gemma4_t *g, g4gpu_t *G, g4_layer_t *Lc, g4g_layer_t *L, int 
     }
     G4CK(picolm_gpu_memcpy_async(G->src, G->h_src, (size_t)P * sizeof(int), 1, dev));
     G4CK(picolm_gpu_memcpy_async(G->pidx, G->h_pidx, (size_t)P * sizeof(int), 1, dev));
-    G4CK(g4gpu_gather(G->xg, G->xn, G->src, P, D, dev));
+    G4CK(g4gpu_gather(G->xg, G->xn2, G->src, P, D, dev));
     for (int e = 0; e < E; e++) {
         int n = cnt[e + 1] - cnt[e];
         if (!n) continue;
@@ -1137,13 +1137,23 @@ static int g4_run_gpu(model_t *m, const int *tok, int S, int p0, int want_logits
         }
         G4CK(picolm_gpu_memcpy_async(G->x, hx, (size_t)S * D * sizeof(float), 1, dev));
     }
+    static int fuse = -1;
+    if (fuse < 0) { const char *e = getenv("PICOLM_G4_FUSE"); fuse = e ? atoi(e) : 1; }
+    if (fuse) G4CK(g4gpu_rmsnorm_rows(G->xn, G->x, G->L[0].attn_norm, S, D, eps, 0, 0, dev));
     for (l = 0; l < g->n_layer; l++) {
         g4_layer_t *Lc = &g->L[l]; g4g_layer_t *L = &G->L[l];
         const int hd = Lc->hd, F = Lc->n_ff;
-        G4CK(g4gpu_rmsnorm_rows(G->xn, G->x, L->attn_norm, S, D, eps, 0, 0, dev));
-        G4CK(picolm_gpu_matmul_dev(L->wq, G->q, G->xn, S, dev, 0, 0));
-        G4CK(picolm_gpu_matmul_dev(L->wk, G->k, G->xn, S, dev, 0, 0));
-        if (L->wv) G4CK(picolm_gpu_matmul_dev(L->wv, G->v, G->xn, S, dev, 0, 0));
+        if (!fuse) G4CK(g4gpu_rmsnorm_rows(G->xn, G->x, L->attn_norm, S, D, eps, 0, 0, dev));
+        int qkv_done = 0;
+        if (S == 1 && fuse) {
+            if (L->wv) qkv_done = picolm_gpu_matmul_dev_qkv(L->wq, L->wk, L->wv, G->q, G->k, G->v, G->xn, 1, dev, 0, 0, 0);
+            else qkv_done = picolm_gpu_matmul_dev_gu(L->wq, L->wk, G->q, G->k, G->xn, 1, dev, 0, 0);
+        }
+        if (!qkv_done) {
+            G4CK(picolm_gpu_matmul_dev(L->wq, G->q, G->xn, S, dev, 0, 0));
+            G4CK(picolm_gpu_matmul_dev(L->wk, G->k, G->xn, S, dev, 0, 0));
+            if (L->wv) G4CK(picolm_gpu_matmul_dev(L->wv, G->v, G->xn, S, dev, 0, 0));
+        }
         int nswa = Lc->swa ? g->n_swa : 0;
         /* norms + RoPE + KV store, then attention, in chunks of ua rows: the
          * sliding-window ring only has ua slots of headroom */
@@ -1169,18 +1179,33 @@ static int g4_run_gpu(model_t *m, const int *tok, int S, int p0, int want_logits
         else if (S == 1)
             G4CK(g4gpu_attn_prefill(G->att, G->qh, L->kc, L->vc, 1, p0, H, Lc->nkv, hd, Lc->slots, nswa, dev));
         G4CK(picolm_gpu_matmul_dev(L->wo, G->ao, G->att, S, dev, 0, 0));
-        G4CK(g4gpu_norm_add(G->x, G->ao, L->post_attn_norm, S, D, eps, 1.0f, dev));
         /* FFN (dense, or the shared MLP of an MoE layer) */
-        G4CK(g4gpu_rmsnorm_rows(G->xn, G->x, L->ffn_norm, S, D, eps, 0, 0, dev));
-        G4CK(picolm_gpu_matmul_dev(L->gate, G->ga, G->xn, S, dev, 0, 0));
-        G4CK(picolm_gpu_matmul_dev(L->up, G->up, G->xn, S, dev, 0, 0));
+        if (fuse) {
+            G4CK(g4gpu_post_attn(G->x, G->ao, L->post_attn_norm, G->xn, L->ffn_norm,
+                                 Lc->moe ? G->mo : NULL, L->rscale, Lc->moe ? G->xn2 : NULL, L->pre2, S, D, eps, dev));
+        } else {
+            G4CK(g4gpu_norm_add(G->x, G->ao, L->post_attn_norm, S, D, eps, 1.0f, dev));
+            G4CK(g4gpu_rmsnorm_rows(G->xn, G->x, L->ffn_norm, S, D, eps, 0, 0, dev));
+            if (Lc->moe) {
+                G4CK(g4gpu_rmsnorm_rows(G->mo, G->x, L->rscale, S, D, eps, 0, 0, dev));
+                G4CK(g4gpu_rmsnorm_rows(G->xn2, G->x, L->pre2, S, D, eps, 0, 0, dev));
+            }
+        }
+        if (!(S == 1 && fuse && picolm_gpu_matmul_dev_gu(L->gate, L->up, G->ga, G->up, G->xn, 1, dev, 0, 0))) {
+            G4CK(picolm_gpu_matmul_dev(L->gate, G->ga, G->xn, S, dev, 0, 0));
+            G4CK(picolm_gpu_matmul_dev(L->up, G->up, G->xn, S, dev, 0, 0));
+        }
         G4CK(g4gpu_gelu_mul(G->ga, G->up, S, F, F, F, dev));
         G4CK(picolm_gpu_matmul_dev(L->down, G->ao, G->ga, S, dev, 0, 0));
-        if (Lc->moe) {
-            G4CK(g4g_moe(g, G, Lc, L, S, l));
-            G4CK(g4gpu_norm2_sum(G->ao, G->mo, L->post1, L->post2, S, D, eps, dev));
+        if (Lc->moe) G4CK(g4g_moe(g, G, Lc, L, S, l));
+        if (fuse) {
+            const int last = l + 1 == g->n_layer;
+            G4CK(g4gpu_post_ffn(G->x, G->ao, Lc->moe ? G->mo : NULL, L->post1, L->post2, L->post_ffw_norm,
+                                Lc->out_scale, last ? NULL : G->xn, last ? NULL : G->L[l + 1].attn_norm, S, D, eps, dev));
+        } else {
+            if (Lc->moe) G4CK(g4gpu_norm2_sum(G->ao, G->mo, L->post1, L->post2, S, D, eps, dev));
+            G4CK(g4gpu_norm_add(G->x, G->ao, L->post_ffw_norm, S, D, eps, Lc->out_scale, dev));
         }
-        G4CK(g4gpu_norm_add(G->x, G->ao, L->post_ffw_norm, S, D, eps, Lc->out_scale, dev));
     }
     {   /* PICOLM_G4_DUMP_ALL=<file>: logits of every row (f32), debug only */
         static FILE *fa = NULL; static int fa_init = 0;
