@@ -122,7 +122,7 @@ endif
 
 # Source files and corresponding .o files
 # model.c has been split into modular files
-MODEL_SRCS = model_core.c model_recurrent_state.c model_attention.c model_moe.c model_gemma3n.c model_glm5.c model_deepseek2.c model_sensenova.c model_ssm.c model_kv_cache.c model_gguf.c
+MODEL_SRCS = model_core.c model_recurrent_state.c model_attention.c model_moe.c model_gemma3n.c model_gemma4.c model_glm5.c model_deepseek2.c model_sensenova.c model_ssm.c model_kv_cache.c model_gguf.c
 SGEMM_SRCS = sgemm.c sgemm_q0_neon_fast.c sgemm_q2_k_r4_neon.c sgemm_iq4nl_neon_fast.c sgemm_k_q8k_neon_fast.c sgemm_q2_k_neon.c sgemm_k_q8k_neon.c sgemm_q4_0x8.c sgemm_q4i_0x8.c sgemm_q4_0_r8.c sgemm_q8_0_r8.c sgemm_q8_k_r8.c sgemm_q8_k_r8_neon.c sgemm_iq2_k.c sgemm_iq2_k_r4.c sgemm_iq3_k.c sgemm_iq3_k_r4.c sgemm_iq4_k.c sgemm_iq4_nl_r4.c sgemm_q4_k_r4.c sgemm_q6_k_r4.c sgemm_iq6_k.c sgemm_iq4_xs.c
 SRCS    = picolm.c $(MODEL_SRCS) steer.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) tokenizer.c qwen_tokenize.c sampler.c grammar.c gbnf.c cJSON.c server.c csafetensors.c json.c safetensors.c
 OBJS    = $(SRCS:.c=.o)
@@ -304,6 +304,7 @@ model_gguf.o:   model_gguf.c  model.h quant.h tensor.h model_internal.h
 model_attention.o: model_attention.c  model.h quant.h tensor.h model_internal.h
 model_moe.o:    model_moe.c  model.h quant.h tensor.h model_internal.h
 model_gemma3n.o: model_gemma3n.c  model.h quant.h tensor.h model_internal.h
+model_gemma4.o: model_gemma4.c model_gemma4.h model.h quant.h tensor.h model_internal.h
 model_glm5.o: model_glm5.c  model.h quant.h tensor.h model_internal.h
 model_deepseek2.o: model_deepseek2.c  model.h quant.h tensor.h model_internal.h
 model_sensenova.o: model_sensenova.c  model.h quant.h tensor.h model_internal.h
@@ -405,7 +406,7 @@ model:
 
 clean:
 	-$(RM) $(TARGET) $(TARGET).exe $(OBJS) $(VIZ_OBJS) backend_metal.o backend_vulkan.o
-	-$(RM) $(GPU_SRCS:%.cu=%-hip.o) $(GPU_SRCS:%.cu=%-cuda.o) backend_gpu.dlink.o
+	-$(RM) $(GPU_SRCS:%.cu=%-hip.o) $(GPU_SRCS:%.cu=%-cuda.o) $(CUDA_ONLY_SRCS:%.cu=%-cuda.o) backend_gpu.dlink.o
 	-$(RM) shaders/*.spv
 	-$(RM) test_swa test_swa.exe test_quant test_attn_tiled test_attn_tiled.exe test_attn_diff test_attn_diff.exe
 	-$(RM) tests/test_glm5_ops tests/test_glm5_ops.exe test_glm5_dsa test_glm5_snapshot
@@ -454,7 +455,7 @@ check-all-san:
 .PHONY: gpu-clean-objs
 gpu-clean-objs:
 	-$(RM) model.o tensor.o quant.o picolm.o
-	-$(RM) model_core.o model_attention.o model_moe.o model_gemma3n.o model_glm5.o model_deepseek2.o model_sensenova.o model_ssm.o model_kv_cache.o model_gguf.o
+	-$(RM) model_core.o model_attention.o model_moe.o model_gemma3n.o model_gemma4.o model_glm5.o model_deepseek2.o model_sensenova.o model_ssm.o model_kv_cache.o model_gguf.o
 
 # --- ROCm/HIP GPU backend ---
 
@@ -519,7 +520,9 @@ CUDA_GENCODE := $(foreach arch,$(CUDA_ARCHS),-gencode arch=compute_$(subst sm_,,
 CUDAFLAGS   ?= -O3 --fmad=false -std=c++11 -Xcompiler="-fPIC"
 
 # CUDA: compile each GPU host .cu independently
-CUDA_OBJS := $(GPU_SRCS:%.cu=%-cuda.o)
+# Gemma 4 kernels use WMMA (CUDA only; HIP builds run Gemma 4 on the CPU)
+CUDA_ONLY_SRCS = backend_gpu_gemma4.cu
+CUDA_OBJS := $(GPU_SRCS:%.cu=%-cuda.o) $(CUDA_ONLY_SRCS:%.cu=%-cuda.o)
 
 # TODO(ci): none of the three GPU checks below runs in CI. GitHub's hosted
 # runners have no GPU and this workflow has no CUDA job (see
