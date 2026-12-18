@@ -792,6 +792,11 @@ static void g4_run(model_t *m, const int *tok, int n, int p0, int want_logits) {
         g4_rms_rows(g->ao, g->ao, L->post_ffw_norm, n, D, g->eps);
         float os = L->out_scale;
         for (size_t i = 0; i < (size_t)n * D; i++) g->x[i] = (g->x[i] + g->ao[i]) * os;
+        {
+            static FILE *lf = NULL; static int li = 0;
+            if (!li) { const char *e = getenv("PICOLM_G4_LDUMP"); li = 1; if (e) lf = fopen(e, "wb"); }
+            if (lf && want_logits) { fwrite(g->x + (size_t)(n - 1) * D, sizeof(float), (size_t)D, lf); fflush(lf); }
+        }
         if (g4_dbg >= p0 && g4_dbg < p0 + n) {
             const float *xr = g->x + (size_t)(g4_dbg - p0) * D;
             double ss = 0; for (int i = 0; i < D; i++) ss += (double)xr[i] * xr[i];
@@ -1205,6 +1210,17 @@ static int g4_run_gpu(model_t *m, const int *tok, int S, int p0, int want_logits
         } else {
             if (Lc->moe) G4CK(g4gpu_norm2_sum(G->ao, G->mo, L->post1, L->post2, S, D, eps, dev));
             G4CK(g4gpu_norm_add(G->x, G->ao, L->post_ffw_norm, S, D, eps, Lc->out_scale, dev));
+        }
+        {   /* PICOLM_G4_LDUMP=<file>: residual of the last row after every layer (debug) */
+            static FILE *lf = NULL; static int li = 0;
+            if (!li) { const char *e = getenv("PICOLM_G4_LDUMP"); li = 1; if (e) lf = fopen(e, "wb"); }
+            if (lf && want_logits) {
+                float *row = (float *)malloc((size_t)D * sizeof(float));
+                G4CK(picolm_gpu_memcpy_async(row, G->x + (size_t)(S - 1) * D, (size_t)D * sizeof(float), -1, dev));
+                G4CK(picolm_gpu_sync(dev));
+                fwrite(row, sizeof(float), (size_t)D, lf); fflush(lf);
+                free(row);
+            }
         }
     }
     {   /* PICOLM_G4_DUMP_ALL=<file>: logits of every row (f32), debug only */
