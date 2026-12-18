@@ -194,6 +194,21 @@ static void moe_rows_dot(float *out, const void *W, gguf_type_t t, int n, int r0
                    :                       vec_dot_q6_K_q8_K(w, xk, n);
         return;
     }
+    /* IQ grid quants (GLM-4.5-Air IQ2_M-style mixes): integer Q8_K dots */
+    if (xk && n % 256 == 0 && (t == GGUF_TYPE_IQ2_XS || t == GGUF_TYPE_IQ2_S || t == GGUF_TYPE_IQ2_XXS ||
+                               t == GGUF_TYPE_IQ3_XXS || t == GGUF_TYPE_IQ3_S)) {
+        for (int r = r0; r < r1; r++, w += rb)
+            out[r] = t == GGUF_TYPE_IQ2_XS  ? vec_dot_iq2_xs_q8_k(w, xk, n)
+                   : t == GGUF_TYPE_IQ2_S   ? vec_dot_iq2_s_q8_k(w, xk, n)
+                   : t == GGUF_TYPE_IQ2_XXS ? vec_dot_iq2_xxs_q8_k(w, xk, n)
+                   : t == GGUF_TYPE_IQ3_XXS ? vec_dot_iq3_xxs_q8_k(w, xk, n)
+                   :                          vec_dot_iq3_s_q8_k(w, xk, n);
+        return;
+    }
+    if (t == GGUF_TYPE_IQ4_NL && qx && n % 32 == 0) {
+        for (int r = r0; r < r1; r++, w += rb) out[r] = vec_dot_iq4_nl_q8_0(w, qx, n);
+        return;
+    }
     matmul_q8_seq(out + r0, qx, qx_d, w, n, r1 - r0, t);
 }
 
@@ -225,61 +240,89 @@ static void moe_dn_task(int t, void *v) {
 /* logits_in: router logits computed elsewhere (the GPU decode), else NULL.
  * with_shared = 0 leaves out the shared expert and its gate (the GPU decode
  * runs them). */
+/* Top-K routing of one token's router logits (overwritten). Softmax router
+ * (Qwen3.5/3.6): softmax, top-K, weights renormalised to sum 1. Sigmoid router
+ * with expert bias (glm4moe, as DeepSeek V3 noaux_tc without groups): the bias
+ * only steers the selection; the weights are the plain sigmoid scores of the
+ * chosen experts, renormalised when expert_weights_norm is set, times
+ * expert_weights_scale. */
+void moe_route_token(const model_config_t *c, const layer_weights_t *lw, float *logits,
+                     int *ids, float *weights, int use_softmax_fn) {
+    const int n_expert = c->n_expert, n_used = c->n_expert_used;
+    int idx[256];
+    if (c->is_glm4moe) {
+        float sel[256];
+        const float *b = (const float *)lw->exp_probs_b;
+        for (int i = 0; i < n_expert; i++) {
+            logits[i] = 1.0f / (1.0f + expf(-logits[i]));
+            sel[i] = logits[i] + (b ? b[i] : 0.0f);
+        }
+        for (int i = 0; i < n_expert; i++) idx[i] = i;
+        for (int i = 0; i < n_used; i++) {
+            int best = i;
+            for (int j = i + 1; j < n_expert; j++)
+                if (sel[idx[j]] > sel[idx[best]]) best = j;
+            { int t = idx[i]; idx[i] = idx[best]; idx[best] = t; }
+            ids[i] = idx[i];
+            weights[i] = logits[idx[i]];
+        }
+        float scale = c->glm5_moe_scale > 0.0f ? c->glm5_moe_scale : 1.0f;
+        if (c->glm5_moe_norm) {
+            float wsum = 0.0f;
+            for (int i = 0; i < n_used; i++) wsum += weights[i];
+            if (wsum < 6.103515625e-5f) wsum = 6.103515625e-5f;
+            scale /= wsum;
+        }
+        for (int i = 0; i < n_used; i++) weights[i] *= scale;
+        return;
+    }
+    if (use_softmax_fn) softmax(logits, n_expert);   /* the batched path's softmax, kept bit-identical */
+    else {
+        float max_l = logits[0];
+        for (int i = 1; i < n_expert; i++) if (logits[i] > max_l) max_l = logits[i];
+        float sum = 0.0f;
+        for (int i = 0; i < n_expert; i++) { logits[i] = expf(logits[i] - max_l); sum += logits[i]; }
+        float inv_sum = 1.0f / sum;
+        for (int i = 0; i < n_expert; i++) logits[i] *= inv_sum;
+    }
+    for (int i = 0; i < n_expert; i++) idx[i] = i;
+    for (int i = 0; i < n_used; i++) {
+        int best = i;
+        for (int j = i + 1; j < n_expert; j++)
+            if (logits[idx[j]] > logits[idx[best]]) best = j;
+        { int t = idx[i]; idx[i] = idx[best]; idx[best] = t; }
+        ids[i] = idx[i];
+        weights[i] = logits[idx[i]];
+    }
+    float wsum = 0.0f;
+    for (int i = 0; i < n_used; i++) wsum += weights[i];
+    float inv_wsum = (wsum > 0.0f) ? 1.0f / wsum : 0.0f;
+    for (int i = 0; i < n_used; i++) weights[i] *= inv_wsum;
+}
+
 static void moe_forward_impl(model_t *m, run_state_t *s, const float *x, float *residual,
-                             const layer_weights_t *lw, const float *logits_in, int with_shared) {
+                             const layer_weights_t *lw, const float *logits_in, int with_shared,
+                             const int *ids_in, const float *w_in, int n_in) {
     model_config_t *c = &m->config;
     int dim = c->n_embd;
     int n_ff = c->n_ff_exp;
     int n_expert = c->n_expert;
-    int n_used = c->n_expert_used;
+    int n_used = ids_in ? n_in : c->n_expert_used;
     float *logits = s->expert_logits;
     int *ids = s->expert_ids;
     float *weights = s->expert_weights;
     float *moe_out = s->moe_out;
     float *expert_out = NULL;
 
-    /* 1. Router: logits = x @ ffn_gate_inp  [n_embd, n_expert] -> [n_expert] */
-    if (logits_in) memcpy(logits, logits_in, (size_t)n_expert * sizeof(float));
-    else matmul(logits, (float *)x, lw->ffn_gate_inp, dim, n_expert, lw->type_ffn_gate_inp);
 
-    /* 2. Softmax over logits */
-    {
-        float max_l = logits[0];
-        for (int i = 1; i < n_expert; i++) {
-            if (logits[i] > max_l) max_l = logits[i];
-        }
-        float sum = 0.0f;
-        for (int i = 0; i < n_expert; i++) {
-            logits[i] = expf(logits[i] - max_l);
-            sum += logits[i];
-        }
-        float inv_sum = 1.0f / sum;
-        for (int i = 0; i < n_expert; i++) {
-            logits[i] *= inv_sum;
-        }
-    }
-
-    /* 3. Find top-K experts (simple selection sort for small K) */
-    {
-        int idx[256];
-        for (int i = 0; i < n_expert; i++) idx[i] = i;
-        for (int i = 0; i < n_used; i++) {
-            int best = i;
-            for (int j = i + 1; j < n_expert; j++) {
-                if (logits[idx[j]] > logits[idx[best]]) best = j;
-            }
-            { int t = idx[i]; idx[i] = idx[best]; idx[best] = t; }
-            ids[i] = idx[i];
-            weights[i] = logits[idx[i]];
-        }
-    }
-
-    /* 3b. Normalize top-K weights by their sum */
-    {
-        float wsum = 0.0f;
-        for (int i = 0; i < n_used; i++) wsum += weights[i];
-        float inv_wsum = (wsum > 0.0f) ? 1.0f / wsum : 0.0f;
-        for (int i = 0; i < n_used; i++) weights[i] *= inv_wsum;
+    /* 2-3. Route: top-K experts and their weights (or the caller's subset) */
+    if (ids_in) {
+        memcpy(ids, ids_in, (size_t)n_in * sizeof(int));
+        memcpy(weights, w_in, (size_t)n_in * sizeof(float));
+    } else {
+        if (logits_in) memcpy(logits, logits_in, (size_t)n_expert * sizeof(float));
+        else matmul(logits, (float *)x, lw->ffn_gate_inp, dim, n_expert, lw->type_ffn_gate_inp);
+        moe_route_token(c, lw, logits, ids, weights, 0);
     }
 
     /* 5. Pre-quantize input x to Q8_0 ONCE (Phase A + D).
@@ -377,14 +420,23 @@ static void moe_forward_impl(model_t *m, run_state_t *s, const float *x, float *
 
 void moe_forward(model_t *m, run_state_t *s, const float *x, float *residual,
                  const layer_weights_t *lw) {
-    moe_forward_impl(m, s, x, residual, lw, NULL, 1);
+    moe_forward_impl(m, s, x, residual, lw, NULL, 1, NULL, NULL, 0);
+}
+
+/* out = sum_i w[i] * expert_ids[i](x) over the n given routed experts (no
+ * routing, no shared expert): the host's share of a decode step whose other
+ * experts run on the GPU. */
+void moe_forward_experts(model_t *m, run_state_t *s, const float *x, float *out,
+                         const layer_weights_t *lw, const int *ids, const float *w, int n) {
+    if (n < 1) { memset(out, 0, (size_t)m->config.n_embd * sizeof(float)); return; }
+    moe_forward_impl(m, s, x, out, lw, NULL, 0, ids, w, n);
 }
 
 /* The routed experts only, from router logits computed elsewhere: out =
  * sum_k w_k * expert_k(x). The GPU decode runs the router and the shared expert. */
 void moe_forward_routed(model_t *m, run_state_t *s, const float *x, const float *logits,
                         float *out, const layer_weights_t *lw) {
-    moe_forward_impl(m, s, x, out, lw, logits, 0);
+    moe_forward_impl(m, s, x, out, lw, logits, 0, NULL, NULL, 0);
 }
 
 
@@ -564,31 +616,7 @@ void moe_forward_batch(model_t *m, run_state_t *s,
 
             for (int t = 0; t < n_tokens; t++) {
                 float *logits = logits_batch + t * n_expert;
-                softmax(logits, n_expert);
-
-                /* Top-K selection */
-                {
-                    int *ids = all_ids + t * 8;
-                    float *weights = all_weights + t * 8;
-                for (int i = 0; i < n_expert; i++) idx[i] = i;
-                for (int i = 0; i < n_used; i++) {
-                    int best = i;
-                    for (int j = i + 1; j < n_expert; j++) {
-                        if (logits[idx[j]] > logits[idx[best]]) best = j;
-                    }
-                    { int tmp = idx[i]; idx[i] = idx[best]; idx[best] = tmp; }
-                    ids[i] = idx[i];
-                    weights[i] = logits[idx[i]];
-                }
-
-                /* Normalize weights by their sum */
-                {
-                    float wsum = 0.0f;
-                    for (int i = 0; i < n_used; i++) wsum += weights[i];
-                    float inv_wsum = (wsum > 0.0f) ? 1.0f / wsum : 0.0f;
-                    for (int i = 0; i < n_used; i++) weights[i] *= inv_wsum;
-                }
-                }
+                moe_route_token(c, lw, logits, all_ids + t * 8, all_weights + t * 8, 1);
             n_experts_per_token[t] = n_used;
             }
         }
@@ -757,7 +785,7 @@ void moe_forward_batch(model_t *m, run_state_t *s,
                 matmul_q8(s->xb2, s->shared_down_qx, s->shared_down_qx_d, lw->ffn_down_shexp, sh_ff, dim, lw->type_ffn_down_shexp);
                 }
 
-            {
+            if (lw->ffn_gate_inp_shexp) {   /* gated shared expert (Qwen); glm4moe: ungated */
                 float gate_val;
                 matmul(&gate_val, x_batch + t * dim, lw->ffn_gate_inp_shexp, dim, 1, lw->type_ffn_gate_inp_shexp);
                 gate_val = 1.0f / (1.0f + expf(-gate_val));

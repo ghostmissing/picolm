@@ -2860,11 +2860,14 @@ static int moe_batch_gpu(model_t *m, const layer_weights_t *lw, const float *x, 
         const char *e = getenv("PICOLM_GPU_MOE"); on = !(e && atoi(e) == 0);
         e = getenv("PICOLM_GPU_MOE_MIN"); if (e && atoi(e) > 0) min_n = atoi(e);
     }
-    if (!on || n < min_n || K < 1 || K > NE || !lw->ffn_gate_exps || !lw->ffn_up_exps ||
+    const gpu_layer_weights_t *gl = &m->gpu.layers[lw - m->weights.layers];
+    /* experts resident in VRAM: no streaming cost, so short chunks go to the GPU too
+     * (glm4moe: the host's batched path is slow for its IQ expert types) */
+    const int vram_ = gl->exp_gate && gl->exp_up && gl->exp_down;
+    if (!on || (n < min_n && !(vram_ && c->is_glm4moe)) || K < 1 || K > NE || !lw->ffn_gate_exps || !lw->ffn_up_exps ||
         !lw->ffn_down_exps || !lw->ffn_gate_inp) return 0;
     /* x == NULL: router and shared expert on the GPU (decode's uploaded tensors);
      * only the router logits come down. */
-    const gpu_layer_weights_t *gl = &m->gpu.layers[lw - m->weights.layers];
     const int SFF = c->n_ff_shexp;
     static float *dscr; static int dscr_n;
     if (!x) {
@@ -2908,6 +2911,11 @@ static int moe_batch_gpu(model_t *m, const layer_weights_t *lw, const float *x, 
     for (int t = 0; t < n; t++) {
         float *l = lg + (size_t)t * NE, *w = wt + (size_t)t * K, wsum = 0.0f;
         int *id = ids + (size_t)t * K, have = 0;
+        if (c->is_glm4moe) {   /* sigmoid router with expert bias */
+            moe_route_token(c, lw, l, id, w, 0);
+            for (int i = 0; i < K; i++) cnt[id[i]]++;
+            continue;
+        }
         softmax(l, NE);
         for (int e = 0; e < NE; e++) {
             if (have == K && !(l[e] > w[K - 1])) continue;
@@ -3018,7 +3026,9 @@ static int gpu_pipeline_moe_ffn(model_t *m, const layer_weights_t *lw,
     /* moe_forward_batch keeps at most 256 tokens per expert (mm_id). */
     for (int i = 0; i < n; i += 256) {
         int k = n - i < 256 ? n - i : 256;
-        if (k == 1) moe_forward(m, &m->state, h_in + (size_t)i * dim, h_out + (size_t)i * dim, lw);
+        if (k == 1 || (m->config.is_glm4moe && k < 32))   /* per-token: integer IQ dots */
+            for (int j = 0; j < k; j++)
+                moe_forward(m, &m->state, h_in + (size_t)(i + j) * dim, h_out + (size_t)(i + j) * dim, lw);
         else moe_forward_batch(m, &m->state, h_in + (size_t)i * dim, h_out + (size_t)i * dim, k, lw);
     }
     return picolm_gpu_memcpy_2d(out_dev, pitch, h_out, row, row, (size_t)n, 1, dev);
@@ -3055,7 +3065,26 @@ static int gpu_moe_decode(model_t *m, const layer_weights_t *lw, const gpu_layer
     float *gate = picolm_gpu_pipe_gate(dev), *up = picolm_gpu_pipe_up(dev);
     if (!gate || !up) return 0;
     if (!picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->moe_router, d_lg, in_dev, 1, dev, 0, 0)) return 0;
-    if (gl->exp_gate && gl->exp_up && gl->exp_down && (!lw->ffn_gate_inp_shexp || gl->shexp_gate_inp)) {
+    if (c->is_glm4moe && gl->exp_gate && gl->exp_up && gl->exp_down) {
+        /* sigmoid router + IQ experts resident in VRAM: shared expert into
+         * out_dev, then the routed experts added on the device */
+        if (!picolm_gpu_matmul_dev_gu((picolm_gpu_tensor_t *)gl->shexp_gate, (picolm_gpu_tensor_t *)gl->shexp_up,
+                                      gate, up, in_dev, 1, dev, 0, 0)) {
+            if (!picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_gate, gate, in_dev, 1, dev, 0, 0) ||
+                !picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_up, up, in_dev, 1, dev, 0, 0)) return 0;
+        }
+        if (picolm_gpu_silu_mul_dev(gate, up, SFF, dev) &&
+            picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_down, out_dev, gate, 1, dev, 0, 0) &&
+            picolm_gpu_moe_decode_iq_dev(dev, gl->exp_gate, gl->exp_up, gl->exp_down, (const float *)gl->moe_bias,
+                                         c->glm5_moe_scale > 0.0f ? c->glm5_moe_scale : 1.0f, c->glm5_moe_norm,
+                                         d_lg, in_dev, out_dev, NE, c->n_expert_used, D, c->n_ff_exp))
+            return 1;
+        /* other expert types: the host path below (the experts are also mapped in RAM) */
+        static int warned_;
+        if (!warned_) { warned_ = 1; fprintf(stderr, "INFO: glm4moe: resident-expert GPU decode declined, host experts (slow)\n"); }
+    }
+    if (gl->exp_gate && gl->exp_up && gl->exp_down && (!lw->ffn_gate_inp_shexp || gl->shexp_gate_inp) &&
+        !c->is_glm4moe /* the device top-k is softmax-only */) {
         /* experts resident in VRAM: the whole MoE on the device, no host round trip;
          * the shared expert rides in the routed launches when it has their shape */
         if (picolm_gpu_moe_decode_dev(dev, gl->exp_gate, gl->exp_up, gl->exp_down, gl->shexp_gate_inp,
@@ -3085,6 +3114,33 @@ static int gpu_moe_decode(model_t *m, const layer_weights_t *lw, const gpu_layer
         !picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_down, out_dev, gate, 1, dev, 0, 0)) return 0;
     /* routed experts and the shared gate on the host meanwhile */
     tensor_set_gpu_tensor(NULL, 0);
+    /* glm4moe, experts page-locked in RAM: PICOLM_MOE_SPLIT (default 3) of the
+     * token's experts go to the GPU (weights over PCIe while the host computes
+     * the rest; the host is compute-bound on the IQ dots at ~22 GB/s) */
+    static int split = -1;
+    if (split < 0) { const char *e = getenv("PICOLM_MOE_SPLIT"); split = e ? atoi(e) : 3; }
+    const int L = (int)(lw - m->weights.layers);
+    if (c->is_glm4moe && split > 0 && split < c->n_expert_used && L >= 0 && L < MAX_LAYERS && m->gpu.moe_pinned[L]) {
+        int ids[16]; float wt[16];
+        float *lg = he;   /* scratch: he is written by the host experts below */
+        const int K = c->n_expert_used, nh = K - split;
+        memcpy(lg, hl, (size_t)NE * sizeof(float));
+        moe_route_token(c, lw, lg, ids, wt, 0);
+        const size_t gs = (size_t)c->n_ff_exp * gguf_type_row_size(lw->type_ffn_gate_exps, D);
+        const size_t ds = (size_t)D * gguf_type_row_size(lw->type_ffn_down_exps, c->n_ff_exp);
+        const void *gh[8], *uh[8], *dh[8];
+        for (int k = 0; k < split; k++) {
+            const int e = ids[nh + k];
+            gh[k] = (const uint8_t *)lw->ffn_gate_exps + (size_t)e * gs;
+            uh[k] = (const uint8_t *)lw->ffn_up_exps + (size_t)e * gs;
+            dh[k] = (const uint8_t *)lw->ffn_down_exps + (size_t)e * ds;
+        }
+        if (picolm_gpu_moe_part_dev(dev, split, gh, uh, dh, (int)lw->type_ffn_gate_exps, (int)lw->type_ffn_up_exps,
+                                    (int)lw->type_ffn_down_exps, gs, ds, wt + nh, in_dev, out_dev, D, c->n_ff_exp))
+            moe_forward_experts(m, &m->state, hx, he, lw, ids, wt, nh);
+        else
+            moe_forward_experts(m, &m->state, hx, he, lw, ids, wt, K);
+    } else
     moe_forward_routed(m, &m->state, hx, hl, he, lw);
     float g = 1.0f;
     if (lw->ffn_gate_inp_shexp) {
@@ -5781,6 +5837,15 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                 }
             }
 
+            /* glm4moe: Q/K/V biases */
+            if (gw->attn_q_bias_dev[l]) {
+                picolm_gpu_bias_add_rows(pipe_q, (const float *)gw->attn_q_bias_dev[l], 1, n_heads * head_dim, 0, gpu_dev);
+                if (gw->attn_k_bias_dev[l])
+                    picolm_gpu_bias_add_rows(pipe_k, (const float *)gw->attn_k_bias_dev[l], 1, n_kv_heads * head_dim, 0, gpu_dev);
+                if (gw->attn_v_bias_dev[l])
+                    picolm_gpu_bias_add_rows(pipe_v, (const float *)gw->attn_v_bias_dev[l], 1, n_kv_heads * head_dim, 0, gpu_dev);
+            }
+
             /* E. QK-norm (Qwen3): per-head RMSNorm on Q and K.
              * pipe_q is [n_heads][head_dim], weight is [head_dim].
              * pipe_k is [n_kv_heads][head_dim], same weight layout. */
@@ -6712,6 +6777,14 @@ static int _prefill_gpu_ubatch(model_t *m, run_state_t *s, gpu_weights_t *gw,
         }
         { char _ts_label[64]; snprintf(_ts_label, 64, "LAYER_%d_POSTQKV", l); picolm_gpu_ts_write(_ts_label); }
 after_qkv:
+        /* glm4moe: Q/K/V biases (bq rows q_full_dim apart, bk/bv kv_dim) */
+        if (gw->attn_q_bias_dev[l]) {
+            picolm_gpu_bias_add_rows(bq, (const float *)gw->attn_q_bias_dev[l], n_ubatch, n_heads * head_dim, q_full_dim, gpu_dev);
+            if (gw->attn_k_bias_dev[l])
+                picolm_gpu_bias_add_rows(bk, (const float *)gw->attn_k_bias_dev[l], n_ubatch, n_kv_heads * head_dim, n_kv_heads * head_dim, gpu_dev);
+            if (gw->attn_v_bias_dev[l])
+                picolm_gpu_bias_add_rows(bv, (const float *)gw->attn_v_bias_dev[l], n_ubatch, n_kv_heads * head_dim, n_kv_heads * head_dim, gpu_dev);
+        }
         /* QK-norm */
         if (gw->attn_qk_norm_q_dev[l]) {
             int q_stride = q_dim;

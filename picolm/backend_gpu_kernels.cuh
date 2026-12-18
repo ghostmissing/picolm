@@ -128,6 +128,13 @@ __global__ void picolm_iq6_K_gemv(float *y, const int8_t *xq, const float *xd, c
 /* Q4_K / Q5_K / Q6_K (which 4/5/6) x Q8_K GEMV for decode, one warp per row
  * (or 2/4 per row, chosen from the shape). Returns 0 for any other which. */
 int picolm_h16_supported(int qtype);
+int picolm_h16_block(int qtype);
+int picolm_iq_gemv_moe_launch(int qt, gpuStream_t stream, float *y, const float *x, const void *const *wtab,
+                              int I, int O, int row_bytes, int S, int x_shared);
+int picolm_iq_gemv_launch(int qt, gpuStream_t stream, float *y, const float *x, const void *w, int I, int O, int row_bytes);
+int picolm_moe_topk_sig_launch(gpuStream_t stream, const float *logits, const float *bias, int NE, int K, float scale,
+                               int norm, int *ids, float *w, float *sg, const uint8_t *bg, const uint8_t *bu,
+                               const uint8_t *bd, size_t gs, size_t ds, const void **tab_gu, const void **tab_d);
 int picolm_dequant_f16_launch(gpuStream_t stream, __half *dst, const void *weights, int qtype, int I, int O, int row_bytes);
 int picolm_h16_gemm_launch(gpuStream_t stream, float *y, const __half *W, const __half *X, const float *xscale,
                            int S, int I, int O, int ys);
