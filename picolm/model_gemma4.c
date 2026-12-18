@@ -212,6 +212,16 @@ int gemma4_parse_meta(model_t *m) {
     }
     if (m->tok_n_tokens > 0) c->vocab_size = (int)m->tok_n_tokens;
     m->tok_add_bos = 1;   /* llama.cpp forces BOS for Gemma 4 */
+    /* Chat turns end with <turn|>, not <eos>; picolm has one stop token, so use
+     * the end-of-turn token when the vocabulary has it. */
+    if (m->tok_tokens_data) {
+        const uint8_t *p = (const uint8_t *)m->tok_tokens_data;
+        for (uint64_t i = 0; i < m->tok_n_tokens; i++) {
+            uint64_t sl; memcpy(&sl, p, 8); sl = GGUF_LE64(sl); p += 8;
+            if (sl == 7 && memcmp(p, "<turn|>", 7) == 0) { m->tok_eos_id = (uint32_t)i; break; }
+            p += sl;
+        }
+    }
     return 0;
 }
 
