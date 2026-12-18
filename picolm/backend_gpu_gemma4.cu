@@ -402,24 +402,99 @@ g4k_attn_decode(float *pm, float *pl, float *pacc, const float *q, const __half 
     (void)H;
 }
 
-/* grid H, block 128: combine the split partials of one head. */
-__global__ void g4k_attn_combine(float *out, const float *pm, const float *pl, const float *pacc, int HD, int nsplit) {
-    const int h = blockIdx.x;
-    float M = -FLT_MAX;
-    for (int s = 0; s < nsplit; s++) M = fmaxf(M, pm[(size_t)h * nsplit + s]);
-    float L = 0.0f;
-    for (int s = 0; s < nsplit; s++) {
-        float m = pm[(size_t)h * nsplit + s];
-        if (m != -FLT_MAX) L += __expf(m - M) * pl[(size_t)h * nsplit + s];
-    }
-    for (int d = threadIdx.x; d < HD; d += blockDim.x) {
-        float o = 0.0f;
-        for (int s = 0; s < nsplit; s++) {
-            float m = pm[(size_t)h * nsplit + s];
-            if (m != -FLT_MAX) o += __expf(m - M) * pacc[((size_t)h * nsplit + s) * HD + d];
+/* Decode attention, version 2: grid (nkv, nsplit), block 128. A split holds
+ * at most G4D_C keys. Phase 1: scores of all G heads (warp per key), phase 2:
+ * per-head max / exp / sum over the split, phase 3: P V with a thread per
+ * HD/128 dims (coalesced V rows). Writes the same partials as v1. */
+#define G4D_C 256
+#define G4D_NT 256
+template <int HD, int G>
+__global__ void __launch_bounds__(G4D_NT)
+g4k_attn_decode2(float *pm, float *pl, float *pacc, const float *q, const __half *kc, const __half *vc,
+                 int pos, int nkv, int slots, int n_swa, int nsplit) {
+    const int E = HD / 32, DT = HD / G4D_NT, NW = G4D_NT / 32;
+    __shared__ float qs[G * HD];
+    __shared__ float ps[G][G4D_C];
+    __shared__ float mg[G], lg[G];
+    const int kvh = blockIdx.x, sp = blockIdx.y;
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int i = threadIdx.x; i < G * HD; i += blockDim.x) qs[i] = q[(size_t)kvh * G * HD + i];
+    int lo = (n_swa > 0) ? max(0, pos - n_swa + 1) : 0;
+    int n = pos - lo + 1;
+    int per = (n + nsplit - 1) / nsplit;
+    int ka = lo + sp * per, kb = min(pos + 1, ka + per);
+    int cnt = kb - ka; if (cnt < 0) cnt = 0;
+    __syncthreads();
+    /* phase 1: lane l takes dims l + 64 i, l + 32 + 64 i as half2 pairs (2l, 2l+1)
+     * -> conflict-free q reads, 128-byte K transactions */
+    const int kbase = ka % slots;
+    for (int jj = w; jj < cnt; jj += NW) {
+        int sl = kbase + jj; if (sl >= slots) sl -= slots;
+        const __half2 *kr = (const __half2 *)(kc + ((size_t)sl * nkv + kvh) * HD);
+        float2 kf[E / 2];
+        for (int i = 0; i < E / 2; i++) kf[i] = __half22float2(kr[lane + 32 * i]);
+        for (int g = 0; g < G; g++) {
+            const float2 *qq = (const float2 *)(qs + g * HD);
+            float d = 0.0f;
+            for (int i = 0; i < E / 2; i++) { float2 a = qq[lane + 32 * i]; d += a.x * kf[i].x + a.y * kf[i].y; }
+            d = g4_warp_sum(d);
+            if (lane == 0) ps[g][jj] = d;
         }
-        out[(size_t)h * HD + d] = o / L;
     }
+    __syncthreads();
+    /* phase 2: warp w handles heads g = w, w+NW, ... */
+    for (int g = w; g < G; g += NW) {
+        float mx = -FLT_MAX;
+        for (int j = lane; j < cnt; j += 32) mx = fmaxf(mx, ps[g][j]);
+        mx = g4_warp_max(mx);
+        float sum = 0.0f;
+        for (int j = lane; j < cnt; j += 32) { float e = __expf(ps[g][j] - mx); ps[g][j] = e; sum += e; }
+        sum = g4_warp_sum(sum);
+        if (lane == 0) { mg[g] = cnt ? mx : -FLT_MAX; lg[g] = sum; }
+    }
+    __syncthreads();
+    /* phase 3 */
+    float acc[G][DT];
+    for (int g = 0; g < G; g++) for (int e = 0; e < DT; e++) acc[g][e] = 0.0f;
+    const int d0 = threadIdx.x * DT;
+#pragma unroll 4
+    for (int j = 0; j < cnt; j++) {
+        int sl = kbase + j; if (sl >= slots) sl -= slots;
+        const __half *vr = vc + ((size_t)sl * nkv + kvh) * HD + d0;
+        float vf[DT];
+        if (DT == 2) {
+            float2 v2 = __half22float2(*(const __half2 *)vr);
+            vf[0] = v2.x; vf[DT - 1] = v2.y;
+        } else {
+            for (int e = 0; e < DT; e++) vf[e] = __half2float(vr[e]);
+        }
+        for (int g = 0; g < G; g++) {
+            float p = ps[g][j];
+            for (int e = 0; e < DT; e++) acc[g][e] += p * vf[e];
+        }
+    }
+    for (int g = 0; g < G; g++) {
+        size_t pi = (size_t)(kvh * G + g) * nsplit + sp;
+        if (threadIdx.x == 0) { pm[pi] = mg[g]; pl[pi] = lg[g]; }
+        for (int e = 0; e < DT; e++) pacc[pi * HD + d0 + e] = acc[g][e];
+    }
+    (void)E;
+}
+
+/* grid (H, HD/64), block 64: combine the split partials of one head. */
+__global__ void g4k_attn_combine(float *out, const float *pm, const float *pl, const float *pacc, int HD, int nsplit) {
+    const int h = blockIdx.x, d = blockIdx.y * 64 + threadIdx.x;
+    const float *m = pm + (size_t)h * nsplit, *lv = pl + (size_t)h * nsplit;
+    float M = -FLT_MAX;
+    for (int s = 0; s < nsplit; s++) M = fmaxf(M, m[s]);
+    float L = 0.0f, o = 0.0f;
+    for (int s = 0; s < nsplit; s++) {
+        if (m[s] == -FLT_MAX) continue;
+        float c = __expf(m[s] - M);
+        L += c * lv[s];
+        o += c * pacc[((size_t)h * nsplit + s) * HD + d];
+    }
+    out[(size_t)h * HD + d] = o / L;
 }
 
 /* ---------------------------------------------------------------- MoE */
@@ -865,22 +940,33 @@ int g4gpu_attn_decode(float *out, const float *q, const void *kc, const void *vc
     const int G = H / nkv;
     int lo = n_swa > 0 ? (pos - n_swa + 1 > 0 ? pos - n_swa + 1 : 0) : 0;
     int n = pos - lo + 1;
-    int nsplit = (n + 63) / 64;
-    int want = (160 + nkv - 1) / nkv;
-    if (nsplit > want) nsplit = want;
+    static int ver = -1;
+    if (ver < 0) { const char *e = getenv("PICOLM_G4_DEC"); ver = e ? atoi(e) : 2; }
+    static int target = -1, minkeys = -1;
+    if (target < 0) {
+        const char *e = getenv("PICOLM_G4_DEC_BLOCKS"); target = e ? atoi(e) : 640;
+        const char *m = getenv("PICOLM_G4_DEC_MINKEYS"); minkeys = m ? atoi(m) : 32;
+        if (target < 1) target = 1;
+        if (minkeys < 1) minkeys = 1;
+    }
+    int nsplit = (target + nkv - 1) / nkv;
+    if (nsplit > (n + minkeys - 1) / minkeys) nsplit = (n + minkeys - 1) / minkeys;
+    if (ver == 2 && (n + nsplit - 1) / nsplit > G4D_C) nsplit = (n + G4D_C - 1) / G4D_C;
     if (nsplit < 1) nsplit = 1;
     size_t need = (size_t)H * nsplit * (2 + HD);
     if (need > scratch_floats) return 0;
     float *pm = scratch, *pl = pm + (size_t)H * nsplit, *pacc = pl + (size_t)H * nsplit;
     dim3 grid((unsigned)nkv, (unsigned)nsplit);
 #define G4D(HDV, GV) if (HD == HDV && G == GV) { \
-        g4k_attn_decode<HDV, GV><<<grid, 128, 0, ctx->stream>>>(pm, pl, pacc, q, (const __half *)kc, (const __half *)vc, \
+        if (ver == 2) g4k_attn_decode2<HDV, GV><<<grid, G4D_NT, 0, ctx->stream>>>(pm, pl, pacc, q, (const __half *)kc, \
+                                                               (const __half *)vc, pos, nkv, slots, n_swa, nsplit); \
+        else g4k_attn_decode<HDV, GV><<<grid, 128, 0, ctx->stream>>>(pm, pl, pacc, q, (const __half *)kc, (const __half *)vc, \
                                                                pos, nkv, slots, n_swa, nsplit); } else
     G4D(256, 1) G4D(256, 2) G4D(256, 4) G4D(256, 8) G4D(512, 1) G4D(512, 2) G4D(512, 4) G4D(512, 8)
     { return 0; }
 #undef G4D
     if (!gpu_ok(gpuGetLastError(), "g4 attn decode")) return 0;
-    g4k_attn_combine<<<H, 128, 0, ctx->stream>>>(out, pm, pl, pacc, HD, nsplit);
+    g4k_attn_combine<<<dim3((unsigned)H, (unsigned)(HD / 64)), 64, 0, ctx->stream>>>(out, pm, pl, pacc, HD, nsplit);
     return gpu_ok(gpuGetLastError(), "g4 attn combine");
 }
 

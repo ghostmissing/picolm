@@ -1028,7 +1028,7 @@ int gemma4_gpu_init(model_t *m) {
         size_t dn = 0;
         for (int l = 0; l < g->n_layer; l++) {
             g4_layer_t *L = &g->L[l];
-            size_t ns = (size_t)((160 + L->nkv - 1) / L->nkv);
+            size_t ns = (size_t)((g->n_pos + 31) / 32);   /* worst case: PICOLM_G4_DEC_MINKEYS >= 32 */
             size_t need = (size_t)H * ns * (2 + L->hd);
             if (need > dn) dn = need;
         }
