@@ -4195,8 +4195,29 @@ static picolm_gpu_tensor_t *g5d_w(const void *W, gguf_type_t qt, int n, int d, i
 static picolm_gpu_tensor_t *g5d_heads(const void *W, gguf_type_t qt, int NH, int n, int d, int *ok) {
     if (!*ok) return NULL;
     const int plain = qt == 0 || qt == 1 || qt == 2 || qt == 8 || (qt >= 10 && qt <= 14);
-    if (!W || !plain || n < 64) { g5d_bad(W, qt, n, d, ok); return NULL; }
+    /* BF16 k_b/v_b (as some Q4_K_M files ship them): the grouped GEMVs and the
+     * prefill's per-head GEMMs have no BF16 kernels, so the device copy is
+     * Q8_0, quantised here once (the activations are int8 on those paths anyway). */
+    const int bf16 = (int)qt == 30 && n % 32 == 0;
+    if (!W || !(plain || bf16) || n < 64) { g5d_bad(W, qt, n, d, ok); return NULL; }
     picolm_gpu_tensor_t *t = NULL;
+    if (bf16) {
+        const size_t rows = (size_t)NH * d, rb = gguf_type_row_size(GGUF_TYPE_Q8_0, n);
+        uint8_t *q = (uint8_t *)malloc(rows * rb);
+        float *row = (float *)malloc((size_t)n * sizeof(float));
+        int up = 0;
+        if (q && row) {
+            const uint16_t *src = (const uint16_t *)W;
+            for (size_t r = 0; r < rows; r++) {
+                for (int i = 0; i < n; i++) row[i] = bf16_to_fp32(src[r * n + i]);
+                quantize_row_q8_0(row, q + r * rb, n);
+            }
+            up = picolm_gpu_tensor_upload((void **)&t, q, GGUF_TYPE_Q8_0, n, (int)rows, glm5_gpu_dev);
+        }
+        free(q); free(row);
+        if (!up) g5d_bad(W, qt, n, d, ok);
+        return t;
+    }
     if (!picolm_gpu_tensor_upload((void **)&t, W, qt, n, NH * d, glm5_gpu_dev)) g5d_bad(W, qt, n, d, ok);
     return t;
 }

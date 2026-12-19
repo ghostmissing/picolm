@@ -6170,17 +6170,26 @@ static int bmulti_verify(const mm_bjob_t *J)
         matmul_batch(ref, J->x, J->n_batch, J->W, J->n, J->d, J->qtype);
 
         double worst = 0.0, scale = 0.0, sum = 0.0;
+        size_t n_fin = 0;
         for (size_t i = 0; i < (size_t)J->n_batch * (size_t)J->d; i++) {
             const double a = (double)ref[i], b = (double)J->out[i];
-            if (isnan(a) != isnan(b)) { worst = INFINITY; break; }
+            if (isfinite(a) != isfinite(b)) { worst = INFINITY; break; }
+            /* Non-finite in both: the input already was (a NaN activation
+             * row), which says nothing about the kernel. */
+            if (!isfinite(a)) continue;
             const double df = fabs(a - b);
             if (df > worst) worst = df;
             /* Compare against the mean magnitude, not the max: a max element
              * can be orders of magnitude above the rest and would hide a
              * relative error that matters. */
             sum += fabs(a);
+            n_fin++;
         }
-        scale = sum / (double)((size_t)J->n_batch * (size_t)J->d);
+        if (!n_fin && worst == 0.0) {   /* nothing to judge by: check the next job */
+            free(ref);
+            return 1;
+        }
+        scale = n_fin ? sum / (double)n_fin : 1.0;
         if (scale < 1e-9) scale = 1.0;
         /* Chunked vs full-batch differ only by fp32 association order, ~1e-6
          * relative. 1e-3 relative to the mean leaves a wide margin for
