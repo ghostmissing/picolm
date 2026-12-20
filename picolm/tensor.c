@@ -29,7 +29,9 @@ extern void vec_dot_iq4_k_r4_q8_k_neon(const void *vx, const void *wy, int n, fl
 #include <string.h>
 #include <errno.h>
 #ifndef _WIN32
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__GLIBC__)
 #include <dlfcn.h>
+#endif
 #endif
 #include <stdio.h>
 #include <time.h>
@@ -696,7 +698,7 @@ static int elf_exe_probe(struct dl_phdr_info *info, size_t size, void *data) {
 #endif
 
 static const char *fn_name_hint(void (*fn)(int, void *)) {
-#if defined(__GNUC__) && !defined(_WIN32) && !defined(PICOLM_DOS)
+#if defined(__GNUC__) && !defined(_WIN32) && !defined(PICOLM_DOS) && defined(HAVE_DLFCN_H)
     /* dladdr needs the executable linked with -rdynamic/-export-dynamic; the Makefile
      * does not do that, so this usually fails and the ELF scan below answers. */
     Dl_info info;
@@ -1775,7 +1777,7 @@ static const char *qtype_short_name(gguf_type_t t) {
     case GGUF_TYPE_Q5_0: return "Q5_0";   case GGUF_TYPE_IQ4_NL: return "IQ4_NL";
     case GGUF_TYPE_Q4_K: return "Q4_K";   case GGUF_TYPE_Q5_K: return "Q5_K";
     case GGUF_TYPE_Q6_K: return "Q6_K";   case GGUF_TYPE_Q2_K: return "Q2_K";
-    case GGUF_TYPE_Q3_K: return "Q3_K";   case GGUF_TYPE_Q8_K: return "Q8_K";
+    case GGUF_TYPE_Q3_K: return "Q3_K";   case PICOLM_ACT_Q8_K: return "Q8_K";
     case GGUF_TYPE_IQ2_K: return "IQ2_K"; case GGUF_TYPE_IQ3_K: return "IQ3_K";
     case GGUF_TYPE_IQ4_K: return "IQ4_K"; case GGUF_TYPE_IQ4_XS: return "IQ4_XS";
     case GGUF_TYPE_IQ6_K: return "IQ6_K"; case GGUF_TYPE_Q1_0: return "Q1_0";
@@ -2100,6 +2102,30 @@ static void qgemm_q4x8_dual_task(int idx, void *ctxp) {
 #endif
 #endif
 
+/* matmul_q8_float: single-token matmul where the activation is already F32.
+ * Used by matmul_q8 / matmul_q8_seq / matmul_q8_batch as the non-Q8_0
+ * weight fallback.  For interleaved (R4/R8) types this uses vec_dot_row
+ * per row, since fn_gemv expects Q8_0 activations (block_q8_0), not float*.
+ * Passing float* to fn_gemv produced garbage output (e.g. "!!!!!!!!" on
+ * Qwen4-35B-A3B-Q8_0_R8). */
+static void matmul_q8_float(float *out, const float *xf, const void *W,
+                             int n, int d, gguf_type_t qtype)
+{
+    size_t row_bytes = gguf_type_row_size(qtype, n);
+    const char *wptr = (const char *)W;
+    const type_info_t *ti = typeinfo(qtype);
+    if (ti && ti->rows_per_block > 1) {
+        /* Interleaved: each row must be dequantized individually.
+         * fn_gemv is NOT usable here because it expects Q8_0 activations,
+         * not the float* we have. */
+        for (int i = 0; i < d; i++)
+            out[i] = vec_dot_row(wptr, xf, n, qtype, i);
+    } else {
+        for (int i = 0; i < d; i++)
+            out[i] = vec_dot(wptr + (size_t)i * row_bytes, xf, n, qtype);
+    }
+}
+
 /* matmul_q8: matmul with pre-quantized Q8_0 activation.
  * qx: pre-quantized input as block_q8_0[], same layout as quantize_row_q8_0 output.
  * qx_d: pre-converted delta values (fp32) for each Q8_0 block of x.
@@ -2142,15 +2168,12 @@ void matmul_q8(float *out, const void *qx, const float *qx_d,
         }
         return;
     }
-    /* For non-Q8_0 types, dequantize Q8_0 activation to float, then use vec_dot.
-     * Threaded dispatch is not supported for non-Q8_0 weights (matmul_worker_f
-     * has no non-batched float-activation fallback); always use single-threaded. */
+    /* Non-Q8_0 weights: dequantize to float then dispatch. */
     {
         float *xf = (float *)malloc((size_t)n * sizeof(float));
+        if (!xf) return;
         dequantize_row_q8_0(qx, xf, n);
-        for (int i = 0; i < d; i++) {
-            out[i] = vec_dot(wptr + (size_t)i * row_bytes, xf, n, qtype);
-        }
+        matmul_q8_float(out, xf, W, n, d, qtype);
         free(xf);
     }
 }
@@ -2167,13 +2190,12 @@ void matmul_q8_seq(float *out, const void *qx, const float *qx_d,
         }
         return;
     }
-    /* Non-Q8_0 weights: dequantize Q8_0 activation to float, then use vec_dot */
+    /* Non-Q8_0 weights: dequantize to float then dispatch. */
     {
         float *xf = (float *)malloc((size_t)n * sizeof(float));
+        if (!xf) return;
         dequantize_row_q8_0(qx, xf, n);
-        for (int i = 0; i < d; i++) {
-            out[i] = vec_dot(wptr + (size_t)i * row_bytes, xf, n, qtype);
-        }
+        matmul_q8_float(out, xf, W, n, d, qtype);
         free(xf);
     }
 }
@@ -2196,21 +2218,16 @@ void matmul_q8_batch(float *out, const float *qx_all, int qx_d_off,
     if (n <= 0 || d <= 0 || n_batch <= 0) return;
 
     if (qtype != GGUF_TYPE_Q8_0) {
-        /* Non-Q8_0 weights: dequantize Q8_0 activation to float, then use vec_dot.
-         * This is slower than Q8xQ8 but handles all weight types (Q4_K, Q6_K, etc.) */
-        {
-            size_t row_bytes = gguf_type_row_size(qtype, n);
-            const char *wptr = (const char *)W;
-            float *xf = (float *)malloc((size_t)n * sizeof(float));
-            for (int b = 0; b < n_batch; b++) {
-                const float *tbuf = qx_all + b * q8_buf_per_token;
-                dequantize_row_q8_0(tbuf, xf, n);
-                for (int i = 0; i < d; i++) {
-                    out[b * d + i] = vec_dot(wptr + (size_t)i * row_bytes, xf, n, qtype);
-                }
-            }
-            free(xf);
+        /* Non-Q8_0 weights: dequantize Q8_0 activation to float, then dispatch
+         * (handles interleaved R4/R8 types via matmul_q8_float). */
+        float *xf = (float *)malloc((size_t)n * sizeof(float));
+        if (!xf) return;
+        for (int b = 0; b < n_batch; b++) {
+            const float *tbuf = qx_all + b * q8_buf_per_token;
+            dequantize_row_q8_0(tbuf, xf, n);
+            matmul_q8_float(out + b * d, xf, W, n, d, qtype);
         }
+        free(xf);
         return;
     }
 
@@ -2405,6 +2422,108 @@ void matmul_mm_id_down(float *down_out,
 /* ================================================================
  * mm_id parallel expert tasks (file-scope static functions)
  * ================================================================ */
+/* Fused multi-column expert projection for the IQ grid types that have one.
+ *
+ * mm_id_gate_expert_task's generic path dequantises each weight row to F32 and
+ * dots it with vec_dot_q8_0_f32 -- for IQ1_* that is a full grid gather plus
+ * scale unpack per (row, token), the most expensive thing in IQ1_M prefill.
+ * When the type exposes a kq_best-style fn_gemm we instead run the whole
+ * (n_ff x n_assigned) tile through it, so each weight block is decoded once
+ * and dotted against every token that selected this expert -- exactly what MoE
+ * prefill wants. Bit-identical: same integer MACs, per-column accumulators.
+ *
+ * Returns 1 if it handled the projection, 0 to let the caller fall back.
+ *
+ * Layout note: fn_gemm(nrows, ncols, n, W, x, out, bs, ith, nth) writes
+ * out[col*bs + row] (column-major over tokens), while the per-(token,slot)
+ * caller wants gate_out[(token*n_used + slot)*n_ff + row]. The copy below does
+ * that transpose; `rowbuf` is therefore indexed [row*64 + a].
+ */
+static int mm_id_expert_proj_fused(const mm_id_gate_ctx_t *c, const char *w_exp, float *out,
+                                   const int *assigned, const int *slots, int n_assigned) {
+    const type_info_t *ti = typeinfo(c->type);
+    if (!ti || !ti->fn_gemm || ti->act_fmt != ACT_FMT_Q8_K) return 0;
+    if (c->dim % QK_K != 0 || n_assigned < 3) return 0;   /* below 3 the requant is not paid back */
+
+    const int nb = c->dim / QK_K;
+    const size_t ys = (size_t)nb * sizeof(block_q8_K);
+    block_q8_K *q8k = (block_q8_K *)malloc((size_t)n_assigned * ys);
+    /* fn_gemm writes out[col*bs + row] for row < nr and col < n_assigned, so the
+     * buffer must hold n_assigned * nr floats and bs must be nr. */
+    float *colbuf = (float *)malloc((size_t)n_assigned * 64 * sizeof(float));
+    if (!q8k || !colbuf) { free(q8k); free(colbuf); return 0; }
+
+    /* qx_all is NOT float activations: per token it holds a block_q8_0 row
+     * (dim/32 blocks, 34 bytes each) followed by the per-block d array at
+     * byte offset qx_d_off. Decode it back to F32, then requantise to Q8_K
+     * (the format every fused IQ grid GEMM consumes). */
+    float *xf = (float *)malloc((size_t)c->dim * sizeof(float));
+    if (!xf) { free(q8k); free(colbuf); return 0; }
+    for (int a = 0; a < n_assigned; ++a) {
+        const char *tbuf = (const char *)(c->qx_all + (size_t)assigned[a] * c->q8_buf_per_token);
+        dequantize_row_q8_0(tbuf, xf, c->dim);
+        quantize_row_q8_K(xf, (char *)q8k + (size_t)a * ys, c->dim);
+    }
+    free(xf);
+
+    /* fn_gemm writes out[col*bs + row] with bs in FLOATS and row < nrows, so
+     * colbuf holds nrows floats per column and bs must be nrows (NOT
+     * n_assigned -- that overruns the buffer by n_assigned/nrows and was the
+     * heap corruption this kernel first shipped with). */
+    for (int r0 = 0; r0 < c->n_ff; r0 += 64) {
+        const int nr = (c->n_ff - r0) < 64 ? (c->n_ff - r0) : 64;
+        const char *wr = w_exp + (size_t)r0 * c->row_bytes;
+        if (!ti->fn_gemm(nr, n_assigned, c->dim, wr, q8k, colbuf, (size_t)nr, 0, 1)) continue;
+        for (int a = 0; a < n_assigned; ++a) {
+            float *dst = out + (size_t)assigned[a] * c->n_used * c->n_ff
+                             + (size_t)slots[a] * c->n_ff + r0;
+            memcpy(dst, colbuf + (size_t)a * nr, (size_t)nr * sizeof(float));
+        }
+    }
+    free(q8k);
+    free(colbuf);
+    return 1;
+}
+
+/* Down projection counterpart of mm_id_expert_proj_fused(). The input here is
+ * the SwiGLU output, already quantised to Q8_0 into the caller's scratch; it is
+ * retyped to Q8_K (one pass over n_ff values per token) so the same fused
+ * multi-column GEMM can be used. Without this the down projection stayed on
+ * matmul_q8_seq, i.e. a dequantise-then-dot per (row, token) -- and it is half
+ * the IQ1 MoE cost. */
+static int mm_id_down_proj_fused(const mm_id_down_ctx_t *c, const char *dw,
+                                 const int *assigned, const int *slots, int n_assigned) {
+    const type_info_t *ti = typeinfo(c->type);
+    if (!ti || !ti->fn_gemm || ti->act_fmt != ACT_FMT_Q8_K) return 0;
+    if (c->n_ff % QK_K != 0 || n_assigned < 3) return 0;
+
+    const int nb = c->n_ff / QK_K;
+    const size_t ys = (size_t)nb * sizeof(block_q8_K);
+    block_q8_K *q8k = (block_q8_K *)malloc((size_t)n_assigned * ys);
+    float *colbuf = (float *)malloc((size_t)n_assigned * 64 * sizeof(float) + 64);
+    if (!q8k || !colbuf) { free(q8k); free(colbuf); return 0; }
+
+    for (int a = 0; a < n_assigned; ++a) {
+        const float *swiglu = c->expert_out + (size_t)assigned[a] * c->n_used * c->n_ff
+                            + (size_t)slots[a] * c->n_ff;
+        quantize_row_q8_K(swiglu, (char *)q8k + (size_t)a * ys, c->n_ff);
+    }
+
+    for (int r0 = 0; r0 < c->dim; r0 += 64) {
+        const int nr = (c->dim - r0) < 64 ? (c->dim - r0) : 64;
+        const char *wr = dw + (size_t)r0 * c->row_bytes;
+        if (!ti->fn_gemm(nr, n_assigned, c->n_ff, wr, q8k, colbuf, (size_t)nr, 0, 1)) continue;
+        for (int a = 0; a < n_assigned; ++a) {
+            float *dst = c->down_out + (size_t)assigned[a] * c->n_used * c->dim
+                                     + (size_t)slots[a] * c->dim + r0;
+            memcpy(dst, colbuf + (size_t)a * nr, (size_t)nr * sizeof(float));
+        }
+    }
+    free(q8k);
+    free(colbuf);
+    return 1;
+}
+
 static void mm_id_gate_expert_task(int idx, void *ctxp) {
     mm_id_gate_ctx_t *c = (mm_id_gate_ctx_t *)ctxp;
     int eid = idx;
@@ -2565,57 +2684,69 @@ static void mm_id_gate_expert_task(int idx, void *ctxp) {
     }
     } /* end if (c->type == GGUF_TYPE_Q8_0) */
     if (c->type == GGUF_TYPE_Q8_0) return;
+    /* IQ1 and IQ2 families: one fused multi-column GEMM per expert instead of
+     * a dequant-to-F32 per row. Both projections, same token set. */
+    if (mm_id_expert_proj_fused(c, gate_exp, c->gate_out, assigned, slots, n_assigned) &&
+        mm_id_expert_proj_fused(c, up_exp,   c->up_out,   assigned, slots, n_assigned)) {
+        return;
+    }
     /* For non-Q8_0 weights, dequantize each row to float once, then
      * compute dot products with Q8_0 activations. AVX-512 batch4 path
-     * keeps the weight row resident while processing 4 tokens at a time. */
-    float *wrow_f = (float *)malloc(c->dim * sizeof(float));
+     * keeps the weight row resident while processing 4 tokens at a time.
+     *
+     * INTERLEAVED TYPES (R4/R8: Q8_0_R8, Q4_0_R8, IQ*_R4, ...): a single
+     * "row" is not addressable on its own. gguf_type_row_size() is the size
+     * of one rpb-row BLOCK, so `row * row_bytes` skips rpb rows at a time and
+     * dequantize_row() at that offset decodes rpb rows (rpb*dim floats) into
+     * a dim-float buffer -- a heap overflow that also returns the wrong rows.
+     * Walk the groups with gguf_type_row_ptr() and dequantize the whole
+     * group, then pick the row inside it. (ASan: heap-buffer-overflow in
+     * dequantize_row_q8_0_r8, 8192-byte malloc written with 8*2048 floats,
+     * on Qwen4-35B-A3B-Q8_0_R8.) */
+    const int rpb = gguf_type_rows_per_block(c->type);
+    float *wrow_f = (float *)malloc((size_t)rpb * c->dim * sizeof(float));
     if (!wrow_f) { fprintf(stderr, "OOM: scalar_gateup\n"); exit(1); }
 
     int n_batch4 = (n_assigned / 4) * 4;
-    for (int row = 0; row < c->n_ff; row++) {
-        const char *gw = gate_exp + row * c->row_bytes;
-        const char *uw = up_exp + row * c->row_bytes;
+    for (int row = 0; row < c->n_ff; row += rpb) {
+        /* One group covers rows [row, row+rpb); emit only rows below n_ff. */
+        int nrows_here = c->n_ff - row;
+        if (nrows_here > rpb) nrows_here = rpb;
 
-        dequantize_row(gw, wrow_f, c->dim, c->type);
-        for (int a = 0; a < n_batch4; a += 4) {
-            float fout[4];
-            const float *tb[4];
-            for (int k = 0; k < 4; k++)
-                tb[k] = c->qx_all + assigned[a + k] * c->q8_buf_per_token;
-            vec_dot_q8_0_f32_batch4(tb[0], tb[1], tb[2], tb[3], wrow_f, c->dim,
-                                    &fout[0], &fout[1], &fout[2], &fout[3]);
-            for (int k = 0; k < 4; k++) {
-                size_t idx = (size_t)assigned[a + k] * c->n_used * c->n_ff
-                           + (size_t)slots[a + k] * c->n_ff + row;
-                c->gate_out[idx] = fout[k];
-            }
-        }
-        for (int a = n_batch4; a < n_assigned; a++) {
-            int t = assigned[a];
-            const float *tbuf = c->qx_all + t * c->q8_buf_per_token;
-            size_t idx = (size_t)t * c->n_used * c->n_ff + (size_t)slots[a] * c->n_ff + row;
-            c->gate_out[idx] = vec_dot_q8_0_f32(tbuf, wrow_f, c->dim);
-        }
+        /* pass 0 = gate, pass 1 = up: identical work, different weights/out. */
+        for (int pass = 0; pass < 2; pass++) {
+            const char *wbase = pass ? up_exp : gate_exp;
+            float *cout = pass ? c->up_out : c->gate_out;
+            const char *wgrp = (const char *)gguf_type_row_ptr(wbase, c->type,
+                                                               c->row_bytes, row);
+            /* n stays c->dim: the interleaved dequantizers take the PER-ROW
+             * element count and fill rpb rows into dst (rpb*dim floats). */
+            dequantize_row(wgrp, wrow_f, c->dim, c->type);
 
-        dequantize_row(uw, wrow_f, c->dim, c->type);
-        for (int a = 0; a < n_batch4; a += 4) {
-            float fout[4];
-            const float *tb[4];
-            for (int k = 0; k < 4; k++)
-                tb[k] = c->qx_all + assigned[a + k] * c->q8_buf_per_token;
-            vec_dot_q8_0_f32_batch4(tb[0], tb[1], tb[2], tb[3], wrow_f, c->dim,
-                                    &fout[0], &fout[1], &fout[2], &fout[3]);
-            for (int k = 0; k < 4; k++) {
-                size_t idx = (size_t)assigned[a + k] * c->n_used * c->n_ff
-                           + (size_t)slots[a + k] * c->n_ff + row;
-                c->up_out[idx] = fout[k];
+            for (int rr = 0; rr < nrows_here; rr++) {
+                const float *wrow = wrow_f + (size_t)rr * c->dim;
+                int outrow = row + rr;
+                for (int a = 0; a < n_batch4; a += 4) {
+                    float fout[4];
+                    const float *tb[4];
+                    for (int k = 0; k < 4; k++)
+                        tb[k] = c->qx_all + assigned[a + k] * c->q8_buf_per_token;
+                    vec_dot_q8_0_f32_batch4(tb[0], tb[1], tb[2], tb[3], wrow, c->dim,
+                                            &fout[0], &fout[1], &fout[2], &fout[3]);
+                    for (int k = 0; k < 4; k++) {
+                        size_t idx = (size_t)assigned[a + k] * c->n_used * c->n_ff
+                                   + (size_t)slots[a + k] * c->n_ff + outrow;
+                        cout[idx] = fout[k];
+                    }
+                }
+                for (int a = n_batch4; a < n_assigned; a++) {
+                    int t = assigned[a];
+                    const float *tbuf = c->qx_all + t * c->q8_buf_per_token;
+                    size_t idx = (size_t)t * c->n_used * c->n_ff
+                               + (size_t)slots[a] * c->n_ff + outrow;
+                    cout[idx] = vec_dot_q8_0_f32(tbuf, wrow, c->dim);
+                }
             }
-        }
-        for (int a = n_batch4; a < n_assigned; a++) {
-            int t = assigned[a];
-            const float *tbuf = c->qx_all + t * c->q8_buf_per_token;
-            size_t idx = (size_t)t * c->n_used * c->n_ff + (size_t)slots[a] * c->n_ff + row;
-            c->up_out[idx] = vec_dot_q8_0_f32(tbuf, wrow_f, c->dim);
         }
     }
     free(wrow_f);
@@ -2715,52 +2846,49 @@ static void mm_id_gate_expert_task(int idx, void *ctxp) {
             }
         }
     } else {
-        /* Non-Q8_0: dequantize + vec_dot_q8_0_f32 */
-        float *wrow_f = (float *)malloc(c->dim * sizeof(float));
+        /* Non-Q8_0: dequantize + vec_dot_q8_0_f32.
+         * Interleaved (R4/R8) types: a single logical row is not addressable
+         * on its own (gguf_type_row_size() is the size of an rpb-row GROUP),
+         * so walk groups with gguf_type_row_ptr() and dequantize the whole
+         * group into an rpb*dim float buffer. The old `row * c->row_bytes`
+         * stride plus a dim-float buffer overflowed for Q8_0_R8 weights --
+         * same bug as the AVX-512 twin below/above. */
+        const int rpb = gguf_type_rows_per_block(c->type);
+        float *wrow_f = (float *)malloc((size_t)rpb * c->dim * sizeof(float));
         if (!wrow_f) { fprintf(stderr, "OOM: avx2_gateup\n"); exit(1); }
         int n_batch4 = (n_assigned / 4) * 4;
-        for (int row = 0; row < c->n_ff; row++) {
-            const char *gw = gate_exp + row * c->row_bytes;
-            const char *uw = up_exp + row * c->row_bytes;
-            dequantize_row(gw, wrow_f, c->dim, c->type);
-            for (int a = 0; a < n_batch4; a += 4) {
-                float fout[4];
-                const float *tb[4];
-                for (int k = 0; k < 4; k++)
-                    tb[k] = c->qx_all + assigned[a + k] * c->q8_buf_per_token;
-                vec_dot_q8_0_f32_batch4(tb[0], tb[1], tb[2], tb[3], wrow_f, c->dim,
-                                        &fout[0], &fout[1], &fout[2], &fout[3]);
-                for (int k = 0; k < 4; k++) {
-                    size_t idx = (size_t)assigned[a + k] * c->n_used * c->n_ff
-                               + (size_t)slots[a + k] * c->n_ff + row;
-                    c->gate_out[idx] = fout[k];
+        for (int row = 0; row < c->n_ff; row += rpb) {
+            int nrows_here = c->n_ff - row;
+            if (nrows_here > rpb) nrows_here = rpb;
+            /* gate, then up; `wofs` selects which dequantized group we use. */
+            for (int pass = 0; pass < 2; pass++) {
+                const char *wbase = pass ? up_exp : gate_exp;
+                const char *wgrp = (const char *)gguf_type_row_ptr(wbase, c->type, c->row_bytes, row);
+                float *cout = pass ? c->up_out : c->gate_out;
+                dequantize_row(wgrp, wrow_f, c->dim, c->type);
+                for (int rr = 0; rr < nrows_here; rr++) {
+                    const float *wrow = wrow_f + (size_t)rr * c->dim;
+                    int outrow = row + rr;
+                    for (int a = 0; a < n_batch4; a += 4) {
+                        float fout[4];
+                        const float *tb[4];
+                        for (int k = 0; k < 4; k++)
+                            tb[k] = c->qx_all + assigned[a + k] * c->q8_buf_per_token;
+                        vec_dot_q8_0_f32_batch4(tb[0], tb[1], tb[2], tb[3], wrow, c->dim,
+                                                &fout[0], &fout[1], &fout[2], &fout[3]);
+                        for (int k = 0; k < 4; k++) {
+                            size_t idx = (size_t)assigned[a + k] * c->n_used * c->n_ff
+                                       + (size_t)slots[a + k] * c->n_ff + outrow;
+                            cout[idx] = fout[k];
+                        }
+                    }
+                    for (int a = n_batch4; a < n_assigned; a++) {
+                        int t = assigned[a];
+                        const float *tbuf = c->qx_all + t * c->q8_buf_per_token;
+                        size_t idx = (size_t)t * c->n_used * c->n_ff + (size_t)slots[a] * c->n_ff + outrow;
+                        cout[idx] = vec_dot_q8_0_f32(tbuf, wrow, c->dim);
+                    }
                 }
-            }
-            for (int a = n_batch4; a < n_assigned; a++) {
-                int t = assigned[a];
-                const float *tbuf = c->qx_all + t * c->q8_buf_per_token;
-                size_t idx = (size_t)t * c->n_used * c->n_ff + (size_t)slots[a] * c->n_ff + row;
-                c->gate_out[idx] = vec_dot_q8_0_f32(tbuf, wrow_f, c->dim);
-            }
-            dequantize_row(uw, wrow_f, c->dim, c->type);
-            for (int a = 0; a < n_batch4; a += 4) {
-                float fout[4];
-                const float *tb[4];
-                for (int k = 0; k < 4; k++)
-                    tb[k] = c->qx_all + assigned[a + k] * c->q8_buf_per_token;
-                vec_dot_q8_0_f32_batch4(tb[0], tb[1], tb[2], tb[3], wrow_f, c->dim,
-                                        &fout[0], &fout[1], &fout[2], &fout[3]);
-                for (int k = 0; k < 4; k++) {
-                    size_t idx = (size_t)assigned[a + k] * c->n_used * c->n_ff
-                               + (size_t)slots[a + k] * c->n_ff + row;
-                    c->up_out[idx] = fout[k];
-                }
-            }
-            for (int a = n_batch4; a < n_assigned; a++) {
-                int t = assigned[a];
-                const float *tbuf = c->qx_all + t * c->q8_buf_per_token;
-                size_t idx = (size_t)t * c->n_used * c->n_ff + (size_t)slots[a] * c->n_ff + row;
-                c->up_out[idx] = vec_dot_q8_0_f32(tbuf, wrow_f, c->dim);
             }
         }
         free(wrow_f);
@@ -2784,25 +2912,30 @@ static void mm_id_gate_expert_task(int idx, void *ctxp) {
             }
         }
     } else {
-        /* Non-Q8_0: dequantize each row to float, then dot with Q8_0 activations */
-        float *wrow_f = (float *)malloc(c->dim * sizeof(float));
+        /* Non-Q8_0: dequantize each row to float, then dot with Q8_0 activations.
+         * Interleaved (R4/R8) types are walked a whole rpb-row group at a time
+         * -- see the AVX2 branch above for why row*row_bytes is wrong there. */
+        const int rpb = gguf_type_rows_per_block(c->type);
+        float *wrow_f = (float *)malloc((size_t)rpb * c->dim * sizeof(float));
         if (!wrow_f) { fprintf(stderr, "OOM: scalar_gateup\n"); exit(1); }
-        for (int row = 0; row < c->n_ff; row++) {
-            const char *gw = gate_exp + row * c->row_bytes;
-            const char *uw = up_exp + row * c->row_bytes;
-            dequantize_row(gw, wrow_f, c->dim, c->type);
-            for (int a = 0; a < n_assigned; a++) {
-                int t = assigned[a];
-                const void *tbuf = (const void *)(c->qx_all + t * c->q8_buf_per_token);
-                size_t idx = (size_t)t * c->n_used * c->n_ff + (size_t)slots[a] * c->n_ff + row;
-                c->gate_out[idx] = vec_dot_q8_0_f32(tbuf, wrow_f, c->dim);
-            }
-            dequantize_row(uw, wrow_f, c->dim, c->type);
-            for (int a = 0; a < n_assigned; a++) {
-                int t = assigned[a];
-                const void *tbuf = (const void *)(c->qx_all + t * c->q8_buf_per_token);
-                size_t idx = (size_t)t * c->n_used * c->n_ff + (size_t)slots[a] * c->n_ff + row;
-                c->up_out[idx] = vec_dot_q8_0_f32(tbuf, wrow_f, c->dim);
+        for (int row = 0; row < c->n_ff; row += rpb) {
+            int nrows_here = c->n_ff - row;
+            if (nrows_here > rpb) nrows_here = rpb;
+            for (int pass = 0; pass < 2; pass++) {
+                const char *wbase = pass ? up_exp : gate_exp;
+                const char *wgrp = (const char *)gguf_type_row_ptr(wbase, c->type, c->row_bytes, row);
+                float *cout = pass ? c->up_out : c->gate_out;
+                dequantize_row(wgrp, wrow_f, c->dim, c->type);
+                for (int rr = 0; rr < nrows_here; rr++) {
+                    const float *wrow = wrow_f + (size_t)rr * c->dim;
+                    int outrow = row + rr;
+                    for (int a = 0; a < n_assigned; a++) {
+                        int t = assigned[a];
+                        const void *tbuf = (const void *)(c->qx_all + t * c->q8_buf_per_token);
+                        size_t idx = (size_t)t * c->n_used * c->n_ff + (size_t)slots[a] * c->n_ff + outrow;
+                        cout[idx] = vec_dot_q8_0_f32(tbuf, wrow, c->dim);
+                    }
+                }
             }
         }
         free(wrow_f);
@@ -2829,6 +2962,11 @@ static void mm_id_down_expert_task(int idx, void *ctxp) {
     }
     n_assigned = n_useful;
 
+    /* Expert slice. This stride stays correct for interleaved (R4/R8) types:
+     * gguf_type_row_size() is the size of one rpb-row GROUP, and a dim-row
+     * expert holds dim/rpb groups, so dim * row_bytes is the right total.
+     * Individual ROWS inside the expert must still be addressed with
+     * gguf_type_row_ptr()/gguf_type_row_in_block() (see the gate/up task). */
     const char *dw = (const char *)c->down_w_base + (size_t)eid * c->dim * c->row_bytes;
 
     int tid = tensor_get_thread_id();
@@ -2916,10 +3054,12 @@ static void mm_id_down_expert_task(int idx, void *ctxp) {
         float *dout = c->down_out + (size_t)assigned[0] * c->n_used * c->dim + (size_t)slots[0] * c->dim;
         matmul_q8_seq(dout, qx_bufs[0], qx_d_arr[0], dw, c->n_ff, c->dim, c->type);
     } else if (c->type == GGUF_TYPE_Q8_0) {
-        /* >8 tokens per expert: batch4 + scalar fallback (Q8_0 only) */
+        /* >8 tokens per expert: batch4 + scalar fallback (Q8_0 only).
+         * Rows of an interleaved (R8) type are not at row*row_bytes; that
+         * stride lands on group boundaries. (Not reachable for plain Q8_0.) */
         int n_batch4 = (n_assigned / 4) * 4;
         for (int row = 0; row < c->dim; row++) {
-            const char *wi = dw + row * c->row_bytes;
+            const char *wi = (const char *)gguf_type_row_ptr(dw, c->type, c->row_bytes, row);
             for (int a = 0; a < n_batch4; a += 4) {
                 float fout[4];
                 vec_dot_q8_0_q8_0_deltas_batch4(qx_bufs[a], qx_d_arr[a],
@@ -2940,6 +3080,8 @@ static void mm_id_down_expert_task(int idx, void *ctxp) {
                 c->down_out[idx] = vec_dot_q8_0_q8_0_deltas(qx_bufs[a], qx_d_arr[a], wi, c->n_ff);
             }
         }
+    } else if (mm_id_down_proj_fused(c, dw, assigned, slots, n_assigned)) {
+        /* handled by the fused multi-column GEMM (IQ1/IQ2 families) */
     } else {
         /* Non-Q8_0 weights: use matmul_q8_seq which handles all types */
         for (int a = 0; a < n_assigned; a++) {
@@ -4760,7 +4902,7 @@ void matmul_dual_batch(float *out1, float *out2, const float *x, int n_batch,
                 }
             } else { free(qbuf1); free(dbuf1); qbuf1 = NULL; dbuf1 = NULL; }
         } else if (af1 == ACT_FMT_Q8_K) {
-            qstride1 = gguf_type_row_size(GGUF_TYPE_Q8_K, n);
+            qstride1 = gguf_type_row_size(PICOLM_ACT_Q8_K, n);
             qbuf1 = malloc((size_t)n_batch * qstride1);
             if (qbuf1) {
                 for (int b = 0; b < n_batch; b++)
@@ -4789,7 +4931,7 @@ void matmul_dual_batch(float *out1, float *out2, const float *x, int n_batch,
                 }
             } else { free(qbuf2); free(dbuf2); qbuf2 = NULL; dbuf2 = NULL; }
         } else if (af2 == ACT_FMT_Q8_K) {
-            qstride2 = gguf_type_row_size(GGUF_TYPE_Q8_K, n);
+            qstride2 = gguf_type_row_size(PICOLM_ACT_Q8_K, n);
             qbuf2 = malloc((size_t)n_batch * qstride2);
             if (qbuf2) {
                 for (int b = 0; b < n_batch; b++)
@@ -6034,8 +6176,12 @@ int tensor_matmul_batch_multi_ok(gguf_type_t qtype, int n, int d) {
      *
      *   no fn_gemm at all (their GEMM lives in a dedicated matmul_batch branch,
      *   or they have no table GEMM at all):
-     *     q4_1, q5_1, q1_0, q2_0, q6_0, q4_0_4_4/4_8/8_8, iq1_s, iq2_xxs,
-     *     iq2_xs, iq2_s, q8_k, and the F32/F16/BF16 family (no quantisation).
+     *     q4_1, q5_1, q1_0, q2_0, q6_0, q4_0_4_4/4_8/8_8, q8_k, and the
+     *     F32/F16/BF16 family (no quantisation).
+     *     (iq1_s, iq2_xxs, iq2_xs and iq2_s used to be on this list; they all
+     *      reach a table GEMM now and have been verified chunk-safe, so they are
+     *      in the switch below. The comment was the only place that said
+     *      otherwise.)
      *
      * To add one:
      *   1. run `PICOLM_BMULTI_TEST_TYPES=<name> make check-bmulti-chunk`
@@ -6057,6 +6203,15 @@ int tensor_matmul_batch_multi_ok(gguf_type_t qtype, int n, int d) {
     case GGUF_TYPE_IQ6_K:    /* original entry (GLM-5 experts) */
     case GGUF_TYPE_IQ3_XXS:  /* verified for DeepSeek-V3 routed experts */
     case GGUF_TYPE_IQ3_S:    /* verified; DeepSeek-V3 attention projections */
+    case GGUF_TYPE_IQ2_XXS:  /* verified (make check-bmulti-chunk); Ergo routed experts (up) */
+    case GGUF_TYPE_IQ2_S:    /* verified (make check-bmulti-chunk); Ergo IQ2_S routed experts */
+    case GGUF_TYPE_IQ1_S:    /* verified (make check-bmulti-chunk); DeepSeek-V4.1 experts,
+                              * gate/up on layers 0-19 and down on 0-4. Reaches its GEMM
+                              * through sgemm_iq1_s_q8_k_best (kq_best shape, same as IQ6_K). */
+    case GGUF_TYPE_IQ2_XS:   /* verified (make check-bmulti-chunk); DeepSeek-V4.1 down
+                              * projections on layers 30-39. This type had NO fn_gemm at all
+                              * until vec_dot_iq2_xs_q8_k_cols was added, so every IQ2_XS
+                              * expert ran the row-parallel GEMV instead. */
     case GGUF_TYPE_IQ3_K:
     case GGUF_TYPE_Q6_K:
     case GGUF_TYPE_Q5_K:
@@ -6072,6 +6227,7 @@ int tensor_matmul_batch_multi_ok(gguf_type_t qtype, int n, int d) {
     case GGUF_TYPE_Q4_0:
     case GGUF_TYPE_Q5_0:
     case GGUF_TYPE_IQ4_NL:
+    case GGUF_TYPE_MXFP4:  /* verified (make check-bmulti-chunk); DeepSeek-V4.1 experts (down) */
     case GGUF_TYPE_Q4_K:
         return 1;
     default:
@@ -6108,11 +6264,25 @@ typedef struct {
  * the smaller block_q8_0, so the hardcoded size over-allocated by ~8x -- harmless
  * in itself, but it also meant qtype_act_format() was never consulted here and
  * those types could not participate at all. Everything that sizes or strides the
- * scratch now goes through this one function, so the two cannot drift apart. */
+ * scratch now goes through this one function, so the two cannot drift apart.
+ *
+ * It MUST mirror quant_activations_ex() term for term, including the separate
+ * per-block float delta plane that sits after the blocks in the Q8_0 layout.
+ * It did not (blocks only), and the consequence was a heap overflow rather than
+ * a crash at the point of the error: quant_activations_ex() only mallocs its
+ * own buffer when `total > scratch_size`, so with the deltas unaccounted for a
+ * job's `total` still fitted inside the sum of the rounded-up slices, took
+ * `scratch` as its buffer, and then wrote its delta plane straight over the
+ * NEXT job's blocks (and past the end of the allocation for the last job).
+ * That surfaced as `free(): invalid next size` inside this file's own
+ * realloc block, one MoE layer later -- i.e. as a mysterious abort far from
+ * the bug. Sizes here are per job; the caller rounds each up to 64 bytes. */
 static size_t bmulti_act_bytes(gguf_type_t qtype, int n_batch, int n)
 {
     switch (qtype_act_format(qtype)) {
-    case ACT_FMT_Q8_0: return (size_t)n_batch * (size_t)(n / 32)  * sizeof(block_q8_0);
+    case ACT_FMT_Q8_0:
+        /* blocks, then one float delta per 32-value block (qb.dbuf) */
+        return (size_t)n_batch * (size_t)(n / 32)  * (sizeof(block_q8_0) + sizeof(float));
     case ACT_FMT_Q8_K: return (size_t)n_batch * (size_t)(n / 256) * sizeof(block_q8_K);
     case ACT_FMT_Q8_2: return (size_t)n_batch * (size_t)(n / 32)  * sizeof(block_q8_2);
     default:           return 0;   /* F32: no table GEMM, never reaches here */
@@ -6220,8 +6390,18 @@ static void bmulti_quant_task(int j, void *p) {
     const mm_bjob_t *J = &c->jobs[j];
     const size_t sz = bmulti_act_bytes(J->qtype, J->n_batch, J->n);
     quant_buf_t qb = quant_activations_ex(J->qtype, J->x, J->n_batch, J->n, c->qbase + c->q_off[j], sz, 1);
+    /* `owned` means quant_activations_ex() did NOT fit in the slice we handed
+     * it and allocated its own buffer. That is a sizing bug in
+     * bmulti_act_bytes() -- and one that used to be silent, because the job's
+     * own total did fit while its delta plane overran the next slice. Treat it
+     * as a hard failure so the caller recomputes the layer through the proven
+     * path instead of returning corrupted activations. */
     if (!qb.qbuf || qb.owned) {      /* must have used our slice (it fits exactly) */
         if (qb.qbuf && qb.owned) free(qb.qbuf);
+        if (getenv("PICOLM_BMULTI_DBG"))
+            fprintf(stderr, "[bmulti] job %d qtype=%d fmt=%d nb=%d n=%d owned=%d -> failed\n",
+                    j, (int)J->qtype, (int)qtype_act_format(J->qtype), J->n_batch, J->n,
+                    qb.qbuf ? (int)qb.owned : -1);
         c->failed = 1;
         return;
     }
@@ -6272,8 +6452,24 @@ static int bmulti_chunk_rows(void) {
 int tensor_matmul_batch_multi(const mm_bjob_t *jobs, int n_jobs) {
 #ifdef PICOLM_BMULTI
     if (!jobs || n_jobs <= 0 || tl_in_parallel) return 0;
+    /* n_batch == 1: decode MoE groups the per-expert GEMVs of one layer
+     * (6 experts x gate+up, then 6 downs) into one dispatch each. With
+     * n_batch=1 per job the old code fell back to the serial per-expert
+     * matmul() path: 18 pool dispatches per layer, each with only 9-20
+     * row-chunk tasks on a 24-thread pool. The bmulti machinery itself
+     * is nb-agnostic (per-job quantize + fn_gemm rows), and the one-time
+     * bmulti_verify self-check compares against the matmul_batch
+     * reference for the exact (qtype, n, d, nb) seen, so nb=1 is checked
+     * like any other shape. PICOLM_BMULTI_NB1=0 restores the old
+     * rejection. */
+    static int nb1_ok = -1;
+    if (nb1_ok < 0) {
+        const char *e = getenv("PICOLM_BMULTI_NB1");
+        nb1_ok = (e && e[0] == '0') ? 0 : 1;
+    }
     for (int j = 0; j < n_jobs; j++)
-        if (!jobs[j].W || !jobs[j].out || !jobs[j].x || jobs[j].n_batch < 2 ||
+        if (!jobs[j].W || !jobs[j].out || !jobs[j].x ||
+            jobs[j].n_batch < (nb1_ok ? 1 : 2) ||
             !tensor_matmul_batch_multi_ok(jobs[j].qtype, jobs[j].n, jobs[j].d)) return 0;
 
     static bmulti_t c;                       /* main thread only; arrays grown and kept */
@@ -6303,13 +6499,27 @@ int tensor_matmul_batch_multi(const mm_bjob_t *jobs, int n_jobs) {
         c.t_nr  = (int *)malloc(n_tasks * sizeof(int));
         cap_tasks = (c.t_job && c.t_r0 && c.t_nr) ? n_tasks : 0;
     }
-    if (q_total > c.scratch_cap) {
+    /* qbase is 64-byte ALIGNED UP from c.scratch, so the usable window is
+     * [qbase, qbase + q_total) and qbase can be as much as 63 bytes past
+     * c.scratch. The capacity test must account for that shift.
+     *
+     * It did not: the buffer was allocated at `q_total + 64` and the growth
+     * test was a bare `q_total > scratch_cap`. That leaves only 64 - shift
+     * usable bytes of headroom, so a later call whose q_total was within 64 of
+     * the previous one skipped the realloc while its slices ended up to
+     * `shift` bytes past the end of the allocation --
+     *   q_total = 578880, shift = 48, alloc_end = scratch + 578928,
+     *   last slice ends at qbase + q_total = scratch + 578928 ... +48.
+     * Measured live: the last slice ended 48 bytes past alloc_end. That is a
+     * heap smash whose only visible symptom is `free(): invalid next size`
+     * inside this very function, one MoE layer later. */
+    if (q_total + 64 > c.scratch_cap) {
         free(c.scratch);
         c.scratch = (char *)malloc(q_total + 64);
         c.scratch_cap = c.scratch ? q_total + 64 : 0;
     }
     if (!cap_jobs || !cap_tasks || !c.scratch_cap || (size_t)n_jobs > cap_jobs || n_tasks > cap_tasks ||
-        q_total > c.scratch_cap) return 0;
+        q_total + 64 > c.scratch_cap) return 0;
 
     /* 64-byte-align the scratch base, then hand each job a 64-byte-aligned slice */
     c.qbase = (char *)(((uintptr_t)c.scratch + 63) & ~(uintptr_t)63);
@@ -6327,8 +6537,38 @@ int tensor_matmul_batch_multi(const mm_bjob_t *jobs, int n_jobs) {
         }
     }
     c.n_tasks = t;
+    /* PICOLM_BMULTI_CANARY=1: put a canary in the unused tail of every slice,
+     * so an activation-quantisation overflow is reported by the call that
+     * caused it instead of by glibc one realloc later ("free(): invalid next
+     * size"), which is how the bmulti_act_bytes() deltas bug presented. The
+     * tail is empty by construction (each slice is rounded up to 64 bytes and
+     * is written only up to act_bytes), so skipping slices with no slack keeps
+     * this from colliding with the next slice's first block. */
+    const int canary = getenv("PICOLM_BMULTI_CANARY") != NULL;
+    if (canary) {
+        for (int j = 0; j < n_jobs; j++) {
+            const size_t ab = bmulti_act_bytes(jobs[j].qtype, jobs[j].n_batch, jobs[j].n);
+            const size_t slack = ((ab + 63) & ~(size_t)63) - ab;
+            if (slack) memset(c.qbase + c.q_off[j] + ab, 0xA5, slack);
+        }
+    }
     tensor_parallel_for_dyn(n_jobs, bmulti_quant_task, &c);
     if (!c.failed) tensor_parallel_for_dyn(c.n_tasks, bmulti_gemm_task, &c);
+    if (canary && !c.failed) {
+        for (int j = 0; j < n_jobs; j++) {
+            const size_t ab = bmulti_act_bytes(jobs[j].qtype, jobs[j].n_batch, jobs[j].n);
+            const size_t slack = ((ab + 63) & ~(size_t)63) - ab;
+            const unsigned char *k = (const unsigned char *)(c.qbase + c.q_off[j] + ab);
+            for (size_t b = 0; b < slack; b++)
+                if (k[b] != 0xA5) {
+                    fprintf(stderr, "ERROR: BMULTI activation slice overrun: job %d/%d "
+                            "qtype=%d n_batch=%d n=%d d=%d wrote past %lu bytes\n",
+                            j, n_jobs, (int)jobs[j].qtype, jobs[j].n_batch,
+                            jobs[j].n, jobs[j].d, (unsigned long) ab);
+                    abort();
+                }
+        }
+    }
 
     /* One-time per-type cross-check against matmul_batch. Runs AFTER the
      * dispatch, so it compares the real output this build produced. On failure

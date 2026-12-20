@@ -269,7 +269,7 @@ static void glm5_stats(const char *tag, const float *v, int n) {
     for (int i = 0; i < n; i++) {
         float x = v[i];
         if (x != x) { n_nan++; continue; }
-        if (isinf(x)) { n_inf++; continue; }
+        if (x == 1e30f || x == -1e30f || fabsf(x) > 1e30f) { n_inf++; continue; }
         if (x < mn) mn = x;
         if (x > mx) mx = x;
         if (fabsf(x) > amax) amax = fabsf(x);
@@ -297,7 +297,7 @@ static int glm5_chk(const char *tag, const float *v, int n, float lo, float hi) 
     if (n <= 0 || !v) return 1;
     for (int i = 0; i < n; i++) {
         float x = v[i];
-        if (x != x || isinf(x) || x < lo || x > hi) { bad = i; badv = x; break; }
+        if (x != x || fabsf(x) > 1e30f || x < lo || x > hi) { bad = i; badv = x; break; }
     }
     if (bad < 0) return 1;
     int known = 0;
@@ -5365,7 +5365,7 @@ static void glm5_kda_head_task(int h, void *vp)
                 for (int t = 0; t < CONV_K; t++)
                     acc += xs[t] * w[t + ch_off*CONV_K];
                 if (h == 0 && part == 0 && i < 12 && getenv("PICOLM_DBG_CONVXY") && atoi(getenv("PICOLM_DBG_CONVXY")) == x->layer_idx) {
-                    fprintf(stderr, "[convxy L%d ch=%d] acc=%.8f xs=[%.6f %.6f %.6f] w=[%.6f %.6f %.6f %.6f]\n",
+                    fprintf(stderr, "[convxy L%d ch=%d] acc=%.8f xs=[%.6f %.6f %.6f %.6f] w=[%.6f %.6f %.6f %.6f]\n",
                             x->layer_idx, ch_off, acc, xs[0], xs[1], xs[2], xs[3],
                             w[0+ch_off*CONV_K], w[1+ch_off*CONV_K], w[2+ch_off*CONV_K], w[3+ch_off*CONV_K]);
                 }

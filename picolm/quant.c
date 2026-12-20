@@ -16,6 +16,14 @@ const int8_t kvalues_iq4nl[16] = {
       1,   13,   25,  38,  53,  69,  89, 113,
 };
 
+/* MXFP4 E2M1 values, doubled (llama.cpp kvalues_fp4 / ik_llama kvalues_mxfp4).
+ * Entry n corresponds to nibble n: bit3 = sign, bits2..1 = exponent, bit0 = mant.
+ * The doubled values combine with picolm_e8m0_to_fp32_half() (which is 0.5*2^(e-127))
+ * so that d * nibble_v equals the true E2M1 float. */
+const int8_t kvalues_mxfp4[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+};
+
 /* ================================================================
  * IQ2_K non-linear values table (8 entries, int8)
  * Derived from llama.cpp ggml-common.h GGML_TABLE_BEGIN(int8_t, iq2nl_values, 8)
@@ -683,6 +691,25 @@ void dequantize_row_iq4_nl(const void *src, float *dst, int n) {
     }
 }
 
+/* Dequantize MXFP4 (GGUF type 39): val = e8m0_to_fp32_half(e) * kvalues_mxfp4[nibble]
+ * Same nibble layout as Q4_0/IQ4_NL (low = j, high = j+16), but the block
+ * header is a single E8M0 byte instead of an FP16 delta, and the LUT holds
+ * E2M1 FP4 values doubled. */
+void dequantize_row_mxfp4(const void *src, float *dst, int n) {
+    const block_mxfp4 *blocks = (const block_mxfp4 *)src;
+    int nb = n / 32;
+
+    for (int i = 0; i < nb; i++) {
+        float d = picolm_e8m0_to_fp32_half(blocks[i].e);
+        const uint8_t *qs = blocks[i].qs;
+        float *dp = dst + i * 32;
+        for (int j = 0; j < 16; j++) {
+            dp[j]      = d * (float)kvalues_mxfp4[qs[j] & 0xF];
+            dp[j + 16] = d * (float)kvalues_mxfp4[qs[j] >> 4];
+        }
+    }
+}
+
 /* Dequantize IQ4_NL_R4: 4-row interleaved, single row.
  * Same interleaving pattern as Q4_0_4_4 (blocklen=4), but uses non-linear
  * LUT instead of signed nibble extraction. No XOR with 0x88.
@@ -1060,6 +1087,7 @@ void dequantize_row(const void *src, float *dst, int n, gguf_type_t type) {
         case GGUF_TYPE_Q2_0:     dequantize_row_q2_0(src, dst, n); break;
         case GGUF_TYPE_Q6_0:     dequantize_row_q6_0(src, dst, n); break;
         case GGUF_TYPE_IQ4_NL:   dequantize_row_iq4_nl(src, dst, n); break;
+        case GGUF_TYPE_MXFP4:    dequantize_row_mxfp4(src, dst, n); break;
         case GGUF_TYPE_IQ4_NL_R4: dequantize_row_iq4_nl_r4(src, dst, n); break;
         case GGUF_TYPE_IQ4_XS:   dequantize_row_iq4_xs(src, dst, n); break;
 case GGUF_TYPE_Q4_0_R8:  dequantize_row_q4_0_r8(src, dst, n); break;
@@ -1082,12 +1110,7 @@ case GGUF_TYPE_Q4_0_R8:  dequantize_row_q4_0_r8(src, dst, n); break;
         case GGUF_TYPE_IQ1_S:    dequantize_row_iq1_s(src, dst, n); break;
         case GGUF_TYPE_IQ3_S:    dequantize_row_iq3_s(src, dst, n); break;
         case GGUF_TYPE_IQ2_S:    dequantize_row_iq2_s(src, dst, n); break;
-#if 0 /* IQ1_M == 29 collides with the internal GGUF_TYPE_Q8_K marker, so this
-       * is a duplicate case label. See the TODO on GGUF_TYPE_Q8_K in quant.h.
-       * Re-enable together with the type_dispatch table entry once the marker
-       * has moved out of the GGUF id space. */
         case GGUF_TYPE_IQ1_M:    dequantize_row_iq1_m(src, dst, n); break;
-#endif
         /* R4/R8 group dequant: emits all rows (4 or 8) stacked. */
         case GGUF_TYPE_IQ3_XXS_R4: dequantize_row_iq3_xxs_r4(src, dst, n); break;
         case GGUF_TYPE_IQ4_XS_R8:  dequantize_row_iq4_xs_r8(src, dst, n); break;
@@ -1130,6 +1153,7 @@ int gguf_type_block_size(gguf_type_t type) {
         case GGUF_TYPE_Q4_0:  return 32;
         case GGUF_TYPE_Q4_1:  return 32;
         case GGUF_TYPE_IQ4_NL: return 32;
+        case GGUF_TYPE_MXFP4:  return 32;
         case GGUF_TYPE_IQ4_NL_R4: return 32;  /* same as IQ4_NL: 32 values per row per block */
         case GGUF_TYPE_IQ4_XS: return QK_K;    /* 256 values per block */
         case GGUF_TYPE_IQ2_K:    return 256;  /* QK_K values per row */
@@ -1148,12 +1172,13 @@ int gguf_type_block_size(gguf_type_t type) {
         case GGUF_TYPE_Q4_K:  return 256;
         case GGUF_TYPE_Q5_K:  return 256;
         case GGUF_TYPE_Q6_K:  return 256;
-        case GGUF_TYPE_Q8_K:  return 256;
+        case PICOLM_ACT_Q8_K:  return 256;
         case GGUF_TYPE_Q4_0_4_4: return 32;  /* each block covers 32 values per row */
         case GGUF_TYPE_Q4_0_4_8: return 32;
         case GGUF_TYPE_Q4_0_8_8: return 32;
         case GGUF_TYPE_Q4I_0_8_8: return 32;  /* same as Q4_0_8_8: 32 values per row per block */
         case GGUF_TYPE_BF16:     return 1;  /* BF16: 1 element per block, 2 bytes each */
+        case GGUF_TYPE_IQ1_M:    return 256;
         case GGUF_TYPE_Q1_0:     return 128;
         case GGUF_TYPE_Q2_0:     return 128;
         case GGUF_TYPE_Q6_0:     return 32;
@@ -1183,6 +1208,7 @@ int gguf_type_quant_size(gguf_type_t type) {
         case GGUF_TYPE_Q4_0:  return 18;
         case GGUF_TYPE_Q4_1:  return 20;
         case GGUF_TYPE_IQ4_NL: return 18;  /* same layout as Q4_0 */
+        case GGUF_TYPE_MXFP4:  return (int)sizeof(block_mxfp4);  /* 17: E8M0 byte + 16 nibble bytes */
         case GGUF_TYPE_IQ4_NL_R4: return (int)sizeof(block_iq4_nl_r4);  /* 72: 4 rows interleaved */
         case GGUF_TYPE_IQ4_XS: return (int)sizeof(block_iq4_xs);  /* 136: single row */
         case GGUF_TYPE_IQ2_K:    return (int)sizeof(block_iq2_k);  /* 76: single row */
@@ -1201,12 +1227,13 @@ int gguf_type_quant_size(gguf_type_t type) {
         case GGUF_TYPE_Q4_K:  return 144;
         case GGUF_TYPE_Q5_K:  return 176;
         case GGUF_TYPE_Q6_K:  return 210;
-        case GGUF_TYPE_Q8_K:  return (int)sizeof(block_q8_K);
+        case PICOLM_ACT_Q8_K:  return (int)sizeof(block_q8_K);
         case GGUF_TYPE_Q4_0_4_4: return (int)sizeof(block_q4_0);  /* 18: GGUF stores same layout as Q4_0 */
         case GGUF_TYPE_Q4_0_4_8: return (int)sizeof(block_q4_0);  /* 18: same per-row stride as Q4_0 */
         case GGUF_TYPE_Q4_0_8_8: return (int)sizeof(block_q4_0);  /* 18: GGUF stores same layout as Q4_0 */
         case GGUF_TYPE_Q4I_0_8_8: return (int)(sizeof(block_q4i_0x8) / 8);  /* 34: bytes per row per block (272/8) */
         case GGUF_TYPE_BF16:     return 2;  /* BF16: 2 bytes per element */
+        case GGUF_TYPE_IQ1_M:    return (int)sizeof(block_iq1_m);    /* 56 */
         case GGUF_TYPE_Q1_0:     return 18;
         case GGUF_TYPE_Q2_0:     return 34;
         case GGUF_TYPE_Q6_0:     return 26;
@@ -1290,6 +1317,87 @@ size_t gguf_type_row_size(gguf_type_t type, int n) {
  * ================================================================ */
 
 /* ---- vec_dot_f32_f32 ---- */
+
+/* acc[i] += a * v[i]. The attention context accumulation: a tight axpy over the
+ * head dimension, called once per (head, visible key). Deliberately a separate
+ * function rather than an inline loop so every build tier vectorises it. */
+void vec_axpy_f32(float *acc, const float *v, float a, int n)
+{
+#if defined(PICOLM_AVX512)
+    const __m512 av = _mm512_set1_ps(a);
+    int i = 0;
+    for (; i + 15 < n; i += 16)
+        _mm512_storeu_ps(acc + i,
+            _mm512_fmadd_ps(av, _mm512_loadu_ps(v + i), _mm512_loadu_ps(acc + i)));
+    for (; i < n; i++) acc[i] += a * v[i];
+#elif defined(PICOLM_AVX)
+    const __m256 av = _mm256_set1_ps(a);
+    int i = 0;
+    for (; i + 7 < n; i += 8)
+        _mm256_storeu_ps(acc + i,
+            _mm256_fmadd_ps(av, _mm256_loadu_ps(v + i), _mm256_loadu_ps(acc + i)));
+    for (; i < n; i++) acc[i] += a * v[i];
+#elif defined(PICOLM_NEON)
+    const float32x4_t av = vdupq_n_f32(a);
+    int i = 0;
+    for (; i + 3 < n; i += 4)
+        vst1q_f32(acc + i, vmlaq_f32(vld1q_f32(acc + i), av, vld1q_f32(v + i)));
+    for (; i < n; i++) acc[i] += a * v[i];
+#else
+    for (int i = 0; i < n; i++) acc[i] += a * v[i];
+#endif
+}
+
+/* out[i] = a * v[i]. The "first term" half of hc_pre/hc_post (out = a*post[x]
+ * followed by axpy of the residual streams), so it gets the same tiers. */
+void vec_scale_copy_f32(float *out, const float *v, float a, int n)
+{
+#if defined(PICOLM_AVX512)
+    const __m512 av = _mm512_set1_ps(a);
+    int i = 0;
+    for (; i + 15 < n; i += 16)
+        _mm512_storeu_ps(out + i, _mm512_mul_ps(av, _mm512_loadu_ps(v + i)));
+    for (; i < n; i++) out[i] = a * v[i];
+#elif defined(PICOLM_AVX)
+    const __m256 av = _mm256_set1_ps(a);
+    int i = 0;
+    for (; i + 7 < n; i += 8)
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(av, _mm256_loadu_ps(v + i)));
+    for (; i < n; i++) out[i] = a * v[i];
+#elif defined(PICOLM_NEON)
+    const float32x4_t av = vdupq_n_f32(a);
+    int i = 0;
+    for (; i + 3 < n; i += 4) vst1q_f32(out + i, vmulq_f32(av, vld1q_f32(v + i)));
+    for (; i < n; i++) out[i] = a * v[i];
+#else
+    for (int i = 0; i < n; i++) out[i] = a * v[i];
+#endif
+}
+
+/* v[i] *= s */
+void vec_scale_f32(float *v, float s, int n)
+{
+#if defined(PICOLM_AVX512)
+    const __m512 sv = _mm512_set1_ps(s);
+    int i = 0;
+    for (; i + 15 < n; i += 16)
+        _mm512_storeu_ps(v + i, _mm512_mul_ps(_mm512_loadu_ps(v + i), sv));
+    for (; i < n; i++) v[i] *= s;
+#elif defined(PICOLM_AVX)
+    const __m256 sv = _mm256_set1_ps(s);
+    int i = 0;
+    for (; i + 7 < n; i += 8)
+        _mm256_storeu_ps(v + i, _mm256_mul_ps(_mm256_loadu_ps(v + i), sv));
+    for (; i < n; i++) v[i] *= s;
+#elif defined(PICOLM_NEON)
+    const float32x4_t sv = vdupq_n_f32(s);
+    int i = 0;
+    for (; i + 3 < n; i += 4) vst1q_f32(v + i, vmulq_f32(vld1q_f32(v + i), sv));
+    for (; i < n; i++) v[i] *= s;
+#else
+    for (int i = 0; i < n; i++) v[i] *= s;
+#endif
+}
 
 float vec_dot_f32_f32(const void *src, const float *x, int n) {
     const float *w = (const float *)src;
@@ -2700,7 +2808,7 @@ void quantize_mat_q8_0x4(const float *x, void *dst, int n, int row_stride) {
                  * went through quantize_row_q8_0() or this function --
                  * a real, if rare, source of divergence between the
                  * GEMV and GEMM code paths for identical inputs. */
-                q[j] = is_zero[r] ? 0 : (int8_t)nearbyintf(srcv[r][j] * id[r]);
+                q[j] = is_zero[r] ? 0 : (int8_t)(srcv[r][j] * id[r] + (srcv[r][j] * id[r] >= 0 ? 0.5f : -0.5f));
         }
         /* Store scales as FP16 */
         for (int r = 0; r < 4; r++)
@@ -4551,6 +4659,167 @@ void iq4_nl_row_to_q8_0_shadow(const void *iq4_row, void *q8_row_out, int n) {
 }
 
 /* ================================================================
+ * vec_dot_mxfp4_q8_0: MXFP4 weights x Q8_0 input (int8 MAC)
+ *
+ * MXFP4: 17 bytes per 32 values (uint8_t E8M0 scale + 16 nibble bytes).
+ * Q8_0:  34 bytes per 32 values (uint16_t FP16 d + int8 qs[32]).
+ * Same nibble layout as Q4_0/IQ4_NL; values come from the E2M1 LUT
+ * kvalues_mxfp4[], scale is e8m0_to_fp32_half(e) (not an FP16 field).
+ * Ported from llama.cpp ggml_vec_dot_mxfp4_q8_0 / ggml_vec_dot_mxfp4_q8_0_generic.
+ * ================================================================ */
+float vec_dot_mxfp4_q8_0(const void *vx, const void *wy, int n) {
+    const block_mxfp4 *x = (const block_mxfp4 *)vx;
+    const block_q8_0 *y = (const block_q8_0 *)wy;
+    int nb = n / 32;
+    int ib = 0;
+    float sumf = 0;
+
+#if defined(PICOLM_AVX512)
+    /* AVX-512: 2 blocks per iteration (64 values), VPSHUFB LUT + VNNI dot */
+    {
+        __m512 acc = _mm512_setzero_ps();
+        const __m128i fp4lut = _mm_loadu_si128((const __m128i *)kvalues_mxfp4);
+        const __m128i mask4 = _mm_set1_epi8(15);
+
+        for (; ib + 1 < nb; ib += 2) {
+            const __m128i qs0 = _mm_loadu_si128((const __m128i *)x[ib].qs);
+            const __m128i qx0_lo = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, qs0));
+            const __m128i qx0_hi = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, _mm_srli_epi16(qs0, 4)));
+            const __m256i qx0 = _mm256_insertf128_si256(_mm256_castsi128_si256(qx0_lo), qx0_hi, 1);
+
+            const __m128i qs1 = _mm_loadu_si128((const __m128i *)x[ib + 1].qs);
+            const __m128i qx1_lo = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, qs1));
+            const __m128i qx1_hi = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, _mm_srli_epi16(qs1, 4)));
+            const __m256i qx1 = _mm256_insertf128_si256(_mm256_castsi128_si256(qx1_lo), qx1_hi, 1);
+
+            const __m512i qx = _mm512_inserti64x4(_mm512_castsi256_si512(qx0), qx1, 1);
+            const __m256i qy0 = _mm256_loadu_si256((const __m256i *)y[ib].qs);
+            const __m256i qy1 = _mm256_loadu_si256((const __m256i *)y[ib + 1].qs);
+            const __m512i qy = _mm512_inserti64x4(_mm512_castsi256_si512(qy0), qy1, 1);
+
+            const __m512 f = _mm512_cvtepi32_ps(mul_sum_i8_pairs_avx512(qx, qy));
+            float d0 = fp16_to_fp32_lookup(y[ib].d)     * picolm_e8m0_to_fp32_half(x[ib].e);
+            float d1 = fp16_to_fp32_lookup(y[ib + 1].d) * picolm_e8m0_to_fp32_half(x[ib + 1].e);
+            const __m512 dvec = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(d0)),
+                                                     _mm256_set1_ps(d1), 1);
+            acc = _mm512_fmadd_ps(f, dvec, acc);
+        }
+        sumf = _mm512_reduce_add_ps(acc);
+    }
+
+#elif defined(PICOLM_AVX2)
+    {
+        __m256 acc = _mm256_setzero_ps();
+        const __m128i fp4lut = _mm_loadu_si128((const __m128i *)kvalues_mxfp4);
+        const __m128i mask4 = _mm_set1_epi8(15);
+
+        for (; ib < nb; ++ib) {
+            const __m256 d = _mm256_set1_ps(
+                fp16_to_fp32_lookup(y[ib].d) * picolm_e8m0_to_fp32_half(x[ib].e));
+            const __m128i qs = _mm_loadu_si128((const __m128i *)x[ib].qs);
+            const __m128i qx_lo = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, qs));
+            const __m128i qx_hi = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, _mm_srli_epi16(qs, 4)));
+            const __m256i qx = _mm256_insertf128_si256(_mm256_castsi128_si256(qx_lo), qx_hi, 1);
+            const __m256i qy = _mm256_loadu_si256((const __m256i *)y[ib].qs);
+            acc = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float(qx, qy), acc);
+        }
+        sumf = hsum_avx(acc);
+    }
+
+#elif defined(PICOLM_AVX)
+    {
+        __m256 accum = _mm256_setzero_ps();
+        const __m128i mask4 = _mm_set1_epi8(15);
+        const __m128i fp4lut = _mm_loadu_si128((const __m128i *)kvalues_mxfp4);
+
+        for (; ib + 1 < nb; ib += 2) {
+            const __m128i qs1 = _mm_loadu_si128((const __m128i *)x[ib].qs);
+            const __m128i qx1_lo = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, qs1));
+            const __m128i qx1_hi = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, _mm_srli_epi16(qs1, 4)));
+            const __m128i q81_0 = _mm_loadu_si128((const __m128i *)y[ib].qs);
+            const __m128i q81_1 = _mm_loadu_si128((const __m128i *)y[ib].qs + 1);
+            const __m128i p16_1_0 = mul_add_epi8_sse(qx1_lo, q81_0);
+            const __m128i p16_1_1 = mul_add_epi8_sse(qx1_hi, q81_1);
+            const __m128i qs2 = _mm_loadu_si128((const __m128i *)x[ib + 1].qs);
+            const __m128i qx2_lo = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, qs2));
+            const __m128i qx2_hi = _mm_shuffle_epi8(fp4lut, _mm_and_si128(mask4, _mm_srli_epi16(qs2, 4)));
+            const __m128i q82_0 = _mm_loadu_si128((const __m128i *)y[ib + 1].qs);
+            const __m128i q82_1 = _mm_loadu_si128((const __m128i *)y[ib + 1].qs + 1);
+            const __m128i p16_2_0 = mul_add_epi8_sse(qx2_lo, q82_0);
+            const __m128i p16_2_1 = mul_add_epi8_sse(qx2_hi, q82_1);
+            const __m128i p_1 = _mm_add_epi16(p16_1_0, p16_1_1);
+            const __m128i p_2 = _mm_add_epi16(p16_2_0, p16_2_1);
+            __m256 p = sum_i16_pairs_float(p_2, p_1);
+            float d0 = fp16_to_fp32_lookup(y[ib].d)     * picolm_e8m0_to_fp32_half(x[ib].e);
+            float d1 = fp16_to_fp32_lookup(y[ib + 1].d) * picolm_e8m0_to_fp32_half(x[ib + 1].e);
+            __m256 deltas = _mm256_set_m128(_mm_set1_ps(d1), _mm_set1_ps(d0));
+            accum = _mm256_add_ps(_mm256_mul_ps(deltas, p), accum);
+        }
+        sumf = hsum_avx(accum);
+    }
+
+#elif defined(PICOLM_NEON)
+    {
+        const uint8x16_t fp4lut = vld1q_u8((const uint8_t *)kvalues_mxfp4);
+        for (; ib + 1 < nb; ib += 2) {
+            float d0 = fp16_to_fp32_lookup(y[ib + 0].d) * picolm_e8m0_to_fp32_half(x[ib + 0].e);
+            float d1 = fp16_to_fp32_lookup(y[ib + 1].d) * picolm_e8m0_to_fp32_half(x[ib + 1].e);
+            {
+                const uint8x16_t qx = vld1q_u8(x[ib].qs);
+                const uint8x16_t qx_lo = vandq_u8(vdupq_n_u8(0x0F), qx);
+                const uint8x16_t qx_hi = vshrq_n_u8(qx, 4);
+                const int8x16_t qy0 = vld1q_s8(y[ib].qs);
+                const int8x16_t qy1 = vld1q_s8(y[ib].qs + 16);
+                int8x16_t qxl = vreinterpretq_s8_u8(vqtbl1q_u8(fp4lut, qx_lo));
+                int8x16_t qxh = vreinterpretq_s8_u8(vqtbl1q_u8(fp4lut, qx_hi));
+                int16x8_t p0 = vmull_s8(vget_low_s8(qxl), vget_low_s8(qy0));
+                int16x8_t p1 = vmull_s8(vget_high_s8(qxl), vget_high_s8(qy0));
+                int16x8_t p2 = vmull_s8(vget_low_s8(qxh), vget_low_s8(qy1));
+                int16x8_t p3 = vmull_s8(vget_high_s8(qxh), vget_high_s8(qy1));
+                int32x4_t s = vaddq_s32(vaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1)),
+                                        vaddq_s32(vpaddlq_s16(p2), vpaddlq_s16(p3)));
+                sumf += d0 * (float)vaddvq_s32(s);
+            }
+            {
+                const uint8x16_t qx = vld1q_u8(x[ib + 1].qs);
+                const uint8x16_t qx_lo = vandq_u8(vdupq_n_u8(0x0F), qx);
+                const uint8x16_t qx_hi = vshrq_n_u8(qx, 4);
+                const int8x16_t qy0 = vld1q_s8(y[ib + 1].qs);
+                const int8x16_t qy1 = vld1q_s8(y[ib + 1].qs + 16);
+                int8x16_t qxl = vreinterpretq_s8_u8(vqtbl1q_u8(fp4lut, qx_lo));
+                int8x16_t qxh = vreinterpretq_s8_u8(vqtbl1q_u8(fp4lut, qx_hi));
+                int16x8_t p0 = vmull_s8(vget_low_s8(qxl), vget_low_s8(qy0));
+                int16x8_t p1 = vmull_s8(vget_high_s8(qxl), vget_high_s8(qy0));
+                int16x8_t p2 = vmull_s8(vget_low_s8(qxh), vget_low_s8(qy1));
+                int16x8_t p3 = vmull_s8(vget_high_s8(qxh), vget_high_s8(qy1));
+                int32x4_t s = vaddq_s32(vaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1)),
+                                        vaddq_s32(vpaddlq_s16(p2), vpaddlq_s16(p3)));
+                sumf += d1 * (float)vaddvq_s32(s);
+            }
+        }
+    }
+
+#else
+    /* Scalar fallback */
+#endif
+
+    for (; ib < nb; ++ib) {
+        const float d = fp16_to_fp32_lookup(y[ib].d) * picolm_e8m0_to_fp32_half(x[ib].e);
+        int sumi0 = 0;
+        int sumi1 = 0;
+        for (int j = 0; j < 16; ++j) {
+            const int v0 = kvalues_mxfp4[x[ib].qs[j] & 0x0F];
+            const int v1 = kvalues_mxfp4[x[ib].qs[j] >> 4];
+            sumi0 += v0 * y[ib].qs[j];
+            sumi1 += v1 * y[ib].qs[j + 16];
+        }
+        sumf += (float)(sumi0 + sumi1) * d;
+    }
+
+    return sumf;
+}
+
+/* ================================================================
  * vec_dot_iq4_xs_q8_k: IQ4_XS weights x Q8_K input (int8 MAC)
  *
  * IQ4_XS: 136 bytes per block (QK_K=256 values).
@@ -6161,6 +6430,28 @@ float vec_dot_iq4_nl_f32(const void *src, const float *x, int n) {
     return sumf;
 }
 
+/* vec_dot_mxfp4_f32: fused dequant + dot for MXFP4 x float32
+ * MXFP4: 17-byte blocks (E8M0 scale + 16 nibble bytes), same nibble layout
+ * as Q4_0/IQ4_NL, but LUT-based on E2M1 values and a byte exponent scale. */
+float vec_dot_mxfp4_f32(const void *src, const float *x, int n) {
+    const block_mxfp4 *blocks = (const block_mxfp4 *)src;
+    int nb = n / 32;
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; i++) {
+        float d = picolm_e8m0_to_fp32_half(blocks[i].e);
+        const uint8_t *qs = blocks[i].qs;
+        const float *xp = x + i * 32;
+        float block_sum = 0.0f;
+        for (int j = 0; j < 16; j++) {
+            block_sum += (float)kvalues_mxfp4[qs[j] & 0xF] * xp[j];
+            block_sum += (float)kvalues_mxfp4[qs[j] >> 4] * xp[j + 16];
+        }
+        sumf += d * block_sum;
+    }
+    return sumf;
+}
+
 /* vec_dot_q4_1_f32: fused dequant + dot for Q4_1 x float32
  * Q4_1 block: 16 bytes qs + 2 bytes d(FP16) + 2 bytes m(FP16) = 20 bytes for 32 values.
  *   vals[0..15]  = low  nibble of qs[0..15]  (unsigned, 0..15)
@@ -7690,6 +7981,14 @@ float vec_dot_row(const void *base, const float *x, int n, gguf_type_t type, int
         free(tmp);
         return r;
     }
+    case GGUF_TYPE_Q8_0_R8: {
+        float *tmp = (float *)malloc((size_t)n * sizeof(float));
+        if (!tmp) return 0.0f;
+        dequantize_row_q8_0_r8_single(blk, tmp, n, rin);
+        float r = vec_dot_f32_f32(tmp, x, n);
+        free(tmp);
+        return r;
+    }
     default:
         /* Only IQ4_NL_R4 has a single-row dequantizer wired up so far. For the
          * other interleaved types the previous "dequantize the group base and
@@ -7754,6 +8053,7 @@ static PICOLM_TLS float q5_tmp[4096];
         case GGUF_TYPE_Q8_0: return vec_dot_q8_0_f32(src, x, n);
         case GGUF_TYPE_Q4_0: return vec_dot_q4_0_f32(src, x, n);
         case GGUF_TYPE_IQ4_NL: return vec_dot_iq4_nl_f32(src, x, n);
+        case GGUF_TYPE_MXFP4:  return vec_dot_mxfp4_f32(src, x, n);
         case GGUF_TYPE_IQ4_XS: return vec_dot_iq4_xs_f32(src, x, n);
         case GGUF_TYPE_Q4_1: return vec_dot_q4_1_f32(src, x, n);
         case GGUF_TYPE_Q5_0: return vec_dot_q5_0_f32(src, x, n);
@@ -11859,7 +12159,9 @@ static const uint32_t iq3s_grid[512] = {
     0x0f090307, 0x0f090501, 0x0f090b01, 0x0f0b0505, 0x0f0b0905, 0x0f0d0105, 0x0f0d0703, 0x0f0f0101,
 };
 
-static const uint64_t iq1s_grid[2048] = {
+/* Exposed for the unit test in tests/check_iq1_m.c (one source of truth: the
+ * grid must not be duplicated there). */
+const uint64_t picolm_iq1s_grid[2048] = {
     0xffffffffffffffff, 0xffffffffffffff01, 0xffffffffffff0000, 0xffffffffffff01ff, 0xffffffffffff0101, 0xffffffffff00ff00, 0xffffffffff000000, 0xffffffffff01ffff,
     0xffffffffff01ff01, 0xffffffffff0101ff, 0xffffffffff010101, 0xffffffff00ff0000, 0xffffffff0000ff00, 0xffffffff000000ff, 0xffffffff00000001, 0xffffffff00010000,
     0xffffffff01ffffff, 0xffffffff01ffff01, 0xffffffff01ff01ff, 0xffffffff01ff0101, 0xffffffff01000000, 0xffffffff0101ffff, 0xffffffff0101ff01, 0xffffffff010101ff,
@@ -12119,7 +12421,7 @@ static const uint64_t iq1s_grid[2048] = {
 };
 /* ================= dequantization (ggml-quants.c, verbatim) ================= */
 
-#define IQ1S_DELTA 0.125f
+#define IQ1S_DELTA PICOLM_IQ1S_DELTA
 
 void dequantize_row_iq2_xxs(const void *src, float *dst, int n) {
     const block_iq2_xxs *x = (const block_iq2_xxs *)src;
@@ -12254,7 +12556,7 @@ void dequantize_row_iq1_s(const void *src, float *dst, int n) {
             const float dl = d * (2*((qh[ib] >> 12) & 7) + 1);
             const float delta = qh[ib] & 0x8000 ? -IQ1S_DELTA : IQ1S_DELTA;
             for (int l = 0; l < 4; ++l) {
-                const int8_t *grid = (const int8_t *)(iq1s_grid + (qs[l] | (((qh[ib] >> 3*l) & 7) << 8)));
+                const int8_t *grid = (const int8_t *)(picolm_iq1s_grid + (qs[l] | (((qh[ib] >> 3*l) & 7) << 8)));
                 for (int j = 0; j < 8; ++j) {
                     y[j] = dl * (grid[j] + delta);
                 }
@@ -12292,14 +12594,14 @@ void dequantize_row_iq1_m(const void *src, float *dst, int n) {
             delta[2] = qh[1] & 0x08 ? -IQ1S_DELTA : IQ1S_DELTA;
             delta[3] = qh[1] & 0x80 ? -IQ1S_DELTA : IQ1S_DELTA;
             for (int l = 0; l < 2; ++l) {
-                const int8_t *grid = (const int8_t *)(iq1s_grid + idx[l]);
+                const int8_t *grid = (const int8_t *)(picolm_iq1s_grid + idx[l]);
                 for (int j = 0; j < 8; ++j) {
                     y[j] = dl1 * (grid[j] + delta[l]);
                 }
                 y += 8;
             }
             for (int l = 2; l < 4; ++l) {
-                const int8_t *grid = (const int8_t *)(iq1s_grid + idx[l]);
+                const int8_t *grid = (const int8_t *)(picolm_iq1s_grid + idx[l]);
                 for (int j = 0; j < 8; ++j) {
                     y[j] = dl2 * (grid[j] + delta[l]);
                 }
@@ -12465,6 +12767,21 @@ static inline __m256i iq_sign32(unsigned c0, unsigned c1, unsigned c2, unsigned 
 static inline __m256i iq_mac32(__m256i v, __m256i y) {
     return _mm256_maddubs_epi16(_mm256_sign_epi8(v, v), _mm256_sign_epi8(y, v));
 }
+
+/* IQ1 grid rows hold TERNARY values {-1, 0, +1} in value order (unlike
+ * IQ2/IQ3, whose grids are magnitude-only and get a separate sign table).
+ * Dotting that against int8 needs a signed x signed multiply, which x86 lacks,
+ * so it is |v| x sign(y, v) via maddubs -- iq_mac32(), the same helper the IQ2
+ * kernels use. Do NOT simplify this to an all-ones first operand: the zeros in
+ * the grid are real and would be dropped. */
+#define iq_mac32_i8 iq_mac32
+
+/* Same as iq_grid4x8() but for the IQ1 11-bit index (8-bit qs + 3 high bits
+ * already folded in by the caller), i.e. the four indices are passed by value. */
+static inline __m256i iq_grid4x8_from8(const uint64_t *base,
+                                       unsigned a, unsigned b, unsigned c, unsigned d) {
+    return iq_grid4x8(base, a & 2047u, b & 2047u, c & 2047u, d & 2047u);
+}
 #endif
 
 #if defined(__AVX2__)
@@ -12533,12 +12850,25 @@ static float vec_dot_iq2_xs_q8_k_avx2(const void *vx, const void *vy, int n) {
 }
 
 /* Expand one sign byte (8 bits) into 8 bytes of +1/-1, bit j -> byte j.
- * sign_epi8 needs +-1, not 0/1, so a set bit becomes 0xFF (-1). */
+ * sign_epi8 needs +-1, not 0/1, so a set bit becomes 0xFF (-1).
+ *
+ * IQ2_S stores one such byte per 8 grid values, i.e. 4 per 32-group, so the
+ * single-column dot expands 32 of these per 256-block. Doing that with the
+ * scalar loop this used to be cost 8*32 = 256 iterations per block, which made
+ * IQ2_S 4-5x slower than IQ2_XXS (whose 7-bit codes index the precomputed
+ * iq3xxs_sign_tab). Precompute the same kind of table for all 256 byte values
+ * and load 8 bytes at a time instead. */
+static int8_t iq2s_sign_tab[256][8];
+static int iq2s_sign_tab_ready = 0;
+static void iq2s_sign_init(void) {
+    if (iq2s_sign_tab_ready) return;
+    for (int b = 0; b < 256; ++b)
+        for (int j = 0; j < 8; ++j)
+            iq2s_sign_tab[b][j] = (int8_t)(((b >> j) & 1u) ? -1 : 1);
+    iq2s_sign_tab_ready = 1;   /* benign race: every writer stores the same bytes */
+}
 static inline uint64_t iq_signbyte_to_mask(unsigned b) {
-    uint64_t r = 0;
-    for (int j = 0; j < 8; ++j)
-        r |= (uint64_t)((((b >> j) & 1u) ? 0xFFu : 0x01u)) << (8 * j);
-    return r;
+    return *(const uint64_t *)(const void *)iq2s_sign_tab[b];
 }
 
 static float vec_dot_iq2_s_q8_k_avx2(const void *vx, const void *vy, int n) {
@@ -12547,6 +12877,7 @@ static float vec_dot_iq2_s_q8_k_avx2(const void *vx, const void *vy, int n) {
     const int nb = n / QK_K;
     __m256 accf = _mm256_setzero_ps();
     iq3xxs_sign_init();
+    iq2s_sign_init();
     for (int i = 0; i < nb; ++i) {
         /* Reference uses db = d*(0.5+scale)*0.25 -> 2*(0.5+scale) = 2*scale+1,
          * so fold 0.125 outside. */
@@ -12588,13 +12919,413 @@ float vec_dot_iq2_xxs_q8_k(const void *vx, const void *vy, int n) {
 #endif
     return vec_dot_iq2_xxs_q8_k_scalar(vx, vy, n);
 }
+
+/* ================================================================
+ * vec_dot_iq2_xxs_q8_k_cols: decode-once multi-column dot for IQ2_XXS.
+ *
+ * vec_dot_iq2_xxs_q8_k() redoes the grid gather, the sign-table loads and the
+ * per-sub-block scale setup for EVERY activation column. In MoE prefill each
+ * expert only sees a handful of tokens, which is below the decode-once R8
+ * engine's gate, so the table GEMM ran the single-column dot ncols times with
+ * no amortisation at all.
+ *
+ * This kernel hoists the per-block weight decode (grid v, signs s, scale mul)
+ * out of the column loop; per column only the activation sign-negate, maddubs
+ * and int16 madd remain. It does the same integer work per column, in the same
+ * order, with the same float accumulation (per-column accumulator,
+ * fmadd(d_w*d_y, sumi) per block, hsum, *0.125), so results are BIT-IDENTICAL
+ * to calling vec_dot_iq2_xxs_q8_k per column: the integer part is exact
+ * (maddubs cannot saturate: grid <= 63, |q8| <= 127) and folding the madd
+ * results into one accumulator only reorders exact int32 additions.
+ *
+ * ystride is the byte stride between activation columns (nb*sizeof(block_q8_K)).
+ * ================================================================ */
+#if defined(__AVX2__)
+#define IQ2_MADD2(s_, d1_, sc1_, d2_, sc2_) \
+    (s_) = _mm256_add_epi32((s_), _mm256_add_epi32(_mm256_madd_epi16((d1_), (sc1_)), \
+                                                   _mm256_madd_epi16((d2_), (sc2_))));
+#define IQ2_INIT(c) if ((c) < nc_) { accf[c] = _mm256_setzero_ps(); yp[c] = (const block_q8_K *)(yb + (size_t)(c) * ys); }
+#define IQ2_ZERO(c) if ((c) < nc_) { s[c] = _mm256_setzero_si256(); q8p[c] = yp[c][i].qs; }
+#define IQ2_ACC(c) if ((c) < nc_) {                                                          \
+        const __m256i a_ = _mm256_loadu_si256((const __m256i *)q8p[c]); q8p[c] += 32;        \
+        const __m256i qn_ = _mm256_sign_epi8(a_, sgn_);                                      \
+        const __m256i d_ = iq_mac32(v_, qn_);                                                \
+        s[c] = _mm256_add_epi32(s[c], _mm256_madd_epi16(d_, mulv_)); }
+#define IQ2_FIN(c) if ((c) < nc_) accf[c] = _mm256_fmadd_ps(_mm256_set1_ps(dw * yp[c][i].d),   \
+                                          _mm256_cvtepi32_ps(s[c]), accf[c]);
+#define IQ2_OUT(c) if ((c) < nc_) res[c] = 0.125f * iq3xxs_hsum(accf[c]);
+#define IQ2_ALL(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
+
+/* One 32-weight group per iteration: 4 grid entries -> 32 grid bytes, 4 sign
+ * codes -> 32 sign bytes, one packed scale (2*ls+1). Hoist v_/sgn_/mulv_ once,
+ * then dot every column against them. */
+#define IQ2_DOTN_DEF(NC)                                                                     \
+static void iq2xxs_dotn_##NC(const block_iq2_xxs *x, const char *yb, size_t ys, int nb,       \
+                             float *res) {                                                   \
+    const int nc_ = NC; __m256 accf[8]; __m256i s[8]; const block_q8_K *yp[8]; const int8_t *q8p[8]; \
+    IQ2_ALL(IQ2_INIT)                                                                        \
+    for (int i = 0; i < nb; ++i) {                                                           \
+        IQ2_ALL(IQ2_ZERO)                                                                    \
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {                                       \
+            uint32_t aux32[2];                                                               \
+            memcpy(aux32, x[i].qs + 4 * ib32, sizeof aux32);                                 \
+            const unsigned char *a8_ = (const unsigned char *)aux32;                         \
+            const __m256i v_ = iq_grid4x8(iq2xxs_grid, a8_[0], a8_[1], a8_[2], a8_[3]);      \
+            const __m256i sgn_ = iq_sign32((aux32[1] >> 0) & 127u, (aux32[1] >> 7) & 127u,   \
+                                           (aux32[1] >> 14) & 127u, (aux32[1] >> 21) & 127u); \
+            const __m256i mulv_ = _mm256_set1_epi16((short)(2 * (int)(aux32[1] >> 28) + 1)); \
+            IQ2_ALL(IQ2_ACC)                                                                 \
+        }                                                                                    \
+        { const float dw = fp16_to_fp32_lookup(x[i].d);                                      \
+          (void)dw; IQ2_ALL(IQ2_FIN) }                                                       \
+    }                                                                                        \
+    IQ2_ALL(IQ2_OUT)                                                                         \
+}
+IQ2_DOTN_DEF(1)
+IQ2_DOTN_DEF(2)
+IQ2_DOTN_DEF(3)
+IQ2_DOTN_DEF(4)
+IQ2_DOTN_DEF(5)
+IQ2_DOTN_DEF(6)
+IQ2_DOTN_DEF(7)
+IQ2_DOTN_DEF(8)
+#undef IQ2_DOTN_DEF
+#undef IQ2_ALL
+#undef IQ2_OUT
+#undef IQ2_FIN
+#undef IQ2_ACC
+#undef IQ2_ZERO
+#undef IQ2_INIT
+#undef IQ2_MADD2
+#endif /* __AVX2__ */
+
+
+/* ---- AVX-512 VNNI flavour of the IQ2_XXS multi-column kernel --------------------------
+ *
+ * Same decode-once structure as iq2xxs_dotn_* (256-bit), but a 64-weight tile is ONE zmm
+ * of grid bytes plus a 64-byte ksign mask, and per column the MAC part is: mask-negate
+ * the activations where the weight sign is negative, dpbusd (u8 grid x s8 act -> 16 int32,
+ * each a 4-product partial), and dpwssd with the per-32-group scale (2*ls+1) folded in
+ * (lanes 0-7 = group A, 8-15 = group B). That is 3 ALU uops per 64 MACs per column against
+ * 2 x (sign_epi8 + maddubs + madd_epi16 + add) = 8 for the 256-bit kernel.
+ *
+ * Integer-exact: each dpbusd partial is <= 4*63*127 = 32004, which fits the int16 view
+ * dpwssd reads, and integer addition is associative, so folding the two zmm halves to the
+ * 8-lane layout the 256-bit kernel accumulates in leaves every output bit unchanged.
+ *
+ * Layout for the 64-weight chunk starting at 32-group pair (g, g+1): qs is uint16_t[32],
+ * so byte offset of group g = 8*g. Group g contributes 4 grid indices at bytes [8g..8g+3]
+ * and a uint32 (signs in bits 0/7/14/21, scale in bits 28..31) at bytes [8g+4..8g+7]. */
+#if defined(__AVX2__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+static inline __m512i iq2_zjoin256(__m256i lo, __m256i hi) {
+    return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+}
+#define IQ2Z_INIT(c) if ((c) < nc_) { accf[c] = _mm256_setzero_ps(); yp[c] = (const block_q8_K *)(yb + (size_t)(c) * ys); }
+#define IQ2Z_ZERO(c) if ((c) < nc_) { s[c] = _mm512_setzero_si512(); q8p[c] = yp[c][i].qs; }
+#define IQ2Z_ACC(c) if ((c) < nc_) {                                                          \
+        const __m512i a_ = _mm512_loadu_si512((const void *)q8p[c]); q8p[c] += 64;            \
+        const __m512i as_ = _mm512_mask_sub_epi8(a_, kmask, zero, a_);                        \
+        const __m512i t_ = _mm512_dpbusd_epi32(zero, G, as_);                                 \
+        s[c] = _mm512_dpwssd_epi32(s[c], t_, scv); }
+#define IQ2Z_FIN(c) if ((c) < nc_) {                                                          \
+        const __m256i s8_ = _mm256_add_epi32(_mm512_castsi512_si256(s[c]),                    \
+                                             _mm512_extracti64x4_epi64(s[c], 1));             \
+        accf[c] = _mm256_fmadd_ps(_mm256_set1_ps(dw * yp[c][i].d), _mm256_cvtepi32_ps(s8_), accf[c]); }
+#define IQ2Z_OUT(c) if ((c) < nc_) res[c] = 0.125f * iq3xxs_hsum(accf[c]);
+#define IQ2Z_ALL(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
+#define IQ2Z_DOTN_DEF(NC)                                                                    \
+static void iq2xxs_dotz_##NC(const block_iq2_xxs *x, const char *yb, size_t ys, int nb,       \
+                             float *res) {                                                   \
+    const int nc_ = NC; __m256 accf[8]; __m512i s[8];                                        \
+    const block_q8_K *yp[8]; const int8_t *q8p[8];                                           \
+    const __m512i zero = _mm512_setzero_si512();                                             \
+    IQ2Z_ALL(IQ2Z_INIT)                                                                      \
+    for (int i = 0; i < nb; ++i) {                                                           \
+        const float dw = fp16_to_fp32_lookup(x[i].d);                                        \
+        const uint8_t *qs = (const uint8_t *)x[i].qs;                                        \
+        IQ2Z_ALL(IQ2Z_ZERO)                                                                  \
+        for (int g = 0; g < QK_K / 32; g += 2) {                                             \
+            const uint8_t *b0 = qs + 8 * g, *b1 = qs + 8 * (g + 1);                          \
+            uint32_t a1_0, a1_1; memcpy(&a1_0, b0 + 4, 4); memcpy(&a1_1, b1 + 4, 4);         \
+            const __m512i G = iq2_zjoin256(                                                  \
+                    iq_grid4x8(iq2xxs_grid, b0[0], b0[1], b0[2], b0[3]),                     \
+                    iq_grid4x8(iq2xxs_grid, b1[0], b1[1], b1[2], b1[3]));                    \
+            const __m512i sgn = iq2_zjoin256(                                               \
+                    iq_sign32((a1_0 >>  0) & 127u, (a1_0 >>  7) & 127u,                      \
+                              (a1_0 >> 14) & 127u, (a1_0 >> 21) & 127u),                     \
+                    iq_sign32((a1_1 >>  0) & 127u, (a1_1 >>  7) & 127u,                      \
+                              (a1_1 >> 14) & 127u, (a1_1 >> 21) & 127u));                    \
+            const __mmask64 kmask = _mm512_movepi8_mask(sgn);                                \
+            const __m512i scv = _mm512_mask_blend_epi32((__mmask16)0xFF00,                   \
+                    _mm512_set1_epi32(2 * (int)(a1_0 >> 28) + 1),                            \
+                    _mm512_set1_epi32(2 * (int)(a1_1 >> 28) + 1));                           \
+            IQ2Z_ALL(IQ2Z_ACC)                                                               \
+        }                                                                                    \
+        IQ2Z_ALL(IQ2Z_FIN)                                                                   \
+    }                                                                                        \
+    IQ2Z_ALL(IQ2Z_OUT)                                                                       \
+}
+IQ2Z_DOTN_DEF(1)
+IQ2Z_DOTN_DEF(2)
+IQ2Z_DOTN_DEF(3)
+IQ2Z_DOTN_DEF(4)
+IQ2Z_DOTN_DEF(5)
+IQ2Z_DOTN_DEF(6)
+IQ2Z_DOTN_DEF(7)
+IQ2Z_DOTN_DEF(8)
+#undef IQ2Z_DOTN_DEF
+#undef IQ2Z_ALL
+#undef IQ2Z_OUT
+#undef IQ2Z_FIN
+#undef IQ2Z_ACC
+#undef IQ2Z_ZERO
+#undef IQ2Z_INIT
+#define IQ2_HAVE_Z 1
+#endif /* AVX2 + AVX512F/BW/VNNI */
+
+void vec_dot_iq2_xxs_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n,
+                               float *res)
+{
+#if defined(__AVX2__)
+    if (n % QK_K == 0) {
+        iq3xxs_sign_init();
+        const block_iq2_xxs *x = (const block_iq2_xxs *)vx;
+        const char *y = (const char *)vy;
+        const int nb = n / QK_K;
+#if defined(IQ2_HAVE_Z)
+        static int use_z = -1;                 /* PICOLM_IQ2_Z=0: 256-bit kernels, for A/B timing */
+        if (use_z < 0) { const char *e = getenv("PICOLM_IQ2_Z"); use_z = !(e && atoi(e) == 0); }
+        if (use_z) {
+            int c = 0;
+            while (c < nc) {
+                const int g = (nc - c >= 8) ? 8 : (nc - c);
+                const char *yc = y + (size_t)c * ystride; float *rc = res + c;
+                switch (g) {
+                case 8: iq2xxs_dotz_8(x, yc, ystride, nb, rc); break;
+                case 7: iq2xxs_dotz_7(x, yc, ystride, nb, rc); break;
+                case 6: iq2xxs_dotz_6(x, yc, ystride, nb, rc); break;
+                case 5: iq2xxs_dotz_5(x, yc, ystride, nb, rc); break;
+                case 4: iq2xxs_dotz_4(x, yc, ystride, nb, rc); break;
+                case 3: iq2xxs_dotz_3(x, yc, ystride, nb, rc); break;
+                case 2: iq2xxs_dotz_2(x, yc, ystride, nb, rc); break;
+                default: iq2xxs_dotz_1(x, yc, ystride, nb, rc); break;
+                }
+                c += g;
+            }
+            return;
+        }
+#endif
+        int c = 0;
+        while (c < nc) {
+            const int g = (nc - c >= 8) ? 8 : (nc - c);
+            const char *yc = y + (size_t)c * ystride; float *rc = res + c;
+            switch (g) {
+            case 8: iq2xxs_dotn_8(x, yc, ystride, nb, rc); break;
+            case 7: iq2xxs_dotn_7(x, yc, ystride, nb, rc); break;
+            case 6: iq2xxs_dotn_6(x, yc, ystride, nb, rc); break;
+            case 5: iq2xxs_dotn_5(x, yc, ystride, nb, rc); break;
+            case 4: iq2xxs_dotn_4(x, yc, ystride, nb, rc); break;
+            case 3: iq2xxs_dotn_3(x, yc, ystride, nb, rc); break;
+            case 2: iq2xxs_dotn_2(x, yc, ystride, nb, rc); break;
+            default: iq2xxs_dotn_1(x, yc, ystride, nb, rc); break;
+            }
+            c += g;
+        }
+        return;
+    }
+#endif
+    for (int c = 0; c < nc; ++c)
+        res[c] = vec_dot_iq2_xxs_q8_k(vx, (const char *)vy + (size_t)c * ystride, n);
+}
+
 float vec_dot_iq2_xs_q8_k(const void *vx, const void *vy, int n) {
 #if defined(__AVX2__)
     if (n % QK_K == 0) return vec_dot_iq2_xs_q8_k_avx2(vx, vy, n);
 #endif
     return vec_dot_iq2_xs_q8_k_scalar(vx, vy, n);
 }
+/* ------------------------------------------------------------------------
+ * IQ1_S / IQ1_M x Q8_K, AVX2.
+ *
+ * Ported from llama.cpp ggml_vec_dot_iq1_s_q8_K / _iq1_m_q8_K (x86 quants.c),
+ * minus their BMI2 pdep shortcuts (PicoLM does not require BMI2; the plain
+ * index arithmetic is identical and only costs four register shifts).
+ *
+ * The trick that makes IQ1 fast is that the grid holds one sign bit per value
+ * plus a per-32 delta, so the dot splits into two integer accumulators:
+ *
+ *   sum_i (g_i + delta_s) * q_i
+ *     = sum_i g_i*q_i                scalar (2*ls+1)          -> sumi1
+ *     + sum_s delta_s * (2*ls+1) * bsums[s]                    -> sumi2
+ *
+ * IQ1_M has a different delta per 8 values, so its second term is a signed
+ * abs-sum: maddubs(1, sign_epi8(q8, +-1 byte mask)) picks up the sign while
+ * keeping the values positive for maddubs. The +-1 mask is built with
+ * _mm256_or_si256(mone8, _mm256_cvtepi8_epi64(...)), which relies on
+ * cvtepi8_epi64 SIGN-extending (0x80 -> 0xffff..80, 0x01 -> 0x00..01).
+ *
+ * Accuracy note: the first term is exact integer arithmetic, then scaled by
+ * d/2 (the (2*ls+1) multiplier is twice the reference's (0.5+ls)), so the
+ * rounding is one float multiply per 256 values -- sharper than the scalar
+ * dequant-then-dot path this replaces.
+ * ------------------------------------------------------------------------ */
+#if defined(__AVX2__)
+static float vec_dot_iq1_s_q8_k_avx2(const void *vx, const void *vy, int n) {
+    const block_iq1_s *x = (const block_iq1_s *)vx;
+    const block_q8_K  *y = (const block_q8_K *)vy;
+    const int nb = n / QK_K;
+
+    __m256 accf = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+
+    for (int i = 0; i < nb; ++i) {
+        const int8_t   *q8 = y[i].qs;
+        const uint8_t  *qs = x[i].qs;
+        const uint16_t *qh = x[i].qh;
+
+        __m256i sumi  = _mm256_setzero_si256();
+        /* The delta term is a plain scalar: 8 terms per 256 values, and each
+         * one needs its own sign and 3-bit scale, so the vector form (madd
+         * with a packed int16 pair) saved nothing and broke the arithmetic.
+         * It must be signed: bsums*ls fits int16, but the sign/scale products
+         * for 8 sub-blocks do not always fit int32-as-int16 lanes. */
+        int sumi1 = 0;
+        for (int ib = 0; ib < QK_K/32; ib += 2) {
+            const __m256i q1b_1 = iq_grid4x8_from8(picolm_iq1s_grid,
+                    qs[0] | ((unsigned)((qh[ib+0] << 8) & 0x700)),
+                    qs[1] | ((unsigned)((qh[ib+0] << 5) & 0x700)),
+                    qs[2] | ((unsigned)((qh[ib+0] << 2) & 0x700)),
+                    qs[3] | ((unsigned)((qh[ib+0] >> 1) & 0x700)));
+            const __m256i q1b_2 = iq_grid4x8_from8(picolm_iq1s_grid,
+                    qs[4] | ((unsigned)((qh[ib+1] << 8) & 0x700)),
+                    qs[5] | ((unsigned)((qh[ib+1] << 5) & 0x700)),
+                    qs[6] | ((unsigned)((qh[ib+1] << 2) & 0x700)),
+                    qs[7] | ((unsigned)((qh[ib+1] >> 1) & 0x700)));
+            qs += 8;
+
+            const __m256i q8b_1 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
+            const __m256i q8b_2 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
+
+            const __m256i dot1 = iq_mac32_i8(q1b_1, q8b_1);
+            const __m256i dot2 = iq_mac32_i8(q1b_2, q8b_2);
+            const int16_t ls1 = (int16_t)(2*((qh[ib+0] >> 12) & 7) + 1);
+            const int16_t ls2 = (int16_t)(2*((qh[ib+1] >> 12) & 7) + 1);
+            const __m256i p1 = _mm256_madd_epi16(dot1, _mm256_set1_epi16(ls1));
+            const __m256i p2 = _mm256_madd_epi16(dot2, _mm256_set1_epi16(ls2));
+            sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p1, p2));
+
+            /* delta_s term: (bsums of the 2 x 16 values) * sign * ls */
+            sumi1 += (y[i].bsums[2*ib+0] + y[i].bsums[2*ib+1]) *
+                     ((qh[ib+0] & 0x8000) ? -1 : 1) * (int)ls1
+                   + (y[i].bsums[2*ib+2] + y[i].bsums[2*ib+3]) *
+                     ((qh[ib+1] & 0x8000) ? -1 : 1) * (int)ls2;
+        }
+
+        /* The dequantizer's per-sub-block multiplier is ls = 2*qh3+1, and
+         * w = d * ls * (g + delta). Both accumulators below are therefore in
+         * units of (ls * value) and take the plain d -- there is no d/2 here
+         * (verified against dequantize_row_iq1_s: scale d, not d/2). */
+        const float d = y[i].d * fp16_to_fp32_lookup(x[i].d);
+        accf = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), accf);
+        /* sumi1 is a SCALAR; it is added once (lane 0) rather than broadcast,
+         * which would count it 8 times. */
+        acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_setr_ps((float)sumi1,0,0,0,0,0,0,0), acc1);
+    }
+    return iq3xxs_hsum(accf) + PICOLM_IQ1S_DELTA * iq3xxs_hsum(acc1);
+}
+
+static float vec_dot_iq1_m_q8_k_avx2(const void *vx, const void *vy, int n) {
+    const block_iq1_m *x = (const block_iq1_m *)vx;
+    const block_q8_K  *y = (const block_q8_K *)vy;
+    const int nb = n / QK_K;
+
+    const __m256i mask  = _mm256_set1_epi16(0x7);
+    const __m256i mone  = _mm256_set1_epi16(1);
+    const __m256i mone8 = _mm256_set1_epi8(1);
+    const __m256i mtwo8 = _mm256_set1_epi8(2);
+    /* VPSHUFB cannot cross 128-bit lanes, so the odd nibble shifts go to the
+     * upper half of each lane pair. */
+    const __m256i scales_shift = _mm256_set_epi64x(9, 3, 6, 0);
+
+    __m256 accf1 = _mm256_setzero_ps();
+    __m256 accf2 = _mm256_setzero_ps();
+
+    for (int i = 0; i < nb; ++i) {
+        const int8_t   *q8 = y[i].qs;
+        const uint8_t  *qs = x[i].qs;
+        const uint8_t  *qh = x[i].qh;
+        const uint16_t *sc = (const uint16_t *)x[i].scales;
+
+        /* 12-bit fp16 d reassembled from the four scale words */
+        const uint16_t d_raw = (uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) |
+                                          ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
+
+        /* 8 three-bit scales -> (2*ls+1), broadcast so each is repeated 8x */
+        __m256i scales = _mm256_set1_epi64x(*(const uint64_t *)sc);
+        scales = _mm256_srlv_epi64(scales, scales_shift);
+        scales = _mm256_add_epi16(_mm256_slli_epi16(_mm256_and_si256(scales, mask), 1), mone);
+        __m256i idx1 = _mm256_set1_epi16(0x0100);
+        __m256i idx2 = _mm256_add_epi8(idx1, _mm256_set1_epi8(8));
+
+        __m256i sumi1 = _mm256_setzero_si256();
+        __m256i sumi2 = _mm256_setzero_si256();
+        for (int ib = 0; ib < QK_K/32; ib += 2) {
+            const __m256i q1b_1 = iq_grid4x8_from8(picolm_iq1s_grid,
+                    qs[0] | ((unsigned)(uint16_t)(qh[0] << 8) & 0x700),
+                    qs[1] | ((unsigned)(uint16_t)(qh[0] << 4) & 0x700),
+                    qs[2] | ((unsigned)(uint16_t)(qh[1] << 8) & 0x700),
+                    qs[3] | ((unsigned)(uint16_t)(qh[1] << 4) & 0x700));
+            const __m256i q1b_2 = iq_grid4x8_from8(picolm_iq1s_grid,
+                    qs[4] | ((unsigned)(uint16_t)(qh[2] << 8) & 0x700),
+                    qs[5] | ((unsigned)(uint16_t)(qh[2] << 4) & 0x700),
+                    qs[6] | ((unsigned)(uint16_t)(qh[3] << 8) & 0x700),
+                    qs[7] | ((unsigned)(uint16_t)(qh[3] << 4) & 0x700));
+
+            const __m256i d1 = _mm256_set_epi64x(
+                    qh[1] & 0x80 ? -1LL : 0x0101010101010101LL,
+                    qh[1] & 0x08 ? -1LL : 0x0101010101010101LL,
+                    qh[0] & 0x80 ? -1LL : 0x0101010101010101LL,
+                    qh[0] & 0x08 ? -1LL : 0x0101010101010101LL);
+            const __m256i d2 = _mm256_set_epi64x(
+                    qh[3] & 0x80 ? -1LL : 0x0101010101010101LL,
+                    qh[3] & 0x08 ? -1LL : 0x0101010101010101LL,
+                    qh[2] & 0x80 ? -1LL : 0x0101010101010101LL,
+                    qh[2] & 0x08 ? -1LL : 0x0101010101010101LL);
+
+            const __m256i q8b_1 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
+            const __m256i q8b_2 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
+
+            const __m256i dot1 = iq_mac32_i8(q1b_1, q8b_1);
+            const __m256i dot2 = iq_mac32_i8(q1b_2, q8b_2);
+            /* signed abs-sum of q8 for the per-8 delta term */
+            const __m256i dot3 = _mm256_maddubs_epi16(mone8, _mm256_sign_epi8(q8b_1, d1));
+            const __m256i dot4 = _mm256_maddubs_epi16(mone8, _mm256_sign_epi8(q8b_2, d2));
+
+            const __m256i sc1 = _mm256_shuffle_epi8(scales, idx1);
+            const __m256i sc2 = _mm256_shuffle_epi8(scales, idx2);
+            idx1 = _mm256_add_epi8(idx1, mtwo8);
+            idx2 = _mm256_add_epi8(idx2, mtwo8);
+
+            sumi1 = _mm256_add_epi32(sumi1, _mm256_add_epi32(
+                    _mm256_madd_epi16(dot1, sc1), _mm256_madd_epi16(dot2, sc2)));
+            sumi2 = _mm256_add_epi32(sumi2, _mm256_add_epi32(
+                    _mm256_madd_epi16(dot3, sc1), _mm256_madd_epi16(dot4, sc2)));
+
+            qs += 8; qh += 4;
+        }
+
+        const float d = y[i].d * fp16_to_fp32_lookup(d_raw);
+        accf1 = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi1), accf1);
+        accf2 = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi2), accf2);
+    }
+    return iq3xxs_hsum(accf1) + PICOLM_IQ1S_DELTA * iq3xxs_hsum(accf2);
+}
+#endif /* __AVX2__ */
+
 float vec_dot_iq1_s_q8_k(const void *vx, const void *vy, int n) {
+#if defined(__AVX2__)
+    if (n % QK_K == 0) return vec_dot_iq1_s_q8_k_avx2(vx, vy, n);
+#endif
     return vec_dot_iq1_s_q8_k_scalar(vx, vy, n);
 }
 /* IQ3_S stays on the scalar path. Its grid is uint32 (4 values) with one
@@ -12718,8 +13449,443 @@ float vec_dot_iq2_s_q8_k(const void *vx, const void *vy, int n) {
 #endif
     return vec_dot_iq2_s_q8_k_scalar(vx, vy, n);
 }
+
+/* ================================================================
+ * vec_dot_iq2_s_q8_k_cols: decode-once multi-column dot for IQ2_S.
+ *
+ * Same motivation as vec_dot_iq2_xxs_q8_k_cols: the single-column
+ * vec_dot_iq2_s_q8_k() redoes the grid gather and sign/scale setup for every
+ * activation column, and IQ2_S has no table GEMM, so the MoE expert prefill ran
+ * it ncols times per weight row. Here the per-32-group decode (grid v, sign
+ * mask s, scale mul) is hoisted out of the column loop; per column only the
+ * sign-negate + maddubs + int16 madd remain. Bit-identical to looping
+ * vec_dot_iq2_s_q8_k over the columns (integer MACs, associative adds).
+ * ystride is the byte stride between activation columns.
+ * ================================================================ */
+#if defined(__AVX2__)
+#define IQ2S_MADD2(s_, d1_, sc1_, d2_, sc2_) \
+    (s_) = _mm256_add_epi32((s_), _mm256_add_epi32(_mm256_madd_epi16((d1_), (sc1_)), \
+                                                   _mm256_madd_epi16((d2_), (sc2_))));
+#define IQ2S_INIT(c) if ((c) < nc_) { accf[c] = _mm256_setzero_ps(); yp[c] = (const block_q8_K *)(yb + (size_t)(c) * ys); }
+#define IQ2S_ZERO(c) if ((c) < nc_) { s[c] = _mm256_setzero_si256(); q8p[c] = yp[c][i].qs; }
+#define IQ2S_ACC(c) if ((c) < nc_) {                                                         \
+        const __m256i a_ = _mm256_loadu_si256((const __m256i *)q8p[c]); q8p[c] += 32;        \
+        const __m256i qn_ = _mm256_sign_epi8(a_, sgn_);                                      \
+        const __m256i d_ = iq_mac32(v_, qn_);                                                \
+        s[c] = _mm256_add_epi32(s[c], _mm256_madd_epi16(d_, mulv_)); }
+#define IQ2S_FIN(c) if ((c) < nc_) accf[c] = _mm256_fmadd_ps(_mm256_set1_ps(dw * yp[c][i].d), \
+                                          _mm256_cvtepi32_ps(s[c]), accf[c]);
+#define IQ2S_OUT(c) if ((c) < nc_) res[c] = 0.125f * iq3xxs_hsum(accf[c]);
+#define IQ2S_ALL(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
+#define IQ2S_DOTN_DEF(NC)                                                                    \
+static void iq2s_dotn_##NC(const block_iq2_s *x, const char *yb, size_t ys, int nb,          \
+                           float *res) {                                                     \
+    const int nc_ = NC; __m256 accf[8]; __m256i s[8]; const block_q8_K *yp[8]; const int8_t *q8p[8]; \
+    IQ2S_ALL(IQ2S_INIT)                                                                      \
+    for (int i = 0; i < nb; ++i) {                                                           \
+        IQ2S_ALL(IQ2S_ZERO)                                                                  \
+        const uint8_t *qs_ = x[i].qs, *qh_ = x[i].qh, *sgn = x[i].qs + QK_K / 8;             \
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {                                       \
+            const unsigned hi_ = qh_[ib32];                                                  \
+            const __m256i v_ = iq_grid4x8(iq2s_grid,                                         \
+                    qs_[0] | ((hi_ << 8) & 0x300), qs_[1] | ((hi_ << 6) & 0x300),            \
+                    qs_[2] | ((hi_ << 4) & 0x300), qs_[3] | ((hi_ << 2) & 0x300));           \
+            const __m256i sgn_ = _mm256_set_epi64x((long long)iq_signbyte_to_mask(sgn[3]),   \
+                    (long long)iq_signbyte_to_mask(sgn[2]),                                  \
+                    (long long)iq_signbyte_to_mask(sgn[1]),                                  \
+                    (long long)iq_signbyte_to_mask(sgn[0]));                                 \
+            const short slo_ = (short)(2 * (x[i].scales[ib32] & 0xf) + 1);                    \
+            const short shi_ = (short)(2 * (x[i].scales[ib32] >>  4) + 1);                    \
+            const __m256i mulv_ = _mm256_setr_epi16(slo_, slo_, slo_, slo_, slo_, slo_, slo_, slo_, \
+                                                    shi_, shi_, shi_, shi_, shi_, shi_, shi_, shi_); \
+            IQ2S_ALL(IQ2S_ACC)                                                               \
+            qs_ += 4; sgn += 4;                                                              \
+        }                                                                                    \
+        { const float dw = fp16_to_fp32_lookup(x[i].d); (void)dw; IQ2S_ALL(IQ2S_FIN) }        \
+    }                                                                                        \
+    IQ2S_ALL(IQ2S_OUT)                                                                       \
+}
+IQ2S_DOTN_DEF(1)
+IQ2S_DOTN_DEF(2)
+IQ2S_DOTN_DEF(3)
+IQ2S_DOTN_DEF(4)
+IQ2S_DOTN_DEF(5)
+IQ2S_DOTN_DEF(6)
+IQ2S_DOTN_DEF(7)
+IQ2S_DOTN_DEF(8)
+#undef IQ2S_DOTN_DEF
+#undef IQ2S_ALL
+#undef IQ2S_OUT
+#undef IQ2S_FIN
+#undef IQ2S_ACC
+#undef IQ2S_ZERO
+#undef IQ2S_INIT
+#undef IQ2S_MADD2
+#endif /* __AVX2__ */
+
+/* ================================================================
+ * vec_dot_iq2_xs_q8_k_cols: decode-once multi-column dot for IQ2_XS.
+ *
+ * IQ2_XS had no multi-column kernel at all, so it had no fn_gemm either and
+ * every IQ2_XS expert in a MoE prefill fell all the way back to the
+ * row-parallel GEMV (threaded_worker) -- one full weight decode per (row,
+ * token). On DeepSeek-V4.1 the routed experts are a MIX of IQ1_S, IQ2_XXS,
+ * IQ2_XS and IQ2_S, so 14 of the 120 expert tensors were running that path and
+ * it was the single largest remaining prefill cost.
+ *
+ * Same structure as vec_dot_iq2_s_q8_k_cols: the per-32-group grid gather and
+ * the (2*scale+1) setup are hoisted out of the column loop, leaving per column
+ * only sign-negate + maddubs + int16 madd. Bit-identical to looping
+ * vec_dot_iq2_xs_q8_k over the columns (integer MACs, associative adds).
+ *
+ * IQ2_XS differs from IQ2_S in its sign encoding: there is no per-byte sign
+ * table, the 7 high bits of each uint16 give a sign index into the shared
+ * iq3xxs_sign_tab, which iq_sign32() expands to 32 +-1 bytes.
+ * ================================================================ */
+#if defined(__AVX2__)
+#define IQ2XS_INIT(c) if ((c) < nc_) { accf[c] = _mm256_setzero_ps(); yp[c] = (const block_q8_K *)(yb + (size_t)(c) * ys); }
+#define IQ2XS_ZERO(c) if ((c) < nc_) { s[c] = _mm256_setzero_si256(); q8p[c] = yp[c][i].qs; }
+#define IQ2XS_ACC(c) if ((c) < nc_) {                                                       \
+        const __m256i q_ = _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)q8p[c]), sgn_); \
+        q8p[c] += 32;                                                                       \
+        s[c] = _mm256_add_epi32(s[c], _mm256_madd_epi16(iq_mac32(v_, q_), mulv_)); }
+#define IQ2XS_FIN(c) if ((c) < nc_) accf[c] = _mm256_fmadd_ps(_mm256_set1_ps(d_ * yp[c][i].d), \
+                                          _mm256_cvtepi32_ps(s[c]), accf[c]);
+#define IQ2XS_OUT(c) if ((c) < nc_) res[c] = 0.125f * iq3xxs_hsum(accf[c]);
+#define IQ2XS_ALL(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
+#define IQ2XS_DOTN_DEF(NC)                                                                  \
+static void iq2xs_dotn_##NC(const block_iq2_xs *x, const char *yb, size_t ys, int nb,       \
+                            float *res) {                                                   \
+    const int nc_ = NC;                                                                     \
+    __m256 accf[8]; __m256i s[8];                                                           \
+    const block_q8_K *yp[8]; const int8_t *q8p[8];                                          \
+    IQ2XS_ALL(IQ2XS_INIT)                                                                   \
+    for (int i = 0; i < nb; ++i) {                                                          \
+        IQ2XS_ALL(IQ2XS_ZERO)                                                               \
+        const float d_ = fp16_to_fp32_lookup(x[i].d);                                       \
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {                                      \
+            const uint16_t *w2_ = x[i].qs + 4 * ib32;                                       \
+            const __m256i v_ = iq_grid4x8(iq2xs_grid, w2_[0] & 511, w2_[1] & 511,            \
+                                          w2_[2] & 511, w2_[3] & 511);                      \
+            const __m256i sgn_ = iq_sign32(w2_[0] >> 9, w2_[1] >> 9, w2_[2] >> 9,            \
+                                           w2_[3] >> 9);                                    \
+            const short slo_ = (short)(2 * (x[i].scales[ib32] & 0xf) + 1);                   \
+            const short shi_ = (short)(2 * (x[i].scales[ib32] >>  4) + 1);                   \
+            const __m256i mulv_ = _mm256_setr_epi16(slo_, slo_, slo_, slo_, slo_, slo_, slo_, slo_, \
+                                                    shi_, shi_, shi_, shi_, shi_, shi_, shi_, shi_); \
+            IQ2XS_ALL(IQ2XS_ACC)                                                            \
+        }                                                                                   \
+        IQ2XS_ALL(IQ2XS_FIN)                                                                \
+    }                                                                                       \
+    IQ2XS_ALL(IQ2XS_OUT)                                                                    \
+}
+IQ2XS_DOTN_DEF(1)
+IQ2XS_DOTN_DEF(2)
+IQ2XS_DOTN_DEF(3)
+IQ2XS_DOTN_DEF(4)
+IQ2XS_DOTN_DEF(5)
+IQ2XS_DOTN_DEF(6)
+IQ2XS_DOTN_DEF(7)
+IQ2XS_DOTN_DEF(8)
+#undef IQ2XS_DOTN_DEF
+#undef IQ2XS_ALL
+#undef IQ2XS_OUT
+#undef IQ2XS_FIN
+#undef IQ2XS_ACC
+#undef IQ2XS_ZERO
+#undef IQ2XS_INIT
+#endif /* __AVX2__ */
+
+void vec_dot_iq2_xs_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n,
+                              float *res)
+{
+#if defined(__AVX2__)
+    if (n % QK_K == 0) {
+        iq3xxs_sign_init();
+        const block_iq2_xs *x = (const block_iq2_xs *)vx;
+        const char *y = (const char *)vy;
+        const int nb = n / QK_K;
+        int c = 0;
+        while (c < nc) {
+            const int g = (nc - c >= 8) ? 8 : (nc - c);
+            const char *yc = y + (size_t)c * ystride;
+            float *rc = res + c;
+            switch (g) {
+            case 8: iq2xs_dotn_8(x, yc, ystride, nb, rc); break;
+            case 7: iq2xs_dotn_7(x, yc, ystride, nb, rc); break;
+            case 6: iq2xs_dotn_6(x, yc, ystride, nb, rc); break;
+            case 5: iq2xs_dotn_5(x, yc, ystride, nb, rc); break;
+            case 4: iq2xs_dotn_4(x, yc, ystride, nb, rc); break;
+            case 3: iq2xs_dotn_3(x, yc, ystride, nb, rc); break;
+            case 2: iq2xs_dotn_2(x, yc, ystride, nb, rc); break;
+            default: iq2xs_dotn_1(x, yc, ystride, nb, rc); break;
+            }
+            c += g;
+        }
+        return;
+    }
+#endif
+    for (int c = 0; c < nc; ++c)
+        res[c] = vec_dot_iq2_xs_q8_k(vx, (const char *)vy + (size_t)c * ystride, n);
+}
+
+void vec_dot_iq2_s_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n,
+                             float *res)
+{
+#if defined(__AVX2__)
+    if (n % QK_K == 0) {
+        iq2s_sign_init();
+        const block_iq2_s *x = (const block_iq2_s *)vx;
+        const char *y = (const char *)vy;
+        const int nb = n / QK_K;
+        int c = 0;
+        while (c < nc) {
+            const int g = (nc - c >= 8) ? 8 : (nc - c);
+            const char *yc = y + (size_t)c * ystride; float *rc = res + c;
+            switch (g) {
+            case 8: iq2s_dotn_8(x, yc, ystride, nb, rc); break;
+            case 7: iq2s_dotn_7(x, yc, ystride, nb, rc); break;
+            case 6: iq2s_dotn_6(x, yc, ystride, nb, rc); break;
+            case 5: iq2s_dotn_5(x, yc, ystride, nb, rc); break;
+            case 4: iq2s_dotn_4(x, yc, ystride, nb, rc); break;
+            case 3: iq2s_dotn_3(x, yc, ystride, nb, rc); break;
+            case 2: iq2s_dotn_2(x, yc, ystride, nb, rc); break;
+            default: iq2s_dotn_1(x, yc, ystride, nb, rc); break;
+            }
+            c += g;
+        }
+        return;
+    }
+#endif
+    for (int c = 0; c < nc; ++c)
+        res[c] = vec_dot_iq2_s_q8_k(vx, (const char *)vy + (size_t)c * ystride, n);
+}
+
 float vec_dot_iq1_m_q8_k(const void *vx, const void *vy, int n) {
+#if defined(__AVX2__)
+    if (n % QK_K == 0) return vec_dot_iq1_m_q8_k_avx2(vx, vy, n);
+#endif
     return vec_dot_iq1_m_q8_k_scalar(vx, vy, n);
+}
+
+/* ================================================================
+ * vec_dot_iq1_s_q8_k_cols / vec_dot_iq1_m_q8_k_cols: decode-once multi-column
+ * dot, for MoE expert prefill.
+ *
+ * Same motivation as vec_dot_iq2_xxs_q8_k_cols above: without a table GEMM the
+ * single-column dot runs once per token and re-does the grid gather and (for
+ * IQ1_M) the scale unpack + delta-mask build every time. Here those are hoisted
+ * out of the column loop, so an expert's weights are decoded once per token
+ * block rather than once per token.
+ *
+ * Bit-identical to looping the single-column kernel over the columns: the
+ * integer MACs are exact and each column keeps its own float accumulator.
+ * ================================================================ */
+#if defined(__AVX2__)
+#define IQ1_COLS 4   /* columns per pass: 4 accf + 4 acc1 + temps fits in 16 xmm */
+
+#define IQ1_S_COL_INIT(c) do { accf[c] = _mm256_setzero_ps(); acc1[c] = _mm256_setzero_ps(); \
+                               yp[c] = (const block_q8_K *)(yb + (size_t)(c) * ys); } while (0)
+#define IQ1_S_COL_ZERO(c) do { s1[c] = _mm256_setzero_si256(); q8p[c] = yp[c][i].qs; } while (0)
+#define IQ1_S_COL_ACC(c) do {                                                                \
+        const __m256i a1_ = _mm256_loadu_si256((const __m256i *)q8p[c]);                     \
+        const __m256i a2_ = _mm256_loadu_si256((const __m256i *)(q8p[c] + 32));              \
+        q8p[c] += 64;                                                                        \
+        s1[c] = _mm256_add_epi32(s1[c], _mm256_add_epi32(                                    \
+                _mm256_madd_epi16(iq_mac32(g1v_, a1_), mulv1_),                              \
+                _mm256_madd_epi16(iq_mac32(g2v_, a2_), mulv2_)));                            \
+        ss1[c] += (yp[c][i].bsums[2*ib+0] + yp[c][i].bsums[2*ib+1]) * ((qh_[ib+0] & 0x8000) ? -1 : 1) * (int)ls1_ \
+                + (yp[c][i].bsums[2*ib+2] + yp[c][i].bsums[2*ib+3]) * ((qh_[ib+1] & 0x8000) ? -1 : 1) * (int)ls2_; \
+    } while (0)
+#define IQ1_S_COL_FIN(c) do {                                                                \
+        const float dw_ = yp[c][i].d * fp16_to_fp32_lookup(x[i].d);                          \
+        accf[c] = _mm256_fmadd_ps(_mm256_set1_ps(dw_), _mm256_cvtepi32_ps(s1[c]), accf[c]);  \
+        acc1[c] = _mm256_fmadd_ps(_mm256_set1_ps(dw_),                                       \
+                                  _mm256_setr_ps((float)ss1[c],0,0,0,0,0,0,0), acc1[c]);     \
+    } while (0)
+#define IQ1_S_COL_OUT(c) (res[c] = iq3xxs_hsum(accf[c]) + PICOLM_IQ1S_DELTA * iq3xxs_hsum(acc1[c]))
+
+static void iq1s_cols_impl(const block_iq1_s *x, const char *yb, size_t ys, int nb,
+                           int nc, float *res) {
+    const int nc_ = nc < IQ1_COLS ? nc : IQ1_COLS;
+    __m256 accf[IQ1_COLS], acc1[IQ1_COLS];
+    __m256i s1[IQ1_COLS];
+    int ss1[IQ1_COLS];
+    const block_q8_K *yp[IQ1_COLS];
+    const int8_t *q8p[IQ1_COLS];
+
+    for (int c = 0; c < nc_; ++c) IQ1_S_COL_INIT(c);
+
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t  *qs_ = x[i].qs;
+        const uint16_t *qh_ = x[i].qh;
+        for (int c = 0; c < nc_; ++c) { IQ1_S_COL_ZERO(c); ss1[c] = 0; }
+
+        for (int ib = 0; ib < QK_K/32; ib += 2) {
+            const __m256i g1v_ = iq_grid4x8(picolm_iq1s_grid,
+                    qs_[0] | ((unsigned)((qh_[ib+0] << 8) & 0x700)),
+                    qs_[1] | ((unsigned)((qh_[ib+0] << 5) & 0x700)),
+                    qs_[2] | ((unsigned)((qh_[ib+0] << 2) & 0x700)),
+                    qs_[3] | ((unsigned)((qh_[ib+0] >> 1) & 0x700)));
+            const __m256i g2v_ = iq_grid4x8(picolm_iq1s_grid,
+                    qs_[4] | ((unsigned)((qh_[ib+1] << 8) & 0x700)),
+                    qs_[5] | ((unsigned)((qh_[ib+1] << 5) & 0x700)),
+                    qs_[6] | ((unsigned)((qh_[ib+1] << 2) & 0x700)),
+                    qs_[7] | ((unsigned)((qh_[ib+1] >> 1) & 0x700)));
+            const int16_t ls1_ = (int16_t)(2*((qh_[ib+0] >> 12) & 7) + 1);
+            const int16_t ls2_ = (int16_t)(2*((qh_[ib+1] >> 12) & 7) + 1);
+            const __m256i mulv1_ = _mm256_set1_epi16(ls1_);
+            const __m256i mulv2_ = _mm256_set1_epi16(ls2_);
+            for (int c = 0; c < nc_; ++c) IQ1_S_COL_ACC(c);
+            qs_ += 8;
+        }
+        for (int c = 0; c < nc_; ++c) IQ1_S_COL_FIN(c);
+    }
+    for (int c = 0; c < nc_; ++c) IQ1_S_COL_OUT(c);
+}
+
+#define IQ1_M_COL_INIT(c) do { accf1[c] = _mm256_setzero_ps(); accf2[c] = _mm256_setzero_ps(); \
+                               yp[c] = (const block_q8_K *)(yb + (size_t)(c) * ys); } while (0)
+#define IQ1_M_COL_ZERO(c) do { s1[c] = _mm256_setzero_si256(); s2[c] = _mm256_setzero_si256(); \
+                               q8p[c] = yp[c][i].qs; } while (0)
+#define IQ1_M_COL_ACC(c) do {                                                                \
+        const __m256i a1_ = _mm256_loadu_si256((const __m256i *)q8p[c]);                     \
+        const __m256i a2_ = _mm256_loadu_si256((const __m256i *)(q8p[c] + 32));              \
+        q8p[c] += 64;                                                                        \
+        s1[c] = _mm256_add_epi32(s1[c], _mm256_add_epi32(                                    \
+                _mm256_madd_epi16(iq_mac32(g1v_, a1_), scv1_),                               \
+                _mm256_madd_epi16(iq_mac32(g2v_, a2_), scv2_)));                             \
+        s2[c] = _mm256_add_epi32(s2[c], _mm256_add_epi32(                                    \
+                _mm256_madd_epi16(_mm256_maddubs_epi16(mone8, _mm256_sign_epi8(a1_, dm1_)), scv1_), \
+                _mm256_madd_epi16(_mm256_maddubs_epi16(mone8, _mm256_sign_epi8(a2_, dm2_)), scv2_))); \
+    } while (0)
+#define IQ1_M_COL_FIN(c) do {                                                                \
+        const float dw_ = yp[c][i].d * dbase_;                                               \
+        accf1[c] = _mm256_fmadd_ps(_mm256_set1_ps(dw_), _mm256_cvtepi32_ps(s1[c]), accf1[c]); \
+        accf2[c] = _mm256_fmadd_ps(_mm256_set1_ps(dw_), _mm256_cvtepi32_ps(s2[c]), accf2[c]); \
+    } while (0)
+#define IQ1_M_COL_OUT(c) (res[c] = iq3xxs_hsum(accf1[c]) + PICOLM_IQ1S_DELTA * iq3xxs_hsum(accf2[c]))
+
+static void iq1m_cols_impl(const block_iq1_m *x, const char *yb, size_t ys, int nb,
+                           int nc, float *res) {
+    const int nc_ = nc < IQ1_COLS ? nc : IQ1_COLS;
+    __m256 accf1[IQ1_COLS], accf2[IQ1_COLS];
+    __m256i s1[IQ1_COLS], s2[IQ1_COLS];
+    const block_q8_K *yp[IQ1_COLS];
+    const int8_t *q8p[IQ1_COLS];
+    const __m256i mone8 = _mm256_set1_epi8(1);
+    const __m256i mtwo8 = _mm256_set1_epi8(2);
+    const __m256i mask  = _mm256_set1_epi16(0x7);
+    const __m256i mone  = _mm256_set1_epi16(1);
+    const __m256i sshift = _mm256_set_epi64x(9, 3, 6, 0);
+
+    for (int c = 0; c < nc_; ++c) IQ1_M_COL_INIT(c);
+
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t  *qs_ = x[i].qs;
+        const uint8_t  *qh_ = x[i].qh;
+        const uint16_t *sc_ = (const uint16_t *)x[i].scales;
+        const uint16_t d_raw_ = (uint16_t)((sc_[0] >> 12) | ((sc_[1] >> 8) & 0x00f0) |
+                                           ((sc_[2] >> 4) & 0x0f00) | (sc_[3] & 0xf000));
+        const float dbase_ = fp16_to_fp32_lookup(d_raw_);
+
+        __m256i scales_ = _mm256_set1_epi64x(*(const uint64_t *)sc_);
+        scales_ = _mm256_srlv_epi64(scales_, sshift);
+        scales_ = _mm256_add_epi16(_mm256_slli_epi16(_mm256_and_si256(scales_, mask), 1), mone);
+        __m256i idx1_ = _mm256_set1_epi16(0x0100);
+        __m256i idx2_ = _mm256_add_epi8(idx1_, _mm256_set1_epi8(8));
+
+        for (int c = 0; c < nc_; ++c) IQ1_M_COL_ZERO(c);
+
+        for (int ib = 0; ib < QK_K/32; ib += 2) {
+            const __m256i g1v_ = iq_grid4x8(picolm_iq1s_grid,
+                    qs_[0] | ((unsigned)((qh_[0] << 8) & 0x700)),
+                    qs_[1] | ((unsigned)((qh_[0] << 4) & 0x700)),
+                    qs_[2] | ((unsigned)((qh_[1] << 8) & 0x700)),
+                    qs_[3] | ((unsigned)((qh_[1] << 4) & 0x700)));
+            const __m256i g2v_ = iq_grid4x8(picolm_iq1s_grid,
+                    qs_[4] | ((unsigned)((qh_[2] << 8) & 0x700)),
+                    qs_[5] | ((unsigned)((qh_[2] << 4) & 0x700)),
+                    qs_[6] | ((unsigned)((qh_[3] << 8) & 0x700)),
+                    qs_[7] | ((unsigned)((qh_[3] << 4) & 0x700)));
+            const __m256i dm1_ = _mm256_set_epi64x(
+                    qh_[1] & 0x80 ? -1LL : 0x0101010101010101LL,
+                    qh_[1] & 0x08 ? -1LL : 0x0101010101010101LL,
+                    qh_[0] & 0x80 ? -1LL : 0x0101010101010101LL,
+                    qh_[0] & 0x08 ? -1LL : 0x0101010101010101LL);
+            const __m256i dm2_ = _mm256_set_epi64x(
+                    qh_[3] & 0x80 ? -1LL : 0x0101010101010101LL,
+                    qh_[3] & 0x08 ? -1LL : 0x0101010101010101LL,
+                    qh_[2] & 0x80 ? -1LL : 0x0101010101010101LL,
+                    qh_[2] & 0x08 ? -1LL : 0x0101010101010101LL);
+            const __m256i scv1_ = _mm256_shuffle_epi8(scales_, idx1_);
+            const __m256i scv2_ = _mm256_shuffle_epi8(scales_, idx2_);
+            idx1_ = _mm256_add_epi8(idx1_, mtwo8);
+            idx2_ = _mm256_add_epi8(idx2_, mtwo8);
+
+            for (int c = 0; c < nc_; ++c) IQ1_M_COL_ACC(c);
+            qs_ += 8; qh_ += 4;
+        }
+        for (int c = 0; c < nc_; ++c) IQ1_M_COL_FIN(c);
+    }
+    for (int c = 0; c < nc_; ++c) IQ1_M_COL_OUT(c);
+}
+
+#undef IQ1_S_COL_INIT
+#undef IQ1_S_COL_ZERO
+#undef IQ1_S_COL_ACC
+#undef IQ1_S_COL_FIN
+#undef IQ1_S_COL_OUT
+#undef IQ1_M_COL_INIT
+#undef IQ1_M_COL_ZERO
+#undef IQ1_M_COL_ACC
+#undef IQ1_M_COL_FIN
+#undef IQ1_M_COL_OUT
+#undef IQ1_COLS
+#endif /* __AVX2__ */
+
+/* Multi-column IQ1 dot: scalar fallback on non-AVX2, AVX2 fast path inside. */
+#ifndef IQ1_COLS
+#define IQ1_COLS 4
+#endif
+void vec_dot_iq1_s_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n,
+                             float *res) {
+#if defined(__AVX2__)
+    if (n % QK_K == 0) {
+        const block_iq1_s *x = (const block_iq1_s *)vx;
+        const char *y = (const char *)vy;
+        const int nb = n / QK_K;
+        int c = 0;
+        while (c < nc) {
+            const int g = (nc - c >= IQ1_COLS) ? IQ1_COLS : (nc - c);
+            iq1s_cols_impl(x, y + (size_t)c * ystride, ystride, nb, g, res + c);
+            c += g;
+        }
+        return;
+    }
+#endif
+    for (int c = 0; c < nc; ++c)
+        res[c] = vec_dot_iq1_s_q8_k(vx, (const char *)vy + (size_t)c * ystride, n);
+}
+
+void vec_dot_iq1_m_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n,
+                             float *res) {
+#if defined(__AVX2__)
+    if (n % QK_K == 0) {
+        const block_iq1_m *x = (const block_iq1_m *)vx;
+        const char *y = (const char *)vy;
+        const int nb = n / QK_K;
+        int c = 0;
+        while (c < nc) {
+            const int g = (nc - c >= IQ1_COLS) ? IQ1_COLS : (nc - c);
+            iq1m_cols_impl(x, y + (size_t)c * ystride, ystride, nb, g, res + c);
+            c += g;
+        }
+        return;
+    }
+#endif
+    for (int c = 0; c < nc; ++c)
+        res[c] = vec_dot_iq1_m_q8_k(vx, (const char *)vy + (size_t)c * ystride, n);
 }
 
 /* ================================================================

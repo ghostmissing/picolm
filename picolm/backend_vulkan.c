@@ -70,6 +70,7 @@ struct picolm_gpu_tensor {
     size_t row_bytes;   // bytes per weight row on CPU side
     size_t row_words;   // uint32 words per weight row on GPU side (padded)
     size_t wbytes;      // total GPU weight buffer size
+    int stream_view;    // 1 = non-owning view into a stream slot (see picolm_gpu_stream_*)
 };
 
 typedef struct VkWArena {
@@ -346,6 +347,22 @@ static int _g_dispatch_cnt = 0, _g_barrier_cnt = 0;
 // PICOLM_DISPATCH: print first 100 dispatches, then every 100th
 static int _g_dispatch_logged = 0;
 
+/* GPU dispatch print: like CUDA/HIP gpu_dispatch_print, prints kernel name
+ * on first use. Only when PICOLM_DISPATCH is set; otherwise silent. */
+static void gpu_dispatch_print(const char *name) {
+    const char *d = getenv("PICOLM_DISPATCH");
+    if (!d || d[0] == '0') return;
+    static char seen[64][64] = {0};
+    static int filled = 0, full = 0;
+    if (full) return;
+    for (int i = 0; i < filled; i++) {
+        if (strcmp(seen[i], name) == 0) return;
+    }
+    snprintf(seen[filled], 64, "%s", name);
+    fprintf(stderr, "[VK] kernel: %s\n", name);
+    if (++filled == 64) full = 1;
+}
+
 static VkResult vk_fence_wait(VkDevice dev, VkFence f) {
     if (g_vk_spin_us < 0) {
         const char *e = getenv("PICOLM_VK_SPIN_US");
@@ -578,6 +595,20 @@ static size_t gguf_row_bytes(gguf_type_t q, int I) {
         case GGUF_TYPE_BF16:   return (size_t)I * 2;
         case GGUF_TYPE_Q4_0_4_4: return (size_t)((I + 31) / 32) * 18;
         case GGUF_TYPE_Q4_0_4_8: return (size_t)((I + 31) / 32) * 18;
+        /* IQ K-style (256-val blocks) */
+        case GGUF_TYPE_IQ2_K:  return (size_t)((I + 255) / 256) * 76;
+        case GGUF_TYPE_IQ3_K:  return (size_t)((I + 255) / 256) * 110;
+        case GGUF_TYPE_IQ4_K:  return (size_t)((I + 255) / 256) * 144;
+        case GGUF_TYPE_IQ6_K:  return (size_t)((I + 255) / 256) * 212;
+        /* IQ K-style XS/XXS/S (256-val blocks) */
+        case GGUF_TYPE_IQ4_XS:  return (size_t)((I + 255) / 256) * 136;
+        case GGUF_TYPE_IQ3_XXS: return (size_t)((I + 255) / 256) * 98;
+        case GGUF_TYPE_IQ2_XXS: return (size_t)((I + 255) / 256) * 66;
+        case GGUF_TYPE_IQ2_XS:  return (size_t)((I + 255) / 256) * 74;
+        case GGUF_TYPE_IQ1_S:   return (size_t)((I + 255) / 256) * 50;
+        case GGUF_TYPE_IQ3_S:   return (size_t)((I + 255) / 256) * 110;
+        case GGUF_TYPE_IQ2_S:   return (size_t)((I + 255) / 256) * 82;
+        case GGUF_TYPE_IQ1_M:   return (size_t)((I + 255) / 256) * 56;
         default: return 0;
     }
 }
@@ -1550,47 +1581,34 @@ int picolm_gpu_mem_info(int device, size_t *free_bytes, size_t *total_bytes) {
 // TENSOR UPLOAD
 // ---------------------------------------------------------------------------
 
-int picolm_gpu_tensor_upload(void **tensor, const void *weights,
-                              gguf_type_t qtype, int I, int O, int device) {
-    if (!G.ready || !weights || !tensor || device != 0) return 0;
-
-    picolm_gpu_tensor_t **slot = (picolm_gpu_tensor_t **)tensor;
-    if (*slot) {
-        picolm_gpu_tensor_t *t = *slot;
-        return (t->qtype == qtype && t->I == I && t->O == O);
-    }
-
+// ---- device layout of one weight tensor (shared by resident + streamed uploads)
+//
+// Q8_0: repack 34 bytes/block -> 36 bytes/block for word alignment. The WDDM
+// driver (Vulkan 1.2) has a shader compiler bug that fails on the non-uniform
+// byte-straddling pattern of 34-byte blocks; 36 bytes per block ensures each
+// block starts at a 4-byte boundary.
+// Returns 0 for unsupported quantization types.
+static int vk_tensor_layout(gguf_type_t qtype, int I, int O, size_t *rb_out,
+                            size_t *padded_rb_out, size_t *rw_out,
+                            size_t *stride_out, size_t *total_out) {
     size_t rb = gguf_row_bytes(qtype, I);
-    if (rb == 0) {
-        static int warned = 0;
-        if (!warned++) {
-            fprintf(stderr, "WARN: [VK] unsupported quantization type %d -- "
-                    "skipping tensor upload (GPU backend limitation)\n", qtype);
-        }
-        return 0;
-    }
-
-    // Q8_0: repack 34 bytes/block -> 36 bytes/block for word alignment.
-    // The WDDM driver (Vulkan 1.2) has a shader compiler bug that fails
-    // on the non-uniform byte-straddling pattern of 34-byte blocks.
-    // 36 bytes per block ensures each block starts at a 4-byte boundary.
+    if (rb == 0) return 0;
     size_t padded_rb = rb;
     if (qtype == GGUF_TYPE_Q8_0) {
         int nblocks = (I + 31) / 32;
         padded_rb = (size_t)nblocks * 36;
     }
-    int rw = (padded_rb + 3) / 4;
-    size_t gpu_stride = (size_t)rw * 4;
-    size_t total = gpu_stride * (size_t)O;
+    size_t rw = (padded_rb + 3) / 4;
+    size_t stride = rw * 4;
+    *rb_out = rb; *padded_rb_out = padded_rb; *rw_out = rw;
+    *stride_out = stride; *total_out = stride * (size_t)O;
+    return 1;
+}
 
-    void *wptr;
-    VkBuffer wbuf;
-    if (!arena_suballoc(total, &wbuf, &wptr)) {
-                return 0;
-    }
-
+static void vk_pack_rows(uint8_t *wptr, const void *weights, gguf_type_t qtype,
+                         int I, int O, size_t rb, size_t gpu_stride) {
     for (int o = 0; o < O; o++) {
-        uint8_t *dst = (uint8_t *)wptr + (size_t)o * gpu_stride;
+        uint8_t *dst = wptr + (size_t)o * gpu_stride;
         const uint8_t *src = (const uint8_t *)weights + (size_t)o * rb;
         if (qtype == GGUF_TYPE_Q8_0) {
             // Repack: 34 -> 36 bytes per block (2 padding bytes)
@@ -1604,13 +1622,204 @@ int picolm_gpu_tensor_upload(void **tensor, const void *weights,
             memcpy(dst, src, rb);
         }
     }
+}
 
+// ---- weight streaming slots (see backend_gpu.h) -----------------------------
+//
+// One host-visible VkDeviceMemory per slot. Every streamed tensor gets its own
+// VkBuffer bound at an aligned offset inside it, so the shaders/dispatch code
+// (which always bind {wbuf, 0, VK_WHOLE_SIZE}) are untouched.
+//
+// ORDERING (v1): weights are written with a host memcpy at *record* time while
+// the dispatches that read them execute at batch_end(). A slot therefore must
+// not be refilled until the batch that used it has been submitted and retired.
+// stream_begin() enforces that by flushing the open batch (submit + fence wait)
+// whenever the slot has been released since it was last filled. There is no
+// copy/compute overlap on this backend yet; for host-visible memory on an
+// integrated GPU there is nothing to overlap anyway.
+#define VK_STREAM_MAX_SLOTS   4
+#define VK_STREAM_MAX_VIEWS   48
+#define VK_STREAM_ALIGN       256
+
+typedef struct {
+    VkBuffer base; VkDeviceMemory mem; uint8_t *ptr;
+    size_t cap, off, align;
+    int in_flight;                       // released and not yet retired by a flush
+    int overflow;                        // an upload did not fit during this fill
+    int n_views;
+    picolm_gpu_tensor_t *views[VK_STREAM_MAX_VIEWS];
+} VkStreamSlot;
+
+static struct { int n; int cur; size_t cap; VkStreamSlot s[VK_STREAM_MAX_SLOTS]; } SS = { .cur = -1 };
+
+static size_t vk_align_up(size_t v, size_t a) { return (v + a - 1) / a * a; }
+
+size_t picolm_gpu_tensor_device_bytes(gguf_type_t qtype, int I, int O) {
+    size_t rb, prb, rw, stride, total;
+    if (!vk_tensor_layout(qtype, I, O, &rb, &prb, &rw, &stride, &total)) return 0;
+    return vk_align_up(total, VK_STREAM_ALIGN) + VK_STREAM_ALIGN;
+}
+
+static void vk_stream_retire_views(VkStreamSlot *sl) {
+    for (int i = 0; i < sl->n_views; i++) {
+        picolm_gpu_tensor_t *t = sl->views[i];
+        if (!t) continue;
+        if (G.bound_tensor == t) G.bound_tensor = NULL;   // pointer-keyed descriptor cache
+        if (t->wbuf) vkDestroyBuffer(G.dev, t->wbuf, NULL);
+        free(t);
+        sl->views[i] = NULL;
+    }
+    sl->n_views = 0;
+    G.bound_tensor = NULL;   // a recycled malloc address must never hit the cache
+}
+
+int picolm_gpu_stream_init(int n_slots, size_t slot_bytes, int device) {
+    if (!G.ready || device != 0 || n_slots < 1 || slot_bytes == 0) return 0;
+    if (n_slots > VK_STREAM_MAX_SLOTS) n_slots = VK_STREAM_MAX_SLOTS;
+    if (SS.n) return 1;
+    slot_bytes = vk_align_up(slot_bytes, 4096);
+    for (int i = 0; i < n_slots; i++) {
+        VkStreamSlot *sl = &SS.s[i];
+        void *ptr = NULL;
+        if (!alloc_hostvis(slot_bytes, &sl->base, &sl->mem, &ptr)) {
+            fprintf(stderr, "WARN: [VK] stream slot %d allocation failed (%zu MB)\n",
+                    i, slot_bytes >> 20);
+            for (int j = 0; j < i; j++) {
+                vkDestroyBuffer(G.dev, SS.s[j].base, NULL);
+                vkFreeMemory(G.dev, SS.s[j].mem, NULL);
+                memset(&SS.s[j], 0, sizeof(SS.s[j]));
+            }
+            return 0;
+        }
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(G.dev, sl->base, &req);
+        sl->ptr = (uint8_t *)ptr; sl->cap = slot_bytes;
+        sl->align = req.alignment > VK_STREAM_ALIGN ? req.alignment : VK_STREAM_ALIGN;
+    }
+    SS.n = n_slots; SS.cap = slot_bytes; SS.cur = -1;
+    return 1;
+}
+
+void picolm_gpu_stream_shutdown(int device) {
+    if (!G.ready || device != 0 || !SS.n) return;
+    picolm_gpu_batch_end(0);
+    picolm_gpu_sync(0);
+    for (int i = 0; i < SS.n; i++) {
+        vk_stream_retire_views(&SS.s[i]);
+        vkDestroyBuffer(G.dev, SS.s[i].base, NULL);
+        vkFreeMemory(G.dev, SS.s[i].mem, NULL);
+    }
+    memset(&SS, 0, sizeof(SS)); SS.cur = -1;
+}
+
+int picolm_gpu_stream_begin(int slot, int device) {
+    if (!G.ready || device != 0 || slot < 0 || slot >= SS.n || SS.cur >= 0) return 0;
+    VkStreamSlot *sl = &SS.s[slot];
+    if (sl->in_flight) {
+        // The recorded batch still reads this slot: submit + retire it first,
+        // then reopen so the caller's batch bracket stays balanced.
+        if (G.in_batch) { picolm_gpu_batch_end(0); picolm_gpu_batch_begin(0); }
+        else picolm_gpu_sync(0);
+        for (int i = 0; i < SS.n; i++) SS.s[i].in_flight = 0;   // flush retired everything
+    }
+    vk_stream_retire_views(sl);
+    sl->off = 0; sl->overflow = 0;
+    SS.cur = slot;
+    return 1;
+}
+
+int picolm_gpu_stream_end(int slot, int device) {
+    (void)device;
+    if (slot < 0 || slot >= SS.n || SS.cur != slot) return 0;
+    SS.cur = -1;
+    return !SS.s[slot].overflow;
+}
+
+int picolm_gpu_stream_wait(int slot, int device) {
+    // Host-visible memory + in-order queue: copies are the host memcpy done in
+    // upload(), already visible to the later submission. Nothing to order.
+    (void)slot; (void)device;
+    return 1;
+}
+
+void picolm_gpu_stream_release(int slot, int device) {
+    (void)device;
+    if (slot >= 0 && slot < SS.n) SS.s[slot].in_flight = 1;
+}
+
+static int vk_stream_upload(picolm_gpu_tensor_t **out, const void *weights,
+                            gguf_type_t qtype, int I, int O, int device,
+                            size_t rb, size_t padded_rb, size_t rw,
+                            size_t stride, size_t total) {
+    VkStreamSlot *sl = &SS.s[SS.cur];
+    size_t off = vk_align_up(sl->off, sl->align);
+    if (off + total > sl->cap || sl->n_views >= VK_STREAM_MAX_VIEWS) {
+        sl->overflow = 1;
+        static int warned = 0;
+        if (!warned++)
+            fprintf(stderr, "WARN: [VK] stream slot too small (need %zu MB more than %zu MB)\n",
+                    (off + total - sl->cap) >> 20, sl->cap >> 20);
+        return 0;
+    }
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = total, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    VkBuffer vb = VK_NULL_HANDLE;
+    if (vkCreateBuffer(G.dev, &bi, NULL, &vb) != VK_SUCCESS) { sl->overflow = 1; return 0; }
+    if (vkBindBufferMemory(G.dev, vb, sl->mem, off) != VK_SUCCESS) {
+        vkDestroyBuffer(G.dev, vb, NULL); sl->overflow = 1; return 0;
+    }
+    picolm_gpu_tensor_t *t = calloc(1, sizeof(*t));
+    if (!t) { vkDestroyBuffer(G.dev, vb, NULL); sl->overflow = 1; return 0; }
+    vk_pack_rows(sl->ptr + off, weights, qtype, I, O, rb, stride);
+    t->wbuf = vb; t->wmem = VK_NULL_HANDLE;
+    t->qtype = qtype; t->I = I; t->O = O; t->device = device;
+    t->row_bytes = padded_rb; t->row_words = rw; t->wbytes = total;
+    t->stream_view = 1;
+    sl->off = off + total;
+    sl->views[sl->n_views++] = t;
+    *out = t;
+    return 1;
+}
+
+int picolm_gpu_tensor_upload(void **tensor, const void *weights,
+                              gguf_type_t qtype, int I, int O, int device) {
+    if (!G.ready || !weights || !tensor || device != 0) return 0;
+
+    picolm_gpu_tensor_t **slot = (picolm_gpu_tensor_t **)tensor;
+    if (*slot) {
+        picolm_gpu_tensor_t *t = *slot;
+        return (t->qtype == qtype && t->I == I && t->O == O);
+    }
+
+    size_t rb, padded_rb, rw, gpu_stride, total;
+    if (!vk_tensor_layout(qtype, I, O, &rb, &padded_rb, &rw, &gpu_stride, &total)) {
+        static int warned = 0;
+        if (!warned++) {
+            fprintf(stderr, "WARN: [VK] unsupported quantization type %d -- "
+                    "skipping tensor upload (GPU backend limitation)\n", qtype);
+        }
+        return 0;
+    }
+
+    // A stream slot is bound: place the tensor there as a non-owning view.
+    if (SS.cur >= 0)
+        return vk_stream_upload(slot, weights, qtype, I, O, device,
+                                rb, padded_rb, rw, gpu_stride, total);
+
+    void *wptr;
+    VkBuffer wbuf;
+    if (!arena_suballoc(total, &wbuf, &wptr)) {
+                return 0;
+    }
+
+    vk_pack_rows((uint8_t *)wptr, weights, qtype, I, O, rb, gpu_stride);
 
     picolm_gpu_tensor_t *t = calloc(1, sizeof(*t));
     if (!t) { vkDestroyBuffer(G.dev, wbuf, NULL); return 0; }
     t->wbuf = wbuf; t->wmem = VK_NULL_HANDLE;
     t->qtype = qtype; t->I = I; t->O = O; t->device = device;
-    t->row_bytes = padded_rb; t->row_words = (size_t)rw; t->wbytes = total;
+    t->row_bytes = padded_rb; t->row_words = rw; t->wbytes = total;
 
     G.used_bytes += total;
     *slot = t;
@@ -1620,6 +1829,7 @@ int picolm_gpu_tensor_upload(void **tensor, const void *weights,
 
 void picolm_gpu_tensor_free(picolm_gpu_tensor_t *tensor) {
     if (!tensor) return;
+    if (tensor->stream_view) return;   // owned by its stream slot
     if (tensor->wbuf) vkDestroyBuffer(G.dev, tensor->wbuf, NULL);
     if (tensor->wmem) vkFreeMemory(G.dev, tensor->wmem, NULL);
     G.used_bytes -= tensor->wbytes;
@@ -1680,6 +1890,7 @@ int picolm_gpu_matmul(picolm_gpu_tensor_t *t, float *y, const float *x,
     // Always re-record command buffer: host-visible scratch buffer contents change
     // every call, and some drivers (RADV on older AMD) don't properly see updated
     // HOST_COHERENT memory on command buffer replay without explicit barriers.
+    gpu_dispatch_print("matmul_scalar_host");
     {
         VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         VKCHECK(vkResetCommandBuffer(G.cmd, 0), "resetCmd");
@@ -2631,8 +2842,7 @@ int picolm_gpu_matmul_dev(picolm_gpu_tensor_t *t, float *y_dev, const float *x_d
     // Q8_0 fast path (quantize + q8q8) requires push descriptors.
     // Falls back to scalar matmul on platforms without push descriptors.
     if (t->qtype == GGUF_TYPE_Q8_0 && G.shader_quantize && G.shader_q8q8 && G.push_desc_supported) {
-        if (NULL && _g_dispatch_logged++ < 100 + 100)
-            fprintf(stderr, "DISPATCH matmul_dev: Q8_0 I=%d O=%d S=%d\n",t->I,t->O,S);
+        gpu_dispatch_print("matmul_q8_dev");
         if (_quantize_dev(x_dev, t->I, S, x_stride)) {
             VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                 .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
@@ -2654,8 +2864,7 @@ int picolm_gpu_matmul_dev(picolm_gpu_tensor_t *t, float *y_dev, const float *x_d
                                    0, sizeof(pc), pc); \
                 vkCmdDispatch(G.cmd_dev, (uint32_t)((t->O + 63) / 64), (uint32_t)S, 1); \
                 _g_dispatch_cnt++; ok = 1; \
-                if (NULL && _g_dispatch_logged++ < 100 + 100) \
-                    fprintf(stderr, "DISPATCH matmul_dev: dedicated " #name " I=%d O=%d S=%d\n", t->I, t->O, S); \
+                gpu_dispatch_print("matmul_" #name "_dev"); \
             }
         TRY_DED_SHADER(GGUF_TYPE_Q2_K, q2k);
         TRY_DED_SHADER(GGUF_TYPE_IQ4_NL, iq4nl);
@@ -2663,8 +2872,7 @@ int picolm_gpu_matmul_dev(picolm_gpu_tensor_t *t, float *y_dev, const float *x_d
         TRY_DED_SHADER(GGUF_TYPE_Q6_K, q6k);
         TRY_DED_SHADER(GGUF_TYPE_Q4_K, q4k);
         if (!ok) {
-            if (NULL && _g_dispatch_logged++ < 100 + 100)
-                fprintf(stderr, "DISPATCH matmul_dev: fallback scalar I=%d O=%d S=%d qtype=%d\n",t->I,t->O,S,t->qtype);
+            gpu_dispatch_print("matmul_scalar_dev");
             VkDescriptorBufferInfo bi[3] = {xbi, {t->wbuf,0,VK_WHOLE_SIZE}, ybi};
             VK_BATCH_BIND(G.pipe);
             push_desc(G.cmd_dev, 3, bi);
@@ -2726,9 +2934,7 @@ int picolm_gpu_matmul_dev_qkv(picolm_gpu_tensor_t *tq, picolm_gpu_tensor_t *tk,
         vkCmdDispatch(G.cmd_dev, (total + 63u) / 64u, 1, 1);
         _g_dispatch_cnt++;
 
-        if (NULL)
-            fprintf(stderr, "DISPATCH qkv_dev: TRUED FUSED QKV I=%d S=%d Oq=%d Ok=%d Ov=%d\n",
-                    tq->I, S, tq->O, tk->O, tv->O);
+        gpu_dispatch_print("matmul_qkv_fused_dev");
         return 1;
     }
 
@@ -2785,8 +2991,7 @@ int picolm_gpu_matmul_dev_qkv(picolm_gpu_tensor_t *tq, picolm_gpu_tensor_t *tk,
           vkCmdDispatch(G.cmd_dev, (total + 255u) / 256u, 1, 1);
           _g_dispatch_cnt++; }
 
-        if (NULL)
-            fprintf(stderr, "DISPATCH qkv_dev: FUSED QUANT I=%d S=%d\n", tq->I, S);
+        gpu_dispatch_print("matmul_qkv_quant_dev");
         return 1;
     }
 
@@ -2829,9 +3034,7 @@ int picolm_gpu_matmul_dev_gu(picolm_gpu_tensor_t *tg, picolm_gpu_tensor_t *tu,
         vkCmdDispatch(G.cmd_dev, (total + 63u) / 64u, 1, 1);
         _g_dispatch_cnt++;
 
-        if (NULL)
-            fprintf(stderr, "DISPATCH gu_dev: TRUED FUSED GU I=%d S=%d Og=%d Ou=%d\n",
-                    tg->I, S, tg->O, tu->O);
+        gpu_dispatch_print("matmul_gu_fused_dev");
         return 1;
     }
 
@@ -2871,8 +3074,7 @@ int picolm_gpu_matmul_dev_gu(picolm_gpu_tensor_t *tg, picolm_gpu_tensor_t *tu,
           vkCmdDispatch(G.cmd_dev, (total + 255u) / 256u, 1, 1);
           _g_dispatch_cnt++; }
 
-        if (NULL)
-            fprintf(stderr, "DISPATCH gu_dev: FUSED QUANT I=%d S=%d\n", tg->I, S);
+        gpu_dispatch_print("matmul_gu_quant_dev");
         return 1;
     }
 
@@ -3607,8 +3809,8 @@ int picolm_gpu_kv_debug_dump(int is_k, int lo, int pos,
     return 1;
 }
 
-void picolm_gpu_kv_cache_clear(int device) {
-    (void)device;
+/* Release the device KV cache (buffers + memory). Counterpart of picolm_gpu_kv_alloc(). */
+static void vk_kv_destroy(void) {
     if (G.ready) {
         if (G.kv_k_mapped) { vkUnmapMemory(G.dev, G.kv_k_mem); G.kv_k_mapped = NULL; }
         if (G.kv_v_mapped) { vkUnmapMemory(G.dev, G.kv_v_mem); G.kv_v_mapped = NULL; }
@@ -3624,7 +3826,30 @@ void picolm_gpu_kv_cache_clear(int device) {
     }
 }
 
-void picolm_gpu_kv_free(void) { picolm_gpu_kv_cache_clear(0); }
+void picolm_gpu_kv_free(void) { vk_kv_destroy(); }
+
+/* Zero the device KV cache but KEEP the buffers allocated -- the CUDA/HIP
+ * semantics. The server calls this at the start of every request that has no
+ * prefix hit. It used to destroy the buffers (and nothing ever re-created them),
+ * so from the second request on every decode-attention dispatch found a NULL KV
+ * buffer, declined, and the server silently dropped to CPU decode. */
+void picolm_gpu_kv_cache_clear(int device) {
+    if (!G.ready || device != 0) return;
+    picolm_gpu_batch_end(0);   /* no-op unless a batch is open */
+    picolm_gpu_sync(0);        /* nothing in flight may still be writing the cache */
+    if (G.kv_k_mapped && G.kv_k_bytes) {
+        memset(G.kv_k_mapped, 0, G.kv_k_bytes);
+        VkMappedMemoryRange r = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                                  .memory = G.kv_k_mem, .offset = 0, .size = VK_WHOLE_SIZE };
+        vkFlushMappedMemoryRanges(G.dev, 1, &r);
+    }
+    if (G.kv_v_mapped && G.kv_v_bytes) {
+        memset(G.kv_v_mapped, 0, G.kv_v_bytes);
+        VkMappedMemoryRange r = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                                  .memory = G.kv_v_mem, .offset = 0, .size = VK_WHOLE_SIZE };
+        vkFlushMappedMemoryRanges(G.dev, 1, &r);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // KV CACHE FLUSH (GPU -> CPU)
@@ -3785,10 +4010,7 @@ int picolm_gpu_attention_decode_dev(float *xb_out_dev, const float *q_dev,
     uint32_t nwg = (nh + 255) / 256;
     vkCmdDispatch(G.cmd_dev, nwg, 1, 1);
     _g_dispatch_cnt++;
-    if (NULL) {
-        fprintf(stderr, "DISPATCH attn_decode_dev: lo=%d pos=%d nh=%d nkh=%d hd=%d msl=%d\n",
-                lo, pos, nh, nkh, hd, msl);
-    }
+    gpu_dispatch_print("attn_decode_dev");
     VK_BATCH_DISPATCH_POST();
     return 1;
 }
@@ -3847,6 +4069,7 @@ int picolm_gpu_attention_prefill_dev(float *xb_out_dev, const float *q_dev,
         PC_AttnF16 pc = {lo, sp, nt, nh, nkh, hd, msl, 1.0f / sqrtf(hd), n_swa};
         vkCmdPushConstants(G.cmd_dev, G.plyt_unified, VK_SHADER_STAGE_COMPUTE_BIT,
                            0, sizeof(pc), &pc);
+        gpu_dispatch_print("attn_prefill_f16_dev");
         vkCmdDispatch(G.cmd_dev, (uint32_t)((total + 63) / 64), 1, 1);
         _g_dispatch_cnt++;
         VK_BATCH_DISPATCH_POST();
@@ -3856,6 +4079,16 @@ int picolm_gpu_attention_prefill_dev(float *xb_out_dev, const float *q_dev,
     // Fallback: F32 pipeline buffer path (KAVERI workaround)
     if (!G.shader_attn_prefill) { fprintf(stderr, "FATAL: [VK] attn_prefill dispatch with no shader\n"); abort(); }
 
+    /* This variant (and attention_prefill_f32kv) attends over the CURRENT chunk's
+     * F32 pipe buffers only; earlier chunks exist solely in the F16 KV cache. With
+     * sp > 0 it would silently drop all earlier context, so say so loudly instead. */
+    if (sp > 0) {
+        static int warned = 0;
+        if (!warned++)
+            fprintf(stderr, "WARN: [VK] scalar prefill attention cannot attend over earlier "
+                            "chunks (start_pos=%d); output will be wrong -- the F16 KV-cache "
+                            "attention path is required for chunked prefill\n", sp);
+    }
     const float *bk_dev = (float*)G.pipe_k_b_d;
     const float *bv_dev = (float*)G.pipe_v_b_d;
 
@@ -3913,6 +4146,7 @@ int picolm_gpu_attention_prefill_dev(float *xb_out_dev, const float *q_dev,
     PC_Attn pc = {lo, sp, nt, nh, nkh, hd, 1.0f / sqrtf(hd), n_swa};
     vkCmdPushConstants(G.cmd_dev, G.plyt_unified, VK_SHADER_STAGE_COMPUTE_BIT,
                        0, sizeof(pc), &pc);
+    gpu_dispatch_print("attn_prefill_scalar_dev");
     vkCmdDispatch(G.cmd_dev, (uint32_t)((total + 63) / 64), 1, 1);
     _g_dispatch_cnt++;
     VK_BATCH_DISPATCH_POST();
@@ -3977,6 +4211,7 @@ int picolm_gpu_attention_prefill_f32kv(float *xb_out_dev, const float *q_dev,
     PC_Attn pc = {0, sp, nt, nh, nkh, hd, 1.0f / sqrtf((float)hd), n_swa};
     vkCmdPushConstants(G.cmd_dev, G.plyt_unified, VK_SHADER_STAGE_COMPUTE_BIT,
                        0, sizeof(pc), &pc);
+    gpu_dispatch_print("attn_prefill_f32kv_dev");
     vkCmdDispatch(G.cmd_dev, (uint32_t)((total + 63) / 64), 1, 1);
     _g_dispatch_cnt++;
     VK_BATCH_DISPATCH_POST();

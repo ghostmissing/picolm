@@ -1,6 +1,25 @@
 #ifndef QUANT_H
 #define QUANT_H
 
+/* Compatibility for ancient C99 math functions missing from old libm.
+ * Must come before <math.h> to avoid shadowing function declarations.
+ * Only for platforms known to need them (old GCC < 4 on Linux/Tru64). */
+#if defined(__osf__) || (defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 4)
+#define PICO_COMPAT_MATH
+#endif
+
+#ifdef PICO_COMPAT_MATH
+#ifndef fmaxf
+#define fmaxf(a, b) ((a) > (b) ? (a) : (b))
+#endif
+#ifndef fminf
+#define fminf(a, b) ((a) < (b) ? (a) : (b))
+#endif
+#ifndef exp2f
+#define exp2f(x) expf((x) * 0.693147180559945f)
+#endif
+#endif
+
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -105,6 +124,7 @@
 #define PICOLM_ATOMIC_LOAD64(p)         PICOLM_ATOMIC_LOAD(p)
 #define PICOLM_ATOMIC_LOAD64_SEQCST(p)  PICOLM_ATOMIC_LOAD_SEQCST(p)
 #define PICOLM_ATOMIC_STORE64(p, v)     PICOLM_ATOMIC_STORE(p, v)
+#define PICOLM_ATOMIC_EXCHANGE64(p, v)  __atomic_exchange_n((p), (long long)(v), __ATOMIC_SEQ_CST)
 #elif defined(_MSC_VER)
 #include <intrin.h>
 #define PICOLM_ATOMIC_FETCH_ADD(p, v) ((int)_InterlockedExchangeAdd((volatile long *)(p), (long)(v)))
@@ -120,6 +140,7 @@
 #define PICOLM_ATOMIC_LOAD64(p)         (*(const volatile long long *)(p))
 #define PICOLM_ATOMIC_LOAD64_SEQCST(p)  (*(const volatile long long *)(p))
 #define PICOLM_ATOMIC_STORE64(p, v)     ((*(volatile long long *)(p)) = (long long)(v))
+#define PICOLM_ATOMIC_EXCHANGE64(p, v)  ((long long)_InterlockedExchange64((volatile long long *)(p), (long long)(v)))
 #else
 #define PICOLM_ATOMIC_FETCH_ADD(p, v) ((*(p)) += (int)(v), (*(p) - (int)(v)))
 #define PICOLM_ATOMIC_ADD_FETCH(p, v) ((*(p)) += (int)(v))
@@ -128,12 +149,13 @@
 #define PICOLM_ATOMIC_LOAD_SEQCST(p)  (*(p))
 #define PICOLM_ATOMIC_STORE(p, v)     ((*(p)) = (int)(v))
 #define PICOLM_ATOMIC_STORE_RELAXED(p, v) ((*(p)) = (int)(v))
-/* Fallback 64-bit macros */
+/* Fallback 64-bit macros (single-threaded / no-hardware-atomics fallback) */
 #define PICOLM_ATOMIC_FETCH_ADD64(p, v) ((*(p)) += (long long)(v), (*(p) - (long long)(v)))
 #define PICOLM_ATOMIC_ADD_FETCH64(p, v) ((*(p)) += (long long)(v))
 #define PICOLM_ATOMIC_LOAD64(p)         (*(p))
 #define PICOLM_ATOMIC_LOAD64_SEQCST(p)  (*(p))
 #define PICOLM_ATOMIC_STORE64(p, v)     ((*(p)) = (long long)(v))
+#define PICOLM_ATOMIC_EXCHANGE64(p, v)  (({ long long _old = *(p); *(p) = (long long)(v); _old; }))
 #endif
 
 #ifdef __cplusplus
@@ -737,6 +759,22 @@ static inline __m256 picolm_expf8_avx2(__m256 x)
 }
 #endif
 
+/* PicoLM-internal ACTIVATION tags.
+ *
+ * These used to live in the same enum as the on-disk GGUF tensor type ids,
+ * which was a landmine: the internal Q8_K activation tag was given the value
+ * 29, and 29 is GGML_TYPE_IQ1_M. Any GGUF holding genuine IQ1_M weights
+ * therefore read Q8_K-shaped data through an IQ1_M tensor (silent garbage),
+ * and IQ1_M could not even be given a dispatch entry (duplicate case label).
+ *
+ * The internal tags now sit ABOVE the real GGUF id range (real ids stop at
+ * 399, GGUF_TYPE_Q8_K_R8). They are only ever produced by PicoLM itself when
+ * it quantizes activations, never read from a file, so moving them is safe.
+ * do NOT add file-readable types here -- see the static assert below. */
+#define PICOLM_ACT_Q8_0       400  /* block_q8_0 (32 values)     */
+#define PICOLM_ACT_Q8_2       401  /* block_q8_2 (32 values)     */
+#define PICOLM_ACT_Q8_K       402  /* block_q8_K (256 values)    */
+
 /* GGUF tensor data types */
 typedef enum {
     GGUF_TYPE_F32   = 0,
@@ -751,33 +789,6 @@ typedef enum {
     GGUF_TYPE_Q2_K  = 10,
     GGUF_TYPE_Q3_K  = 11,
     GGUF_TYPE_Q4_K  = 12,
-    /* TODO(type-ids): GGUF_TYPE_Q8_K = 29 is a PicoLM-internal ACTIVATION tag,
-     * not a real on-disk GGUF/GGML tensor type id. It works, and nothing reads
-     * a file and dispatches on it, so it is left alone deliberately -- but it
-     * is wrong in two ways that will bite anyone extending the type table:
-     *
-     *   1. The real id for on-disk Q8_K is GGML_TYPE_Q8_K = 15 (see
-     *      ggml/include/ggml.h in ik_llama.cpp / llama.cpp). 29 is
-     *      GGML_TYPE_IQ1_M. So a GGUF whose tensors are genuinely IQ1_M puts
-     *      29 in tinfos[i].type, which lands on THIS table entry instead of an
-     *      IQ1_M one. Nothing in-tree produces such a file, but the failure
-     *      would be silent (Q8_K-shaped reads of IQ1_M data), not an error.
-     *
-     *   2. Even using 15 here would not be a fix: llama.cpp's block_q8_K is
-     *      596 bytes (float d; float sum; int8 qs[256]; int16 bsums[16]),
-     *      while PicoLM's block_q8_K below is 292 bytes -- it drops `sum`. The
-     *      two layouts are not interchangeable, so PicoLM cannot read real
-     *      Q8_K tensor data until `sum` is added (which shifts every qs/bsums
-     *      offset and touches all Q8_K kernels).
-     *
-     * If that ever needs fixing, the clean form is to move internal tags OUT of
-     * the GGUF id space entirely (e.g. rename to PICOLM_ACT_Q8_K with a value
-     * above 399, the highest id in ik_llama's ggml_type), free 29 for IQ1_M,
-     * and add a static assert that keeps future internal tags above the real
-     * range. Note also the adjacent trap documented on GGUF_TYPE_IQ4_NL_R4
-     * below: `general.file_type` (LLAMA_FTYPE_MOSTLY_*) is a THIRD, unrelated
-     * enum, and it is the usual source of confusion here. */
-    GGUF_TYPE_Q8_K = 29,  /* internal: Q8_K intermediate quantization (see TODO above) */
     GGUF_TYPE_Q6_K       = 14,
     GGUF_TYPE_Q4_0_4_4   = 31,  /* 4-row interleaved Q4_0, blocklen=4 (pre-repacked) */
     GGUF_TYPE_Q4_0_4_8   = 32,  /* 4-row interleaved Q4_0, blocklen=8 (pre-repacked, I8MM target) */
@@ -806,6 +817,8 @@ typedef enum {
     GGUF_TYPE_Q1_0       = 41,  /* 1-bit sign + scale, 128 values/block */
     GGUF_TYPE_Q2_0       = 42,  /* 2-bit values + scale, 128 values/block */
     GGUF_TYPE_Q6_0       = 133, /* 6-bit values + FP16 scale, 32 values/block (legacy GGML) */
+    GGUF_TYPE_MXFP4      = 39,  /* MXFP4: E8M0 byte scale + 16 bytes of E2M1 nibbles (32 values/block).
+                                 * Same type id in mainline llama.cpp and ik_llama.cpp. */
     GGUF_TYPE_Q4_0_R8    = 202, /* 8-row interleaved Q4_0 (GGUF type 202, llama.cpp ik branch) */
     /* TODO(type-ids): 203 is not ik_llama's id for Q8_0_R8 -- ggml.h says
      * GGML_TYPE_Q8_0_R8 = 208 (203 is unused there). model_gguf.c papers over
@@ -833,9 +846,9 @@ typedef enum {
     GGUF_TYPE_IQ1_S      = 19,  /* 1-bit sign grid + delta */
     GGUF_TYPE_IQ3_S      = 21,  /* 3-bit grid + signs */
     GGUF_TYPE_IQ2_S      = 22,  /* 2-bit grid + signs */
-    GGUF_TYPE_IQ1_M      = 29,  /* 1-bit, multi-block scale (see TODO on
-                                 * GGUF_TYPE_Q8_K above: that internal marker
-                                 * currently occupies this id) */
+    GGUF_TYPE_IQ1_M      = 29,  /* 1-bit, multi-block (8) scale; 56-byte block.
+                                 * Was unusable until the internal activation tags
+                                 * moved to PICOLM_ACT_* (>= 400). */
 } gguf_type_t;
 
 /* One past the highest type ID, for table sizing */
@@ -869,6 +882,7 @@ static inline act_fmt_t qtype_act_format(gguf_type_t qtype) {
     case GGUF_TYPE_Q1_0:
     case GGUF_TYPE_IQ4_NL:
     case GGUF_TYPE_IQ4_NL_R4:
+    case GGUF_TYPE_MXFP4:
     case GGUF_TYPE_Q4_0_4_4:
     case GGUF_TYPE_Q4_0_4_8:
     case GGUF_TYPE_Q4_0_8_8:
@@ -1252,6 +1266,41 @@ typedef char __compiletime_assert_iq4_nl_size[(sizeof(block_iq4_nl) == sizeof(bl
 /* IQ4_NL dequantization lookup table (16 entries, int8) */
 /* Derived from llama.cpp ggml-common.h GGML_TABLE_BEGIN(int8_t, kvalues_iq4nl, 16) */
 extern const int8_t kvalues_iq4nl[16];
+
+/* MXFP4 block (GGUF type 39): 32 weights.
+ * Layout (mainline ggml-common.h block_mxfp4, ik_llama.cpp identical):
+ *   e:        E8M0 scale exponent (uint8). Scale = 2^(e-128) = e8m0_to_fp32_half(e)
+ *   qs[16]:   nibble bytes; low nibble = value j, high nibble = value j+16
+ * Values are E2M1 (FP4) doubled: kvalues_mxfp4[nibble] (0..12 and 0..-12).
+ * Dequant: val = d * kvalues_mxfp4[nibble] where d = e8m0_to_fp32_half(e).
+ * Note the scale is a byte exponent, NOT an FP16 field like Q4_0/IQ4_NL. */
+#pragma pack(push, 1)
+typedef struct PICOLM_PACKED_ATTR {
+    uint8_t e;           /* E8M0 scale */
+    uint8_t qs[16];      /* E2M1 nibbles: low = j, high = j+16 */
+} block_mxfp4;           /* 17 bytes */
+#pragma pack(pop)
+#if !defined(_MSC_VER)
+typedef char __compiletime_assert_mxfp4_size[(sizeof(block_mxfp4) == 17) ? 1 : -1] __attribute__((unused));
+#endif
+
+/* E2M1 FP4 values, doubled (matches llama.cpp kvalues_fp4 / kvalues_mxfp4) */
+extern const int8_t kvalues_mxfp4[16];
+
+/* Decode an E8M0 byte scale: 2^(e-128), returned as *0.5 (matches the doubled
+ * kvalues_mxfp4 table). e=0 -> 2^-128, e=127 -> 0.5, e=255 -> NaN (clamped
+ * here to a large value to stay finite like llama.cpp's helper). */
+static inline float picolm_e8m0_to_fp32_half(uint8_t e) {
+    uint32_t bits;
+    if (e < 2) {
+        bits = 0x00200000u << e;   /* 2^-128 (e=0), 2^-127 (e=1) */
+    } else {
+        bits = (uint32_t)(e - 1) << 23;  /* 0.5 * 2^(e-127) = 2^(e-128) */
+    }
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
 
 /* IQ4_NL_R4 block (GGUF type 220): 4-row interleaved IQ4_NL.
  * Identical layout to block_q4_0x4 (72 bytes = 4*18), but dequant uses
@@ -1735,6 +1784,7 @@ void dequantize_row_q4_0_8_8_single(const block_q4_0x8 *x, float *dst, int n, in
  * declaration -- which silently truncates float results. */
 void dequantize_row_q5_0(const void *src, float *dst, int n);
 void dequantize_row_iq4_nl(const void *src, float *dst, int n);
+void dequantize_row_mxfp4(const void *src, float *dst, int n);
 void dequantize_row_f16(const void *src, float *dst, int n);
 void dequantize_row_f32(const void *src, float *dst, int n);
 
@@ -1785,6 +1835,13 @@ int sgemm_q4_k_r4_q8_k_avx2(int nrows, int ncols, int k,
                              float *out, size_t bs,
                              int ith, int nth);
 float vec_dot_f32_f32(const void *src, const float *x, int n);
+/* acc[i] += a * v[i] for i < n. The attention context accumulation. Same
+ * dispatch tiers as vec_dot_f32_f32 (AVX-512 / AVX / NEON / scalar). */
+void vec_axpy_f32(float *acc, const float *v, float a, int n);
+/* v[i] *= s, i.e. the final softmax normalisation of the context. */
+void vec_scale_f32(float *v, float s, int n);
+/* out[i] = a * v[i]  (out and v may not alias). */
+void vec_scale_copy_f32(float *out, const float *v, float a, int n);
 float vec_dot_q8_0_f32(const void *src, const float *x, int n);
 void vec_dot_q8_0_f32_batch4(const void *qx0, const void *qx1, const void *qx2, const void *qx3,
                               const float *w, int n,
@@ -1820,6 +1877,10 @@ float vec_dot_q4_1_q8_0(const void *src_q4, const void *src_q8, int n);
 float vec_dot_iq4_nl_q8_0(const void *src_iq4, const void *src_q8, int n);
 /* IQ4_NL * F32 dot product: fused dequant + dot (scalar fallback) */
 float vec_dot_iq4_nl_f32(const void *src_iq4, const float *x, int n);
+/* MXFP4 * Q8_0 dot product (AVX512/AVX2/AVX/NEON/scalar) */
+float vec_dot_mxfp4_q8_0(const void *src_mxfp4, const void *src_q8, int n);
+/* MXFP4 * F32 dot product: fused dequant + dot (scalar fallback) */
+float vec_dot_mxfp4_f32(const void *src_mxfp4, const float *x, int n);
 /* IQ4_XS dequantize: convert IQ4_XS bytes to float32 */
 void dequantize_row_iq4_xs(const void *src, float *dst, int n);
 /* IQ4_XS x Q8_K SIMD GEMV kernels (sgemm_iq4_xs.c) */
@@ -2112,6 +2173,11 @@ int sgemm_iq6_k_q8_k_best(int nrows, int ncols, int k, const void *vx, const voi
 /* IQ3_XXS x Q8_K table fn_gemm: decode-once R8 (VNNI/AVX2) for big shapes, else the
  * 1-row GEMV over this thread's rows. Always computes its whole share. */
 int sgemm_iq3_xxs_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
+int sgemm_iq2_xxs_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
+int sgemm_iq2_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
+int sgemm_iq2_xs_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
+int sgemm_iq1_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
+int sgemm_iq1_m_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq3_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq3_s_q8_k_r8t(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
 int sgemm_iq3_s_q8_k_r8v(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth);
@@ -2159,12 +2225,27 @@ void dequantize_row_iq2_xs(const void *src, float *dst, int n);
 void dequantize_row_iq1_s(const void *src, float *dst, int n);
 void dequantize_row_iq3_s(const void *src, float *dst, int n);
 void dequantize_row_iq2_s(const void *src, float *dst, int n);
+/* IQ1 grid delta (ggml's IQ1S_DELTA). Shared by quant.c's IQ1_S/IQ1_M
+ * dequantizers and by tests/check_iq1_m.c, so the constant lives here rather
+ * than being duplicated in the test. */
+#define PICOLM_IQ1S_DELTA 0.125f
+
 void dequantize_row_iq1_m(const void *src, float *dst, int n);
 float vec_dot_iq2_xxs_q8_k(const void *vx, const void *vy, int n);
+/* NC columns at once for one IQ2_XXS weight row: decode shared across columns,
+ * bit-identical to NC calls of vec_dot_iq2_xxs_q8_k(). ystride = byte stride
+ * between activation columns; res[c] gets column c's dot. */
+void vec_dot_iq2_xxs_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res);
 float vec_dot_iq2_xs_q8_k(const void *vx, const void *vy, int n);
 float vec_dot_iq1_s_q8_k(const void *vx, const void *vy, int n);
 float vec_dot_iq3_s_q8_k(const void *vx, const void *vy, int n);
 float vec_dot_iq2_s_q8_k(const void *vx, const void *vy, int n);
+/* NC columns at once for one IQ2_S weight row: decode shared across columns,
+ * bit-identical to NC calls of vec_dot_iq2_s_q8_k(). */
+void vec_dot_iq2_s_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res);
+void vec_dot_iq2_xs_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res);
+void vec_dot_iq1_s_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res);
+void vec_dot_iq1_m_q8_k_cols(const void *vx, const void *vy, size_t ystride, int nc, int n, float *res);
 float vec_dot_iq1_m_q8_k(const void *vx, const void *vy, int n);
 /* Scalar reference for each of the above: dequantize-then-dot, transcribed
  * from ggml-quants.c. Exposed so tests/check_iq_gemv.c can use it as the

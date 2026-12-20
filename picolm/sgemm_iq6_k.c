@@ -43,13 +43,15 @@ static inline int iq3_vdec_on(void) { return picolm_iq3xxs_vdec_enabled(); }
 #  if __GNUC__ >= 4 && __GNUC_MINOR__ >= 7
 #    include <immintrin.h>
 #  else
-#    include <xmmintrin.h>
-#    include <emmintrin.h>
-#    ifdef __SSSE3__
-#      include <tmmintrin.h>
-#    endif
-#    ifdef __SSE4_1__
-#      include <smmintrin.h>
+#    if defined(__SSE__) || defined(__SSE2__) || defined(__SSSE3__) || defined(__SSE4_1__) || defined(__AVX__)
+#      include <xmmintrin.h>
+#      include <emmintrin.h>
+#      ifdef __SSSE3__
+#        include <tmmintrin.h>
+#      endif
+#      ifdef __SSE4_1__
+#        include <smmintrin.h>
+#      endif
 #    endif
 #  endif
 #endif
@@ -1971,6 +1973,141 @@ int sgemm_iq3_xxs_q8_k_best(int nrows, int ncols, int k, const void *vx, const v
                    vec_dot_iq3_xxs_q8_k, sizeof(block_iq3_xxs), nrows, ncols, k, vx, vy, out, bs, ith, nth,
                    vec_dot_iq3_xxs_q8_k_cols);
 }
+/* IQ2_XXS table fn_gemm.
+ *
+ * There is no decode-once R8 engine for IQ2_XXS (it would need its own repack),
+ * so this goes straight to the fused multi-column dot added for the MoE prefill
+ * case: the per-block grid/sign/scale decode is hoisted out of the column loop
+ * and shared across up to 8 activation columns, bit-identical to looping
+ * vec_dot_iq2_xxs_q8_k over the columns. The gate below mirrors the IQ3_XXS one
+ * (per-column fused wins below 32 columns; there is no R8 alternative, so it is
+ * always at least as fast as the old threaded_worker per-row GEMV). */
+static int sgemm_iq2_xxs_q8_k_r8_noop(int nrows, int ncols, int k, const void *vx, const void *vy,
+                                      float *out, size_t bs, int ith, int nth) {
+    (void)nrows;(void)ncols;(void)k;(void)vx;(void)vy;(void)out;(void)bs;(void)ith;(void)nth;
+    return 0;
+}
+int sgemm_iq2_xxs_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth) {
+    static int en = -1;
+    if (en < 0) { const char *e = getenv("PICOLM_IQ2XXS_GEMM"); en = !(e && e[0] == '0'); }
+    if (en) {
+        int r = kq_best("sgemm_iq2_xxs_q8_k", sgemm_iq2_xxs_q8_k_r8_noop, sgemm_iq2_xxs_q8_k_r8_noop,
+                        vec_dot_iq2_xxs_q8_k, sizeof(block_iq2_xxs), nrows, ncols, k, vx, vy, out, bs, ith, nth,
+                        vec_dot_iq2_xxs_q8_k_cols);
+        if (r) return r;
+    }
+    /* fallback: per-column dot over this thread's row share (exact GEMV) */
+    const int nb = k / QK_K, gpt = (nrows + nth - 1) / nth;
+    const int r0 = ith * gpt, r1 = (ith + 1) * gpt < nrows ? (ith + 1) * gpt : nrows;
+    for (int i = r0; i < r1; ++i)
+        for (int c = 0; c < ncols; ++c)
+            out[(size_t)c * bs + i] = vec_dot_iq2_xxs_q8_k((const char *)vx + (size_t)i * nb * sizeof(block_iq2_xxs),
+                                                            (const char *)vy + (size_t)c * nb * sizeof(block_q8_K), k);
+    return 1;
+}
+/* IQ2_S table fn_gemm: like IQ2_XXS there is no decode-once R8 engine, so use the
+ * fused multi-column dot (decode shared across up to 8 activation columns,
+ * bit-identical to looping vec_dot_iq2_s_q8_k). Gives the MoE expert prefill a
+ * batched path so each expert's weights are streamed once per token block. */
+static int sgemm_iq2_s_q8_k_r8_noop(int nrows, int ncols, int k, const void *vx, const void *vy,
+                                    float *out, size_t bs, int ith, int nth) {
+    (void)nrows;(void)ncols;(void)k;(void)vx;(void)vy;(void)out;(void)bs;(void)ith;(void)nth;
+    return 0;
+}
+/* IQ2_XS had no multi-column dot, hence no fn_gemm, hence every IQ2_XS expert
+ * in a MoE prefill fell back to the row-parallel GEMV (threaded_worker): one
+ * full weight decode per (row, token). Same shape as the IQ2_S/IQ1_S wrappers
+ * -- kq_best tries the decode-once R8 engine, then the multi-column dot. */
+int sgemm_iq2_xs_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth) {
+    return kq_best("sgemm_iq2_xs_q8_k", sgemm_iq2_s_q8_k_r8_noop, sgemm_iq2_s_q8_k_r8_noop,
+                   vec_dot_iq2_xs_q8_k, sizeof(block_iq2_xs), nrows, ncols, k, vx, vy, out, bs, ith, nth,
+#if defined(__AVX2__)
+                   vec_dot_iq2_xs_q8_k_cols);
+#else
+                   NULL);
+#endif
+}
+int sgemm_iq2_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth) {
+    static int en = -1;
+    if (en < 0) { const char *e = getenv("PICOLM_IQ2S_GEMM"); en = !(e && e[0] == '0'); }
+    if (en) {
+        int r = kq_best("sgemm_iq2_s_q8_k", sgemm_iq2_s_q8_k_r8_noop, sgemm_iq2_s_q8_k_r8_noop,
+                        vec_dot_iq2_s_q8_k, sizeof(block_iq2_s), nrows, ncols, k, vx, vy, out, bs, ith, nth,
+                        vec_dot_iq2_s_q8_k_cols);
+        if (r) return r;
+    }
+    const int nb = k / QK_K, gpt = (nrows + nth - 1) / nth;
+    const int r0 = ith * gpt, r1 = (ith + 1) * gpt < nrows ? (ith + 1) * gpt : nrows;
+    for (int i = r0; i < r1; ++i)
+        for (int c = 0; c < ncols; ++c)
+            out[(size_t)c * bs + i] = vec_dot_iq2_s_q8_k((const char *)vx + (size_t)i * nb * sizeof(block_iq2_s),
+                                                          (const char *)vy + (size_t)c * nb * sizeof(block_q8_K), k);
+    return 1;
+}
+/* ================================================================
+ * IQ1_S / IQ1_M table fn_gemm.
+ *
+ * Neither type has a decode-once R8 engine, so without this the MoE expert
+ * prefill fell back to matmul_batch's threaded_worker per-row GEMV: one full
+ * grid gather + scale unpack per (row, token). These use the fused
+ * multi-column dot (vec_dot_iq1*_q8_k_cols), which decodes each weight block
+ * once and dots it against up to 4 activation columns, and is bit-identical to
+ * looping the single-column kernel.
+ *
+ * The gate mirrors IQ2_XXS/IQ2_S. PICOLM_IQ1M_GEMM=0 / PICOLM_IQ1S_GEMM=0
+ * disable it, for A/B timing against the per-row GEMV path.
+ * ================================================================ */
+static int sgemm_iq1_r8_noop(int nrows, int ncols, int k, const void *vx, const void *vy,
+                             float *out, size_t bs, int ith, int nth) {
+    (void)nrows;(void)ncols;(void)k;(void)vx;(void)vy;(void)out;(void)bs;(void)ith;(void)nth;
+    return 0;
+}
+int sgemm_iq1_m_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth) {
+    static int en = -1;
+    if (en < 0) { const char *e = getenv("PICOLM_IQ1M_GEMM"); en = !(e && e[0] == '0'); }
+    if (en) {
+        int r = kq_best("sgemm_iq1_m_q8_k", sgemm_iq1_r8_noop, sgemm_iq1_r8_noop,
+                        vec_dot_iq1_m_q8_k, sizeof(block_iq1_m), nrows, ncols, k, vx, vy, out, bs, ith, nth,
+#if defined(__AVX2__)
+                        vec_dot_iq1_m_q8_k_cols);
+#else
+                        /* The AVX2-only *_cols kernels are not compiled in a
+                         * scalar build, and an undefined function name here is
+                         * a LINK error, not a fallback. NULL makes kq_best()
+                         * decline the table path, which is exactly right. */
+                        NULL);
+#endif
+        if (r) return r;
+    }
+    const int nb = k / QK_K, gpt = (nrows + nth - 1) / nth;
+    const int r0 = ith * gpt, r1 = (ith + 1) * gpt < nrows ? (ith + 1) * gpt : nrows;
+    for (int i = r0; i < r1; ++i)
+        for (int c = 0; c < ncols; ++c)
+            out[(size_t)c * bs + i] = vec_dot_iq1_m_q8_k((const char *)vx + (size_t)i * nb * sizeof(block_iq1_m),
+                                                          (const char *)vy + (size_t)c * nb * sizeof(block_q8_K), k);
+    return 1;
+}
+int sgemm_iq1_s_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth) {
+    static int en = -1;
+    if (en < 0) { const char *e = getenv("PICOLM_IQ1S_GEMM"); en = !(e && e[0] == '0'); }
+    if (en) {
+        int r = kq_best("sgemm_iq1_s_q8_k", sgemm_iq1_r8_noop, sgemm_iq1_r8_noop,
+                        vec_dot_iq1_s_q8_k, sizeof(block_iq1_s), nrows, ncols, k, vx, vy, out, bs, ith, nth,
+#if defined(__AVX2__)
+                        vec_dot_iq1_s_q8_k_cols);
+#else
+                        NULL);
+#endif
+        if (r) return r;
+    }
+    const int nb = k / QK_K, gpt = (nrows + nth - 1) / nth;
+    const int r0 = ith * gpt, r1 = (ith + 1) * gpt < nrows ? (ith + 1) * gpt : nrows;
+    for (int i = r0; i < r1; ++i)
+        for (int c = 0; c < ncols; ++c)
+            out[(size_t)c * bs + i] = vec_dot_iq1_s_q8_k((const char *)vx + (size_t)i * nb * sizeof(block_iq1_s),
+                                                          (const char *)vy + (size_t)c * nb * sizeof(block_q8_K), k);
+    return 1;
+}
 int sgemm_q6_k_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy, float *out, size_t bs, int ith, int nth) {
     return kq_best("sgemm_q6_k_q8_k", sgemm_q6_k_q8_k_r8v, sgemm_q6_k_q8_k_r8t, vec_dot_q6_K_q8_K, sizeof(block_q6_K), nrows, ncols, k, vx, vy, out, bs, ith, nth, NULL);
 }
@@ -2048,6 +2185,7 @@ static int sgemm_q8fam_table(int nrows, int ncols, int k, const void *vx, const 
         case GGUF_TYPE_Q4_0:  dot = vec_dot_q4_0_q8_0; break;
         case GGUF_TYPE_Q5_0:  dot = vec_dot_q5_0_q8_0; break;
         case GGUF_TYPE_IQ4_NL: dot = vec_dot_iq4_nl_q8_0; break;
+        case GGUF_TYPE_MXFP4:  dot = vec_dot_mxfp4_q8_0; break;
         default: return 0;
         }
         if (!dot || w_row == 0) return 0;
@@ -2089,6 +2227,14 @@ int sgemm_q5_0_q8_0_table(int nrows, int ncols, int k, const void *vx, const voi
 int sgemm_iq4_nl_q8_0_table(int nrows, int ncols, int k, const void *vx, const void *vy,
                             float *out, size_t bs, int ith, int nth) {
     return sgemm_q8fam_table(nrows, ncols, k, vx, vy, out, bs, GGUF_TYPE_IQ4_NL, ith, nth);
+}
+/* MXFP4 (GGUF type 39): same Q8_0-activation family as Q4_0/IQ4_NL. The GEMM
+ * lives in picolm_sgemm_d (AVX2 QGEMM tiles with an E8M0 delta loader); on a
+ * build without it (scalar/AVX1) picolm_sgemm_d returns 0 and fn_gemm falls
+ * back to the per-column vec_dot_mxfp4_q8_0 loop below. */
+int sgemm_mxfp4_q8_0_table(int nrows, int ncols, int k, const void *vx, const void *vy,
+                           float *out, size_t bs, int ith, int nth) {
+    return sgemm_q8fam_table(nrows, ncols, k, vx, vy, out, bs, GGUF_TYPE_MXFP4, ith, nth);
 }
 
 /* Q4_K_R4 table fn_gemm: decode-once R8 (VNNI / AVX2) for big shapes, else the original 1x4 kernel. */

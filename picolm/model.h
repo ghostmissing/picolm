@@ -81,6 +81,14 @@ typedef struct {
     int is_granite;     /* 1 if model architecture is granite (IBM Granite 4.x) */
     int is_mistral3;    /* 1 if model architecture is mistral3 (Mistral/Ministral 3) */
     int is_gemma4;      /* 1 if model architecture is gemma4 (own load/forward path, model_gemma4.c) */
+    int is_ergo;        /* 1 if model architecture is ergo (Amazon Ergo) */
+    int is_deepseek41;  /* 1 if model architecture is deepseek41 (DeepSeek V4.1) */
+    /* general.architecture exactly as spelled in the GGUF ("" if unknown).
+     * Only used for reporting: --list-kv already shows it, and the qprobe
+     * dumps must name the same arch as the llama.cpp reference or the
+     * comparator refuses to diff them ("qwen35" vs "qwen35moe" was enough
+     * to block every non-Qwen4 qprobe run). */
+    char arch_name[32];
     /* Model-specified scaling factors (Granite 4.x stores these explicitly).
      * 0.0 / 1.0f = default (no scaling). Applied in model_forward_range(). */
     float attn_score_scale; /* attention-logit scale; 0 = 1/sqrt(head_dim) */
@@ -196,6 +204,8 @@ typedef struct {
      * everywhere except the first n_dense_lead layers. Layer kind is derived
      * from the head_count_kv array: 0 = KDA, 1 = MLA. */
     int glm5_hc;                /* hyper-connection stream count (4) */
+    int glm5_hc_start;          /* hyper_connection.start (first mHC layer) */
+    int glm5_hc_end;            /* hyper_connection.end (first post-mHC layer) */
     int glm5_sinkhorn_iters;    /* Sinkhorn iterations (20) */
     float glm5_hc_eps;          /* Sinkhorn epsilon (1e-6) */
     int glm5_q_lora;            /* q_lora_rank (1536) */
@@ -235,6 +245,95 @@ typedef struct {
     int mhc_loop_shift;         /* start2 - first (24); layers [start2, start2+shift) alias [first, start2) */
     int mhc_recurrent_len;      /* entries parsed from attention.recurrent_layers */
     int full_attention_interval; /* fallback GDN/attention period (4) */
+    /* ---- Amazon Ergo ----
+     * 64-layer MoE with fused QKV, Q/K RMSNorm, ReLU^2 activation,
+     * ERGO_MIX gated residuals, shared+routed experts. */
+    int ergo_global_period;     /* every Nth layer uses global attention (4) */
+    float ergo_expert_scale;    /* expert_weights_scale from GGUF (2.82843) */
+    /* 1 = llama.cpp-converted Ergo GGUF (conversion/ergo.py, PR #33485).
+     * That converter PRE-BAKES the ds4 ERGO_MIX sigmoid gate into the weights:
+     *   post_attention_norm/weight = norm * sigmoid(w)     (the branch gate)
+     *   attn_resid_scale/weight    = sqrt(1+sigmoid(w)) * exp(-0.5*softplus(w))
+     * so the residual mix is the plain `post_norm(branch) + residual*scale`, not
+     * the runtime sigmoid ERGO_MIX the antirez/ds4 GGUF stores (raw gate in
+     * attn_residual/ffn_residual + plain norm in post_attn_norm/post_ffn_norm).
+     * Detected from the llama.cpp-only metadata keys (ergo.expert_weights_norm
+     * or ergo.expert_gating_func); ds4 GGUFs omit both. */
+    int ergo_prebaked_gates;
+
+    /* ---- Qwen4 (GGUF arch "qwen4exp"; llama.cpp src/models/qwen4exp.cpp) ----
+     * Qwen3.5-style GDN/attention hybrid with hyper-connections instead of
+     * layer norms, QSA sparse attention, and one PLE n-gram hash layer. */
+    int is_qwen4;
+    int q4_hc;                  /* hyper_connection.count (>1) */
+    int q4_hc_lr;               /* hyper_connection.low_rank */
+    int q4_idx_nh;              /* attention.indexer.head_count */
+    int q4_idx_dim;             /* attention.indexer.key_length */
+    int q4_idx_topk;            /* attention.indexer.top_k (token budget) */
+    int q4_kpool;               /* QSA pool size (0 = no QSA anywhere) */
+    uint32_t q4_ratio[MAX_LAYERS]; /* attention.compress_ratios per layer */
+    int q4_n_ratio;             /* entries parsed */
+    int tok_ignore_merges;      /* tokenizer.ggml.pre == "qwen4": a whole pretoken that is a vocab entry skips BPE merges */
+    float q4_moe_scale;         /* expert_weights_scale (0 = unset) */
+    /* PLE n-gram hash embedding (single layer) */
+    int q4_ple_layer;           /* layer index, -1 = none */
+    int q4_ple_ngram, q4_ple_per, q4_ple_kconv;
+    int q4_ple_eos, q4_ple_img;
+    int q4_ple_nheads, q4_ple_hdim;
+    uint64_t q4_ple_mult[8];
+    uint64_t q4_ple_off[64];
+    uint64_t q4_ple_vocab[64];
+    int q4_ple_n_mult, q4_ple_n_off, q4_ple_n_vocab;
+    /* ---- DeepSeek V4.1-Flash (GGUF arch "deepseek41") ----
+     * Plain MQA KV (no MLA), low-rank Q projection, per-head q-norm,
+     * sliding-window 128, compressed KV (CSA ratio 2 / HCA ratio 1),
+     * lightning indexer, engram/PLE, mHC 4-stream with single-pass lag,
+     * MoE on every layer (sqrt-softplus gating, clamp 10, ungated shexp). */
+    int   dsv41_q_lora;               /* q_lora_rank (1280) */
+    int   dsv41_o_groups;             /* attention.output_group_count (8) */
+    int   dsv41_o_lora;              /* output_lora_rank (1024) */
+    int   dsv41_n_swa;               /* attention.sliding_window (128) */
+    float dsv41_compress_rope_base;  /* compress_rope_freq_base (160000) */
+    /* Per-layer compress_ratios: 0=raw, 2=CSA, 1=HCA */
+    int   dsv41_compress_ratios[MAX_LAYERS];
+    int   dsv41_n_compress;          /* entries parsed */
+    /* Derived source arrays (populated at load from *_source_layers KVs) */
+    int   dsv41_kv_src[MAX_LAYERS];  /* -1 = none, else layer index */
+    int   dsv41_topk_src[MAX_LAYERS];/* -1 = none, else layer index */
+    int   dsv41_n_kv_src;            /* len(kv_source_layers) */
+    int   dsv41_n_idx_src;           /* len(indexer.source_layers) */
+    /* Indexer config */
+    int   dsv41_idx_nh;              /* attention.indexer.head_count (32) */
+    int   dsv41_idx_dim;             /* attention.indexer.key_length (128) */
+    int   dsv41_idx_topk;            /* attention.indexer.top_k (512) */
+    /* Candidate two-level selection (Phase 2, config gate now) */
+    int   dsv41_cand_src;            /* -1 = off, else layer index */
+    int   dsv41_cand_topk_blocks;    /* 2048 */
+    int   dsv41_cand_block_size;     /* 8 */
+    /* mHC (reuses glm5_hc* math but different schedule) */
+    int   dsv41_hc;                  /* hyper_connection.count (4) */
+    int   dsv41_hc_iters;            /* sinkhorn_iterations (20) */
+    float dsv41_hc_eps;              /* hyper_connection.epsilon (1e-6) */
+    /* MoE gating + clamp */
+    float dsv41_clamp_exp[MAX_LAYERS];   /* swiglu_clamp_exp per layer (10.0) */
+    float dsv41_clamp_shexp[MAX_LAYERS]; /* swiglu_clamp_shexp per layer (10.0) */
+    int   dsv41_n_clamp;             /* entries parsed */
+    /* Engram / PLE */
+    int   dsv41_ple_layers[8];       /* ple.layers (up to 8) */
+    int   dsv41_n_ple_layers;        /* entries parsed */
+    int   dsv41_ple_ngram;           /* ple.ngram_size (4) */
+    int   dsv41_ple_heads;           /* ple.heads_per_ngram (8) */
+    int   dsv41_ple_hdim;            /* embedding_length_per_layer_input (256) */
+    uint64_t *dsv41_ple_mult;        /* [n_ple_layers][ngram] (heap) */
+    uint32_t *dsv41_ple_off;         /* [n_ple_layers][(ngram-1)*heads] (heap) */
+    uint32_t *dsv41_ple_prime;       /* same size as off (heap) */
+    uint32_t *dsv41_engram_token_map;/* token_map (heap, vocab_size entries) */
+    int    dsv41_engram_pad_id;      /* engram.pad_token_id */
+    int    dsv41_engram_vocab_size;  /* engram.vocab_size */
+    int    dsv41_engram_comp_size;   /* engram.compressed_vocab_size */
+    /* Rope for compressed KV (separate from the main rope) */
+    int    dsv41_nope;              /* key_length - rope.dimension_count (512-64=448) */
+    int    dsv41_rope;              /* rope.dimension_count (64) */
 } model_config_t;
 
 /* ---- GPU-resident weight handles (compiled in only with PICOLM_GPU) ---- */
@@ -315,6 +414,15 @@ typedef struct {
      * n_gpu_layers covers everything. */
     int gpu_kv_layers;
     uint8_t moe_pinned[MAX_LAYERS];       /* routed experts of layer l page-locked in host RAM */
+    /* Weight streaming (-ngl < n_layers): layers [n_gpu_layers, n_layers) are not
+     * resident; during GPU prefill their tensors are copied into stream_slots
+     * rotating slots just before each layer runs (see backend_gpu.h). Decode
+     * still runs those layers on the CPU. When set, the device KV cache covers
+     * EVERY attention layer (gpu_kv_layers == model-wide attention count) so
+     * streamed layers have a device cache to attend over; the host cache stays
+     * the decode-time truth for them. */
+    int stream_active;
+    int stream_slots;
 } gpu_weights_t;
 #endif /* PICOLM_GPU */
 
@@ -342,7 +450,7 @@ typedef struct {
     const void *attn_q_bias;
     const void *attn_k_bias;
     const void *attn_v_bias;
-    /* MoE router expert bias (selection only, glm4moe): F32 [n_expert] */
+    /* MoE router expert bias (selection only; glm4moe, ergo): F32 [n_expert] */
     const void *exp_probs_b;
     /* GPT-2 LayerNorm biases (F32) */
     const void *attn_norm_bias; /* GPT-2: [n_embd] F32 */
@@ -372,6 +480,13 @@ typedef struct {
     const void *ssm_a;          /* SSM: [dt_rank] F32 */
     const void *ssm_alpha;      /* SSM: [n_embd, dt_rank] F32/Q8_0 */
     const void *ssm_beta;       /* SSM: [n_embd, dt_rank] F32/Q8_0 */
+    /* SenseNova-Loop v2 fused tensors (split at load time).
+     * attn_qkv_gate: [n_embd, conv_dim + value_dim] -> attn_qkv + attn_gate_ssm
+     * ssm_beta_alpha: [n_embd, 2*dt_rank] -> ssm_beta + ssm_alpha */
+    const void *attn_qkv_gate;  /* fused QKV+gate (new GGUF) */
+    const void *ssm_beta_alpha; /* fused beta+alpha (new GGUF) */
+    gguf_type_t type_attn_qkv_gate;
+    gguf_type_t type_ssm_beta_alpha;
     gguf_type_t type_ssm_alpha;
     gguf_type_t type_ssm_beta;
     const void *ssm_conv1d;     /* SSM: [d_conv, conv_dim] F32 */
@@ -436,6 +551,17 @@ typedef struct {
     const void *mhc_attn_b;     /* blk.N.mhc_attn.bias   [8] F32 */
     const void *mhc_ffn_w;      /* blk.N.mhc_ffn.weight  [2*n_embd, 8] F32 */
     const void *mhc_ffn_b;      /* blk.N.mhc_ffn.bias    [8] F32 */
+    /* ---- Amazon Ergo ---- */
+    const void *attn_residual;      /* [n_embd] F32 - per-dim residual gate */
+    const void *ffn_input_norm;     /* [n_embd] F32 - Ergo: ffn_norm, otherwise alias of post_attn_norm */
+    const void *post_ffn_norm;      /* [n_embd] F32 */
+    const void *ffn_residual;       /* [n_embd] F32 */
+    const void *ffn_exp_norm;       /* [n_embd, n_expert] F32 */
+    const void *ffn_shexp_norm;     /* [n_embd] F32 */
+    gguf_type_t type_attn_residual;
+    gguf_type_t type_ffn_input_norm;
+    gguf_type_t type_post_ffn_norm;
+    gguf_type_t type_ffn_residual;
 } layer_weights_t;
 
 /* ---- GLM-5.3-Flash (glm5next) per-layer weights ----
@@ -509,6 +635,59 @@ typedef struct {
     /* GLM-5 reuses the generic attn_q/k/v, attn_output, ffn_* and ssm_*
      * slots of layer_weights_t (same tensor names), so no duplicates here. */
 } glm5_layer_weights_t;
+
+/* ---- DeepSeek V4.1-Flash per-layer extension weights ----
+ * Separate from layer_weights_t to avoid bloating every arch.
+ * Raw GGUF pointers; small F32 tensors are pre-dequantised at load. */
+typedef struct {
+    /* Attention */
+    const void *attn_kv;           /* [D, head_dim=512] plain MQA KV proj */
+    gguf_type_t type_attn_kv;
+    const void *attn_kv_a_norm;    /* [head_dim] F32 */
+    const void *attn_q_a;          /* [D, q_lora_rank] */
+    gguf_type_t type_attn_q_a;
+    const void *attn_q_a_norm;     /* [q_lora_rank] F32 */
+    const void *attn_q_b;          /* [q_lora_rank, n_heads*head_dim] */
+    gguf_type_t type_attn_q_b;
+    const void *attn_sinks;        /* [n_heads] F32 */
+    const void *attn_output_a;     /* [n_heads*head_dim, o_lora*o_groups] or 3D */
+    gguf_type_t type_attn_output_a;
+    const void *attn_output_b;     /* [o_lora*o_groups, D] */
+    gguf_type_t type_attn_output_b;
+    /* mHC hyper-connections */
+    const void *hc_attn_fn;        /* [D*hc, (2+hc)*hc] */
+    gguf_type_t type_hc_attn_fn;
+    const void *hc_attn_base;      /* [(2+hc)*hc] F32 */
+    const void *hc_attn_scale;     /* [3] F32 */
+    const void *hc_ffn_fn;
+    gguf_type_t type_hc_ffn_fn;
+    const void *hc_ffn_base;
+    const void *hc_ffn_scale;
+    /* Compressor (only on kv-source layers with ratio != 0) */
+    const void *attn_compressor_kv;     /* [D, head_dim] */
+    gguf_type_t type_attn_compressor_kv;
+    const void *attn_compressor_gate;   /* [D, head_dim] (NULL if ratio==1) */
+    gguf_type_t type_attn_compressor_gate;
+    const void *attn_compressor_norm;   /* [head_dim] F32 */
+    /* Indexer (on index-source layers) */
+    const void *idx_attn_k;        /* [head_dim, idx_dim] */
+    gguf_type_t type_idx_attn_k;
+    const void *idx_k_norm;        /* [idx_dim] F32 */
+    const void *idx_attn_q_b;      /* [q_lora, nh*idx_dim] */
+    gguf_type_t type_idx_attn_q_b;
+    const void *idx_proj;          /* [D, nh] */
+    gguf_type_t type_idx_proj;
+    /* Engram (on engram layers only) */
+    const void *engram_kv;         /* [hc*D + D, ple_hdim * ple_heads * (ngram-1)] */
+    gguf_type_t type_engram_kv;
+    const void *engram_gate;       /* [D, hc] F32 */
+    /* MoE router bias */
+    const void *exp_probs_b;       /* [n_expert] F32 */
+    const void *exp_probs_b_vl;    /* [n_expert] F32 (vision, optional) */
+    /* Reuses generic layer_weights_t for: attn_norm, ffn_norm, ffn_gate_inp,
+     * exp_probs_b.bias, ffn_{gate,up}_exps, ffn_{gate,up}_shexp,
+     * ffn_down_exps, ffn_down_shexp (same tensor names as GLM-5/MoE models) */
+} dsv41_layer_weights_t;
 
 /* GLM-5 global weights (NextN/MTP block lives in layers[n_layers-1]) */
 
@@ -647,6 +826,80 @@ typedef struct {
     float  kq_scale;             /* mscale^2 / sqrt(key_length) */
 } ds2_state_t;
 
+/* ---- Qwen4 per-layer extension weights (NULL array when not qwen4) ---- */
+typedef struct {
+    /* hyper-connection mixers. The down and inject tensors are row-split views of the
+     * merged [HD, lr+hc] "down_inject" tensor when that is what the file has. */
+    const void *hc_attn_norm;  gguf_type_t type_hc_attn_norm;   /* [hc][D] */
+    const void *hc_attn_up;    gguf_type_t type_hc_attn_up;     /* [lr -> HD] */
+    const void *hc_attn_down;  gguf_type_t type_hc_attn_down;   /* [HD -> lr] */
+    const void *hc_attn_inject;gguf_type_t type_hc_attn_inject; /* [HD -> hc] */
+    const void *hc_attn_down_inject; gguf_type_t type_hc_attn_down_inject;
+    const void *hc_ffn_norm;   gguf_type_t type_hc_ffn_norm;
+    const void *hc_ffn_up;     gguf_type_t type_hc_ffn_up;
+    const void *hc_ffn_down;   gguf_type_t type_hc_ffn_down;
+    const void *hc_ffn_inject; gguf_type_t type_hc_ffn_inject;
+    const void *hc_ffn_down_inject; gguf_type_t type_hc_ffn_down_inject;
+    /* QSA indexer */
+    const void *idx_q_proj;    gguf_type_t type_idx_q_proj;     /* [D -> nh*dim] */
+    const void *idx_k_proj;    gguf_type_t type_idx_k_proj;     /* [D -> dim] */
+    const void *idx_q_norm;    gguf_type_t type_idx_q_norm;     /* [dim] */
+    const void *idx_k_norm;    gguf_type_t type_idx_k_norm;     /* [dim] */
+    /* PLE (only on c->q4_ple_layer) */
+    const void *ple_key;       gguf_type_t type_ple_key;        /* [D -> HD] */
+    const void *ple_value;     gguf_type_t type_ple_value;      /* [D -> D] */
+    const void *ple_norm_key;  gguf_type_t type_ple_norm_key;
+    const void *ple_norm_query;gguf_type_t type_ple_norm_query;
+    const void *ple_norm_conv; gguf_type_t type_ple_norm_conv;
+    const void *ple_conv1d;    gguf_type_t type_ple_conv1d;     /* [K][HD] */
+} qwen4_layer_weights_t;
+
+typedef struct {
+    const void *hc_head_norm;  gguf_type_t type_hc_head_norm;
+    const void *hc_head_down;  gguf_type_t type_hc_head_down;
+    const void *hc_head_up;    gguf_type_t type_hc_head_up;
+    const void *ple_table;     gguf_type_t type_ple_table;      /* mmap, never copied */
+    uint64_t    ple_table_rows;
+    float       ple_scale;     /* per_layer_token_embd.scale, 1.0 if absent */
+} qwen4_global_weights_t;
+
+/* ---- Qwen4 runtime state (allocated lazily by qwen4_state_ensure) ---- */
+typedef struct {
+    int    ready;
+    int    skip_logits;  /* set by the per-token prefill loop: skip the LM head */
+    /* decode scratch */
+    float *res;       /* [hc][D] wide residual */
+    float *xn, *g;    /* [HD] */
+    float *lo;        /* [lr + hc] */
+    float *mixed;     /* [D] */
+    float *blk;       /* [D] block output */
+    float *inj;       /* [hc] */
+    float *qfull, *gate, *kk, *vv, *aout; /* attention scratch */
+    float *ffn_a, *ffn_b;  /* dense FFN scratch [n_ffn] */
+    /* dequantised small weights, one malloc each (NULL when absent) */
+    float **w_attn_norm, **w_ffn_norm;  /* [n_layers] -> [hc*D] */
+    float  *w_head_norm;                /* [hc*D] */
+    float **w_idx_qn, **w_idx_kn;       /* [n_layers] -> [idx_dim] */
+    float  *w_ple_nk, *w_ple_nq, *w_ple_nc, *w_ple_conv;
+    /* QSA: raw index keys [n_layers][max_seq][idx_dim], pooled keys
+     * [n_layers][n_pool_max][idx_dim] (only QSA layers get storage) */
+    float **idx_raw, **idx_pool;
+    int    n_pool_max;
+    float *idx_q;     /* [nh*dim] */
+    float *idx_kt;    /* [dim] */
+    float *idx_score; /* [n_pool_max] */
+    int   *idx_order; /* [n_pool_max] */
+    int   *sel_cells; /* [top_k + kpool] */
+    float *att_sc;    /* [top_k + kpool] scores for sparse attention */
+    float *kdeq;      /* [head_dim] */
+    /* PLE */
+    int32_t *tok_log; /* [max_seq] token id per position (positional) */
+    float   *ple_emb, *ple_key_v, *ple_val_v, *ple_nrm, *ple_hist;
+    int      ple_hist_cols;  /* (K-1)*ngram */
+    int      ple_hist_valid; /* columns written so far, capped at ple_hist_cols */
+    uint8_t *ple_scratch;    /* dequant row scratch */
+} qwen4_state_t;
+
 typedef struct {
     const void *token_embd;
     gguf_type_t type_token_embd;
@@ -671,6 +924,15 @@ typedef struct {
     /* GLM-5 per-layer weights, parallel to layers[] (NULL when not glm5) */
     glm5_layer_weights_t *glm5;   /* [MAX_LAYERS] */
     glm5_global_weights_t glm5g;
+    /* Qwen4 per-layer / global extension weights (NULL / zero when not qwen4) */
+    qwen4_layer_weights_t *q4;    /* [MAX_LAYERS] */
+    qwen4_global_weights_t q4g;
+    /* DeepSeek V4.1 per-layer / global extension weights (NULL when not dsv41) */
+    dsv41_layer_weights_t *dsv41; /* [MAX_LAYERS] */
+    /* Global: per_layer_token_embd is mmap-only, never copied (393 GB for real model) */
+    const void *dsv41_per_layer_token_embd;  /* [ple_hdim * ple_heads * (ngram-1), huge] */
+    gguf_type_t type_dsv41_per_layer_token_embd;
+    float dsv41_per_layer_embd_scale;        /* per_layer_token_embd.scale */
 } model_weights_t;
 
 /* KV cache quantization type */
@@ -747,6 +1009,9 @@ typedef struct {
     float *mhc_str_b;                  /* [n_embd] second mHC stream */
     float *mhc_packed;                 /* [2*n_embd + 8] router output scratch */
     int mhc_sublayer_only;             /* SenseNova mHC: ssm_forward stops after the SSM out-proj; caller merges + FFNs */
+    int ssm_no_input_norm;             /* Qwen4: input already normalised by the HC mixer; skip attn_norm */
+    int ssm_gate_sigmoid;              /* Qwen4: gated-norm uses sigmoid(z) instead of silu(z) */
+    int ssm_skip_residual;             /* Qwen4: caller handles residual (HC combine); skip steps 10-11 */
     float *ssm_norm_w[MAX_LAYERS];     /* [head_v_dim] F32 */
     float *ssm_dt_w[MAX_LAYERS];       /* [dt_rank] F32 */
     float *ssm_a_w[MAX_LAYERS];        /* [dt_rank] F32 */
@@ -879,9 +1144,53 @@ typedef struct {
     glm5_state_t glm5;
     /* DeepSeek V3 MLA latent cache + scratch */
     ds2_state_t ds2;
+    /* Qwen4 (hyper-connections / QSA / PLE) */
+    qwen4_state_t q4;
+    /* DeepSeek V4.1-Flash runtime state */
+    float *dsv41_x;          /* [S][D] HC streams */
+    float *dsv41_cur;        /* [D] */
+    float *dsv41_ffn_out;    /* [D] */
+    float *dsv41_attn_out;   /* [D] */
+    float *dsv41_scratch;    /* HC mix + attn + MoE scratch */
+    float *dsv41_kv_raw;     /* [nlayers][n_swa][head_dim] raw KV cache */
+
+    /* Compressed KV (V4.1). One shared CSA store (ratio 2) plus one HCA store
+     * (ratio 1); a layer reads whichever its compress_ratio selects, through
+     * dsv41_kv_src[] (compressed rows live in the SOURCE layer's store).
+     * Row layout per compressed position: [kv head_dim | index-K idx_dim].
+     * The index-K tail is only present on layers that own an indexer
+     * (dsv41_idx_src[il] == il), otherwise row_wide == head_dim. */
+    float *dsv41_comp_csa;   /* [n_layers][csa_cap][row_wide] */
+    float *dsv41_comp_hca;   /* [n_layers][hca_cap][row_wide] */
+    int    dsv41_csa_cap;    /* compressed rows per layer for ratio-2 layers */
+    int    dsv41_hca_cap;    /* ... for ratio-1 layers */
+    int    dsv41_comp_rows;  /* rows emitted so far (shared by all layers) */
+
+    /* Compressor state: a ring of `ratio` (or 2*ratio for ratio==4) rows of
+     * `width` floats each, per layer that owns its own KV (dsv41_kv_src[il]==il). */
+    float *dsv41_comp_state_kv;    /* [n_layers][state_rows][width] */
+    float *dsv41_comp_state_score; /* [n_layers][state_rows][width] */
+    int    dsv41_state_rows;       /* 2*ratio for ratio==4 (V4), ratio otherwise */
+    int    dsv41_state_width;      /* coff*head_dim, coff = 2 for ratio 4 else 1 */
+
+    /* Engram needs the last (ngram-1) tokens of the sequence, including
+     * across prefill chunks, so keep a small ring of them. */
+    int   *dsv41_hist;             /* [DSV41_HIST_LEN] token ids by position% */
+    float *dsv41_eng_scratch;      /* see dsv41_engram_floats() */
+
+    /* Batched-prefill arena (see dsv41_pf_arena_t in model_deepseek41.c). Kept
+     * separate from dsv41_scratch so that neither layout has to describe the
+     * other; both are sized by their own single-source-of-truth function. */
+    float *dsv41_pf;               /* [dsv41_pf_floats(c, nt)] */
+    int    dsv41_pf_nt;            /* tokens the arena was carved for */
 } run_state_t;
 
 /* ---- Split GGUF mmap entries ---- */
+
+/* Engram token-history ring. Only (ple.ngram_size - 1) entries are ever read
+ * (< 8 in practice); the ring is generous so a long prompt cannot wrap it in
+ * a way that matters. */
+#define DSV41_HIST_LEN 64
 
 #define MAX_SPLIT_FILES 64
 
@@ -940,6 +1249,11 @@ typedef struct {
     /* Pre-tokenizer type: 0=U+2581 (default), 1=U+0100 (smollm), 2=literal space, 3=qwen35 */
     int         tok_space_marker;
     int         tok_unknown_model; /* non-zero if tokenizer.ggml.model is unsupported (e.g. gpt2) */
+    int         tok_is_llama_spm;  /* 1 if tokenizer.ggml.model == "llama" (SentencePiece/SPM).
+                                    * Forces the old tokenizer.c SPM path even for architectures
+                                    * that otherwise default to the native GPT-2 BPE tokenizer
+                                    * (e.g. llama.cpp-converted Ergo GGUFs ship an "llama" SPM
+                                    * vocab; the antirez/ds4 Ergo ships a "bpe" vocab). */
     /* GGUF tokenizer flags */
     int         tok_add_bos;          /* tokenizer.ggml.add_bos_token (default: 1) */
     int         tok_add_bos_set;      /* 1 if the GGUF explicitly set add_bos_token */
@@ -1049,6 +1363,14 @@ float *model_forward(model_t *m, int token, int pos);
 float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
                            int do_embed, int do_output);
 
+#ifdef PICOLM_GPU
+/* Upload one layer's quantized matmul tensors into *gl (model_core.c). With a
+ * stream slot bound (picolm_gpu_stream_begin) this yields non-owning slot views
+ * instead of resident copies. *attempted/*uploaded are accumulated (may be NULL). */
+void model_gpu_upload_layer(model_t *m, int l, gpu_layer_weights_t *gl, int device,
+                            int *attempted, int *uploaded);
+#endif
+
 /* Batched-prefill equivalent of model_forward_range. Runs layers [l_lo, l_hi)
  * for n_tokens; do_embed==0 takes the residual from x_in ([n_tokens][stride])
  * and do_output==0 returns the per-token residuals in x_out instead of logits.
@@ -1077,6 +1399,19 @@ float *model_forward_gpu(model_t *m, int token, int pos);
 float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, int start_pos, volatile int *interrupt);
 void picolm_ssm_state_sync_to_device(model_t *m, int device);
 void picolm_ssm_state_sync_to_host(model_t *m, int device);
+
+/* ---- Qwen4 (qwen4exp) ---- */
+float *model_forward_qwen4(model_t *m, int token, int pos);
+int    qwen4_validate_config(const model_config_t *c, char *err, size_t errlen);
+void   qwen4_state_free(model_t *m);
+/* Positional token log used by PLE hashing (rewind-safe). Call after loading a
+ * KV cache that carries tokens so predecessors of the next token are known. */
+void   qwen4_set_token_log(model_t *m, const int *tokens, int n);
+/* PLE conv history: extra recurrent state beyond the GDN state. */
+size_t qwen4_extra_state_size(const model_t *m);
+size_t qwen4_extra_state_save(const model_t *m, uint8_t *buf, size_t buf_size);
+size_t qwen4_extra_state_restore(model_t *m, const uint8_t *buf, size_t buf_size);
+void   qwen4_extra_state_reset(model_t *m);
 
 /* Free all resources. */
 void model_free(model_t *m);

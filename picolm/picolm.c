@@ -7,6 +7,8 @@
 #include "gbnf.h"
 #include "qwen_tokenize.h"
 #include "picolm_server.h"
+#include "model_internal.h"
+#include "tools/q4probe/qprobe.h"
 #ifdef PICOLM_VIZ
 #include "viz.h"
 #endif
@@ -284,6 +286,16 @@ static const char *tmpl_spark_suffix =
     "<|end of sentence|>\n"
     "<|start of sentence|><|Bot|></think>";
 
+/* Ergo chat template (from Jinja, no system instruction):
+ *
+ *     User<ctrl0><PROMPT><ctrl100>
+ *     Assistant<ctrl0><ctrl1><ctrl2>
+ *
+ * The <ctrlN> tokens are special tokens in the Ergo vocab.
+ */
+static const char *tmpl_ergo_prefix = "User<ctrl0>";
+static const char *tmpl_ergo_suffix = "<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>";
+
 /* Apply model-appropriate chat template to a prompt string.
  * Returns a newly malloc'd string on success, NULL on failure. */
 static char *apply_chat_template(const char *model_path, const model_t *model, const char *raw_prompt) {
@@ -304,10 +316,16 @@ static char *apply_chat_template(const char *model_path, const model_t *model, c
     }
     lower[blen] = '\0';
 
-    if (model && model->config.is_glm5) {
+    if (model && model->config.is_ergo) {
+        prefix = tmpl_ergo_prefix;
+        suffix = tmpl_ergo_suffix;
+    } else if (model && model->config.is_glm5) {
         prefix = tmpl_glm_prefix;
         suffix = tmpl_glm_suffix;
     } else if (model && model->config.is_deepseek2) {
+        prefix = tmpl_deepseek_prefix;
+        suffix = tmpl_deepseek_suffix;
+    } else if (model && model->config.is_deepseek41) {
         prefix = tmpl_deepseek_prefix;
         suffix = tmpl_deepseek_suffix;
     } else if (model && model->config.is_spark25) {
@@ -323,6 +341,9 @@ static char *apply_chat_template(const char *model_path, const model_t *model, c
         prefix = tmpl_chatml_prefix;
         suffix = tmpl_chatml_suffix;
     } else if (strstr(lower, "smollm") && strstr(lower, "instruct")) {
+        prefix = tmpl_chatml_prefix;
+        suffix = tmpl_chatml_suffix_nothink;
+    } else if (model && model->config.is_sensenova_loop) {
         prefix = tmpl_chatml_prefix;
         suffix = tmpl_chatml_suffix_nothink;
     } else {
@@ -1035,6 +1056,11 @@ static void benchmark_context_scaling(const char *model_path, const char *base_p
             logits = model_forward_prefill(&model, new_prompt, n_base, start_pos, NULL);
         }
 
+        if (!logits) {
+            fprintf(stderr, "FATAL: prefill returned NULL, cannot generate\n");
+            return;
+        }
+
         double t_prefill = get_time_ms();
 #ifdef PICOLM_CUDA
         if (ctx_at_step > 800) { cudaProfilerStop(); }
@@ -1081,6 +1107,9 @@ static void benchmark_context_scaling(const char *model_path, const char *base_p
     free(prompt_tokens);
     if (use_qwen_tok) free(base_tokens);
     else free(base_tokens);
+    {   /* dump the DeepSeek V4.1 decode phase profile, if enabled */
+        dsv41_dec_prof_dump();
+    }
 }
 
 #ifdef PICOLM_GPU
@@ -1617,6 +1646,10 @@ int main(int argc, char **argv) {
     const char *model_path = NULL;
     char *prompt_buf = NULL;   /* malloc'd buffer for -p prompt (may be modified by unescape) */
     const char *prompt = NULL;
+    /* Byte length of `prompt`. Negative means "not known; use strlen".
+     * A prompt read from --prompt-file may contain NUL bytes (tool output in a
+     * dumped agent session), so its length is NOT strlen(prompt). */
+    int prompt_len = -1;
     char *raw_tokens_spec = NULL; /* --tokens: comma/space-separated raw IDs */
     int prompt_flag_f = 0;     /* -pf: apply chat template */
     int    max_tokens = 256;
@@ -1741,6 +1774,7 @@ int main(int argc, char **argv) {
             buf[len] = '\0';
             prompt_buf = buf;
             prompt = prompt_buf;
+            prompt_len = (int)len;   /* NOT strlen(): the file may contain NULs */
         } else if (strcmp(argv[i], "-pf") == 0 && i + 1 < argc) {
             prompt_flag_f = 1;
 #ifdef PICOLM_DOS
@@ -2188,7 +2222,7 @@ int main(int argc, char **argv) {
     }
 
     /* Load model */
-    fprintf(stderr, "PicoLM v1.0-rc3 \"Yura Kana\"\n");
+    fprintf(stderr, "PicoLM v1.0-rc4 \"Yura Kana\"\n");
 #ifdef PICOLM_DOS
     {
         /* DOS: print DPMI memory diagnostic */
@@ -2574,14 +2608,20 @@ int main(int argc, char **argv) {
                                 kv_end += file_layers;
                                 int attn_layers = 0;
                                 for (int l = 0; l < file_layers; l++) if (layer_map[l]) attn_layers++;
-                                size_t ps_k = kv_type_k == 0 ? (size_t)file_n_kv_heads * file_head_dim * sizeof(uint16_t)
-                                               : kv_type_k == 1 ? ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_q8_0)
-                                               : kv_type_k == 2 ? ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_q4_0)
-                                               : (size_t)file_n_kv_heads * file_head_dim * sizeof(float);
-                                size_t ps_v = kv_type_v == 0 ? (size_t)file_n_kv_heads * file_head_dim * sizeof(uint16_t)
-                                               : kv_type_v == 1 ? ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_q8_0)
-                                               : kv_type_v == 2 ? ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_q4_0)
-                                               : (size_t)file_n_kv_heads * file_head_dim * sizeof(float);
+                                size_t ps_k;
+                                if (kv_type_k == 0) ps_k = (size_t)file_n_kv_heads * file_head_dim * sizeof(uint16_t);
+                                else if (kv_type_k == 1) ps_k = ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_q8_0);
+                                else if (kv_type_k == 2) ps_k = ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_q4_0);
+                                else if (kv_type_k == 3) ps_k = ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_tq3);
+                                else if (kv_type_k == 4) ps_k = ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_tq4);
+                                else ps_k = (size_t)file_n_kv_heads * file_head_dim * sizeof(float);
+                                size_t ps_v;
+                                if (kv_type_v == 0) ps_v = (size_t)file_n_kv_heads * file_head_dim * sizeof(uint16_t);
+                                else if (kv_type_v == 1) ps_v = ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_q8_0);
+                                else if (kv_type_v == 2) ps_v = ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_q4_0);
+                                else if (kv_type_v == 3) ps_v = ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_tq3);
+                                else if (kv_type_v == 4) ps_v = ((size_t)file_n_kv_heads * file_head_dim / 32) * sizeof(block_tq4);
+                                else ps_v = (size_t)file_n_kv_heads * file_head_dim * sizeof(float);
                                 kv_end += (off_t)attn_layers * file_n_pos * (off_t)(ps_k + ps_v);
                             }
                             if (ver >= 4 && ssm_sz > 0) kv_end += (off_t)ssm_sz;
@@ -2638,6 +2678,7 @@ int main(int argc, char **argv) {
             if (prompt_buf) free(prompt_buf);
             prompt_buf = templated;
             prompt = prompt_buf;
+            prompt_len = (int)strlen(templated);   /* template output is NUL-free */
         } else {
             fprintf(stderr, "WARN: failed to apply chat template, using raw prompt\n");
         }
@@ -2671,12 +2712,18 @@ int main(int argc, char **argv) {
         /* Granite: don't add BOS either (llama.cpp b12300 raw path emits
            the text as-is; no add_bos_token key in the GGUF) */
         if (model.tok_add_bos && tokenizer.bos_id != 11 && !model.config.is_gpt2
-            && !model.config.is_granite && !model.config.is_deepseek2) {
-            n_prompt = qwen_tokenize_encode(&qwen_enc, prompt, prompt_tokens + 1, max_prompt_tokens - 1);
+            && !model.config.is_granite && !model.config.is_deepseek2
+            && !model.config.is_ergo) {
+            int qlen = prompt_len >= 0 ? prompt_len : (int)strlen(prompt);
+            n_prompt = qwen_tokenize_encode_n(&qwen_enc, prompt, qlen, prompt_tokens + 1, max_prompt_tokens - 1);
             prompt_tokens[0] = (int)tokenizer.bos_id;
             n_prompt++;
         } else {
-            n_prompt = qwen_tokenize_encode(&qwen_enc, prompt, prompt_tokens, max_prompt_tokens);
+            /* Use the KNOWN length when the prompt came from a file: it may hold
+             * embedded NUL bytes, and strlen() would silently cut the prompt
+             * there, dropping the trailing assistant turn. */
+            int qlen = prompt_len >= 0 ? prompt_len : (int)strlen(prompt);
+            n_prompt = qwen_tokenize_encode_n(&qwen_enc, prompt, qlen, prompt_tokens, max_prompt_tokens);
         }
     } else {
         n_prompt = tokenizer_encode(&tokenizer, prompt, prompt_tokens, max_prompt_tokens, model.tok_add_bos);
@@ -2707,6 +2754,15 @@ int main(int argc, char **argv) {
     for (int i = 0; i < n_prompt; i++) fprintf(stderr, " %d", prompt_tokens[i]);
     fprintf(stderr, "\n");
     fflush(stderr);
+
+    /* qprobe: hand the prompt ids to the dumper. This is what lets the
+     * "-1 means the last prompt token" default resolve IN THIS PROCESS: the
+     * reference implementation always reports its last prompt token, and a
+     * separate subprocess guessing the position for us produced diffs of
+     * pos-0 against pos-N. Also emits @meta tokens so the comparator can
+     * refuse dumps whose tokenization differs. */
+    qprobe_prompt_tokens(prompt_tokens, n_prompt);
+    qprobe_set_last_pos(n_prompt - 1);
 
     /* Exit here for tokenization benchmarking */
     if (getenv("PICOLM_EXIT_AFTER_TOKENIZE")) {
@@ -3249,6 +3305,15 @@ int main(int argc, char **argv) {
         if (!logits) {
             logits = model_forward_prefill(&model, prefill_tokens, n_new, start_pos, NULL);
         }
+        if (!logits) {
+            fprintf(stderr, "FATAL: prefill returned NULL, cannot generate\n");
+            free(prompt_tokens); free(gen_buf); free(prompt_buf); free(stdin_prompt);
+            if (use_qwen_tok) qwen_tokenize_free(&qwen_enc);
+            else tokenizer_free(&tokenizer);
+            model_free(&model);
+            tensor_threadpool_free();
+            return 1;
+        }
         pos = start_pos + n_new - 1;  /* = n_prompt - 1 */
         /* Sync SSM state from host to device after CPU prefill only.
          * After GPU prefill, the device already has correct state and
@@ -3390,7 +3455,7 @@ int main(int argc, char **argv) {
         total_gen++;
 
         /* Generation checkpoint: every checkpoint_interval_gen tokens */
-        if (checkpoint_max > 0 && model_has_recurrent_state(&model) && cli_checkpoint_snapshot_size > 0
+        if (checkpoint_max > 0 && checkpoint_interval_gen > 0 && model_has_recurrent_state(&model) && cli_checkpoint_snapshot_size > 0
             && total_gen % checkpoint_interval_gen == 0) {
             cli_checkpoint_save(&model, checkpoint_max, start_pos + n_prompt + total_gen);
         }
@@ -3492,7 +3557,18 @@ int main(int argc, char **argv) {
         } else
 #endif
         {
+            /* PICOLM_TOKPROF: per-token wall time for the CPU path. This exists
+             * because "generation tok/s" is an average over the whole loop, and
+             * the loop also does sampling, grammar and checkpoint work -- a slow
+             * *forward pass* and a slow *surround* look identical from the
+             * average alone. */
+            static int tokprof_cpu = -1;
+            if (tokprof_cpu < 0) tokprof_cpu = getenv("PICOLM_TOKPROF") ? 1 : 0;
+            double _tk1 = tokprof_cpu ? get_time_ms() : 0.0;
             logits = model_forward(&model, token, pos + 1);
+            if (tokprof_cpu)
+                fprintf(stderr, "[TOK] pos=%d %6.2f ms\n", pos + 1,
+                        get_time_ms() - _tk1);
         }
     }
 
@@ -3617,6 +3693,9 @@ int main(int argc, char **argv) {
             total_gen, gen_time,
             gen_time > 0 ? (double)total_gen / gen_time : 0);
     fprintf(stderr, "Total: %.2fs\n", total_time);
+    /* DeepSeek V4.1 per-token phase table (PICOLM_DSV41_PROF=1). No-op for
+     * every other architecture and when the env var is unset. */
+    dsv41_dec_prof_dump();
     gen_buf[gen_buf_len] = '\0';
     fprintf(stderr, "OUTPUT: %s\n", gen_buf);
     free(gen_buf);

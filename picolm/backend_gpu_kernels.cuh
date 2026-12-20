@@ -156,6 +156,23 @@ int picolm_kquant_gemv_w_launch_g(int which, gpuStream_t stream, float *y,
                                   const int8_t *xq, const float *xd, const void *weights,
                                   int I, int O, int row_bytes, int G);
 
+/* Unified IQ GEMV against Q8_K activations (decode, S=1): one templated
+ * kernel, per-type group dequant. which is the GGUF type id: 139 IQ4_K,
+ * 23 IQ4_XS, 18 IQ3_XXS, 138 IQ3_K, 137 IQ2_K, 21 IQ3_S, 17 IQ2_XS,
+ * 22 IQ2_S, 16 IQ2_XXS, 19 IQ1_S. Returns 0 for any other value.
+ * IQ4_NL (20) is NOT here: its activations are Q8_0, not Q8_K. */
+int picolm_iq_gemv_launch(int which, gpuStream_t stream, float *y,
+                          const int8_t *xq, const float *xd, const void *weights,
+                          int I, int O, int row_bytes);
+
+/* IQ4_NL GEMV (decode, S=1): the one IQ type with Q8_0 activations
+ * (qtype_act_format() == ACT_FMT_Q8_0), so it cannot share the unified
+ * Q8_K-activation kernel above. xq/xd are the picolm_quantize_q8_0
+ * scratch buffers (32-value blocks). Returns 0 if the shape does not fit. */
+int picolm_iq4nl_gemv_launch(gpuStream_t stream, float *y,
+                             const int8_t *xq, const float *xd, const void *weights,
+                             int I, int O, int row_bytes);
+
 /* Number of sequence positions per tile in the tiled Q8_0 matmul.
  * Shared memory usage (row_bytes, up to ~15KB for a 14336-wide FFN row)
  * doesn't depend on this constant -- positions are handled in an inner
@@ -338,7 +355,9 @@ int picolm_gpu_attention_decode_warp_launch(dim3 grid, gpuStream_t stream,
     const uint16_t *kv_k, const uint16_t *kv_v, int layer_ordinal, int pos,
     int n_heads, int n_kv_heads, int head_dim, int max_seq_len,
     size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes,
-    int n_splits, int chunk_size, int n_swa, int kv_type);
+    int n_splits, int chunk_size, int n_swa, int kv_type,
+    int t_lo, int t_hi, int n_splits_total, int split_off,
+    size_t kv_pos_stride_v_bytes, int kv_type_v);
 
 /* Partial state layout (flat float buffer, sized by the host wrapper):
  *   partial_max: [n_heads][n_splits]
@@ -346,7 +365,7 @@ int picolm_gpu_attention_decode_warp_launch(dim3 grid, gpuStream_t stream,
  *   partial_acc: [n_heads][n_splits][head_dim]
  * index(kv_h, split, g) = (kv_h * n_splits + split) * kv_mul + g */
 
-__global__ void picolm_gpu_attention_decode_split_kernel( float *partial_max, float *partial_sum, float *partial_acc, const float *q_dev, const uint16_t *kv_k, const uint16_t *kv_v, int layer_ordinal, int pos, int n_heads, int n_kv_heads, int head_dim, int max_seq_len, size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int n_splits, int chunk_size, int n_swa, int kv_type);
+__global__ void picolm_gpu_attention_decode_split_kernel( float *partial_max, float *partial_sum, float *partial_acc, const float *q_dev, const uint16_t *kv_k, const uint16_t *kv_v, int layer_ordinal, int pos, int n_heads, int n_kv_heads, int head_dim, int max_seq_len, size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int n_splits, int chunk_size, int n_swa, int kv_type, int t_lo, int t_hi, int n_splits_total, int split_off, size_t kv_pos_stride_v_bytes, int kv_type_v);
 
 /* Merges n_splits partial states per KV head via the standard online-
  * softmax merge rule, writes final normalized output. Grid = n_kv_heads. */
@@ -432,6 +451,14 @@ int picolm_gpu_attention_prefill_fa3_launch(
         int head_dim, int max_seq_len,
         size_t k_pos_stride, size_t k_head_stride, size_t v_pos_stride, size_t v_head_stride,
         int n_swa, int kt, int vt);
+/* Span variant for KV streaming (see the definition in backend_gpu_kernels.cu). span_lo < 0 == the call above. */
+int picolm_gpu_attention_prefill_fa3_launch_ex(
+        gpuStream_t stream, float *out, const float *q, const void *kv_k, const void *kv_v,
+        int layer_ordinal, int start_pos, int n_tokens, int n_heads, int n_kv_heads,
+        int head_dim, int max_seq_len,
+        size_t k_pos_stride, size_t k_head_stride, size_t v_pos_stride, size_t v_head_stride,
+        int n_swa, int kt, int vt,
+        int span_lo, int span_hi, float *wstate, int wflags);
 
 /* Prefill GEMM Y[s][o] = sum_k X[s][k] * W[o][k] for quantised weights, fp16 tensor cores with fp32
  * accumulation (kernel + design notes in backend_gpu_gemm_f16.cuh). fmt: 5 = Q5_K, 6 = Q6_K,

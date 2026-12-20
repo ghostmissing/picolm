@@ -452,6 +452,20 @@ int picolm_gpu_kv_store_dev_batched_strided(int is_k, int layer_ordinal, int sta
                                              const float *src_dev, int n_kv_heads, int head_dim,
                                              int max_seq_len, int device, int src_stride);
 
+#ifdef PICOLM_CUDA
+/* KV streaming (backend_kv_stream.h): resident prefix + tail in VRAM, the rest streamed from the page-locked host
+ * mirror [ord][max_seq][row]. Returns 0 = unsupported (keep the normal KV path), 1 = active, 2 = everything fits
+ * in `budget` (use the normal allocation). */
+/* Page-locked zeroed host memory (KV mirror). Free with picolm_gpu_host_free. reg_bytes == 0 in
+ * picolm_gpu_kv_stream_alloc means "already page-locked". */
+void *picolm_gpu_host_alloc(size_t bytes, int device);
+void picolm_gpu_host_free(void *p);
+/* After ALL other GPU buffers exist: grow the resident prefix into the VRAM that is still free (minus margin_bytes). */
+int picolm_gpu_kv_stream_grow(int device, size_t margin_bytes);
+int picolm_gpu_kv_stream_alloc(size_t budget, int n_ord, size_t row_k, size_t row_v, int max_seq, int ubatch,
+                               void *host_k, void *host_v, void *reg_base, size_t reg_bytes, int device);
+#endif
+
 /* Bring the host KV mirror up to date for positions [0, pos_to), copying only what the backend
  * knows the mirror lacks (it owns a watermark that every device KV write lowers). Same host layout
  * as picolm_gpu_kv_flush_to_cpu. pos_to is clamped to max_seq. Returns 1 if the mirror is current
@@ -544,7 +558,8 @@ int picolm_gpu_attention_prefill_f32kv(float *xb_out_dev, const float *q_dev,
                                         int n_heads, int n_kv_heads, int head_dim,
                                         int device, int n_swa);
 
-/* Free GPU KV cache allocations. */
+/* Zero the GPU KV cache contents. The buffers stay allocated (CUDA/HIP and Vulkan
+ * agree on this); picolm_gpu_kv_free() releases them. */
 void picolm_gpu_kv_cache_clear(int device);
 void picolm_gpu_kv_free(void);
 
@@ -810,6 +825,49 @@ void picolm_gpu_tensor_free(picolm_gpu_tensor_t *tensor);
 
 /* Get tensor size in bytes (device memory). */
 size_t picolm_gpu_tensor_bytes(const picolm_gpu_tensor_t *tensor);
+
+/* ---------------------------------------------------------------------------
+ * Weight STREAMING (non-resident layers during prefill)
+ *
+ * With -ngl N < n_layers the weights of layers [N, n_layers) are not in VRAM.
+ * To still run their prefill on the GPU, a layer's tensors are copied into a
+ * small pool of "slots" just before the layer executes, the layer runs
+ * against non-owning views of those slots, and the slot is then recycled.
+ *
+ * The type-specific logic (repacking, padding, layout) is NOT duplicated:
+ * while a slot is bound, picolm_gpu_tensor_upload() -- the very call used at
+ * load time -- places the tensor in the slot and returns a view. The caller
+ * simply re-runs its normal per-layer upload code into a scratch
+ * gpu_layer_weights_t.
+ *
+ *   picolm_gpu_stream_begin(slot)   bind slot; retire its previous views.
+ *                                   May block until the GPU is done with the
+ *                                   slot's previous contents.
+ *   picolm_gpu_tensor_upload(...)*  now yields views into the slot.
+ *   picolm_gpu_stream_end(slot)     unbind; returns 1 iff every upload fit.
+ *   picolm_gpu_stream_wait(slot)    order compute after the slot's copies.
+ *   <layer compute using the views>
+ *   picolm_gpu_stream_release(slot) compute using the slot has been issued;
+ *                                   the slot may be refilled once it retires.
+ *
+ * Views are INVALID after the next stream_begin() of the same slot and must
+ * never be passed to picolm_gpu_tensor_free(). Single inference thread only.
+ * Backends without streaming return 0 from stream_init(); callers must then
+ * keep the non-streamed (CPU tail) behaviour.
+ * ------------------------------------------------------------------------- */
+
+/* Bytes the device needs for one tensor of this type/shape INCLUDING any
+ * backend repacking and placement alignment padding; 0 if unsupported. Used
+ * to size slots: slot_bytes >= max over layers of sum(per-tensor bytes). */
+size_t picolm_gpu_tensor_device_bytes(gguf_type_t qtype, int I, int O);
+
+/* Create n_slots slots of slot_bytes each. 1 = ok, 0 = unsupported/failed. */
+int  picolm_gpu_stream_init(int n_slots, size_t slot_bytes, int device);
+void picolm_gpu_stream_shutdown(int device);
+int  picolm_gpu_stream_begin(int slot, int device);
+int  picolm_gpu_stream_end(int slot, int device);
+int  picolm_gpu_stream_wait(int slot, int device);
+void picolm_gpu_stream_release(int slot, int device);
 
 /* Get device ordinal for a tensor. */
 int picolm_gpu_tensor_device(const picolm_gpu_tensor_t *tensor);

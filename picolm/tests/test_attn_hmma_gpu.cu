@@ -84,7 +84,7 @@ int main(void) {
     cudaGetDeviceProperties(&prop, 0);
     if (!(prop.major == 7 && prop.minor == 0)) { printf("not a Volta GPU: skipped\n"); return 0; }
     int f = 0;
-    for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 64, 4, 2, 0, kvt);
+for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 64, 4, 2, 0, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 100, 4, 1, 0, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(37, 200, 8, 2, 0, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 300, 4, 4, 64, kvt);

@@ -742,6 +742,13 @@ static int bpe_piece(qwen_enc_t *enc, const char *s, int n, int *out, int cap) {
         ns++;
     }
 
+    /* ignore_merges (Qwen4): a pretoken that is itself a vocab entry is emitted
+     * as one token without running the merge loop. */
+    if (enc->ignore_merges && ns == n && n > 0 && w < (int)sizeof(buf)) {
+        int whole = tok_lookup(enc->vocab, enc->vocab_len, enc->tok_tab, enc->vocab_size, buf, w);
+        if (whole >= 0 && cap > 0) { out[0] = whole; return 1; }
+    }
+
     for (;;) {
         int best = -1, bi = -1;
         for (int i = 0; i + 1 < ns; i++) {
@@ -784,10 +791,13 @@ int qwen_tokenize_should_use(const model_t *m) {
      * (see qwen_enc_t.pretok_type / pretok_next vs pretok_next_tekken).
      * Llama SPM and other architectures should use the old tokenizer.
      * Safetensors Qwen models also use this tokenizer (from_safetensors path). */
+    /* A "llama"-model (SentencePiece) vocab must use the old SPM tokenizer, even
+     * if the architecture would otherwise default to the native BPE one. */
+    if (m->tok_is_llama_spm) return 0;
     return m->config.is_qwen || m->config.is_gpt2 || m->config.is_tekken ||
            m->config.is_gptneox || m->config.is_glm4_tok || m->config.is_spark25 ||
-           m->config.is_granite || m->config.is_deepseek2 ||
-           m->from_safetensors;
+           m->config.is_granite || m->config.is_deepseek2 || m->config.is_deepseek41 ||
+           m->config.is_ergo || m->from_safetensors;
 }
 
 /* Initialize the Qwen tokenizer from model data */
@@ -799,7 +809,10 @@ int qwen_tokenize_init(qwen_enc_t *enc, const model_t *m) {
                      : m->config.is_spark25 ? QWEN_PRETOK_SPARK25
                      : m->config.is_granite ? QWEN_PRETOK_GPT2
                      : m->config.is_deepseek2 ? QWEN_PRETOK_DEEPSEEK3
+                     : m->config.is_deepseek41 ? QWEN_PRETOK_DEEPSEEK3
+                     : m->config.is_ergo ? QWEN_PRETOK_ERGO
                      : QWEN_PRETOK_DEFAULT;
+    enc->ignore_merges = m->config.tok_ignore_merges;
     /* granite-docling (and all families): type-3+4 tokens are whole tokens
      * in EVERY mode -- verified against llama.cpp b12300, whose /tokenize
      * endpoint maps im_start/im_end and the think/tool tags to single IDs
@@ -940,10 +953,25 @@ void qwen_tokenize_free(qwen_enc_t *enc) {
 
 /* Encode text to token IDs. Returns number of tokens produced.
  * Type-3/4 special tokens are matched as whole tokens at any position
- * (longest match wins), mirroring llama.cpp's tokenizer. */
-int qwen_tokenize_encode(qwen_enc_t *enc, const char *text, int *out, int cap) {
-    int n = (int)strlen(text);
+ * (longest match wins), mirroring llama.cpp's tokenizer.
+ *
+ * text_len is EXPLICIT. It used to be strlen(text), which silently truncated
+ * the prompt at the first NUL byte. Agentic/tool sessions emit NULs (a dumped
+ * `suffix[16] = '\0'` line is enough), and truncating there dropped the rest of
+ * the text -- including the trailing </tool_response><|im_end|><|im_start|>
+ * assistant turn -- so the model was handed a context with no turn to answer.
+ * The symptom was not an error but a flat, low-confidence logits distribution
+ * and an immediate EOS after one or two junk tokens. */
+int qwen_tokenize_encode_n(qwen_enc_t *enc, const char *text, int text_len, int *out, int cap) {
+    int n = text_len;
     int pos = 0, m2 = 0;
+
+    /* A negative length means the caller derived it from something broken
+     * (e.g. an int overflow on a >2GB prompt). Never tokenize a prefix silently. */
+    if (n < 0) {
+        fprintf(stderr, "qwen_tokenize_encode_n: negative text_len=%d; refusing to encode\n", text_len);
+        return 0;
+    }
 
     while (pos < n && m2 < cap) {
         /* Longest special-token match at pos */
@@ -982,6 +1010,8 @@ int qwen_tokenize_encode(qwen_enc_t *enc, const char *text, int *out, int cap) {
                       ? pretok_next_deepseek3(text + q, end - q)
                       : (enc->pretok_type == QWEN_PRETOK_GPT2)
                       ? pretok_next_gpt2(text + q, end - q)
+                      : (enc->pretok_type == QWEN_PRETOK_ERGO)
+                      ? pretok_next(text + q, end - q)
                       : pretok_next(text + q, end - q);
             if (pl <= 0) pl = 1;
             m2 += bpe_piece(enc, text + q, pl, out + m2, cap - m2);
@@ -989,7 +1019,32 @@ int qwen_tokenize_encode(qwen_enc_t *enc, const char *text, int *out, int cap) {
         }
         pos = end;
     }
+
+    /* The loop above exits early when the output cap is reached, which silently
+     * returns a TOKEN PREFIX of the prompt instead of all of it. That is the
+     * same class of bug as strlen()-truncation at a NUL: the model is handed a
+     * shortened context and answers it without complaint. Callers size buffers
+     * from the text length (1 byte >= 1 token), so running out means a caller
+     * bug -- make it loud rather than producing a quietly wrong prompt. */
+    if (pos < n && m2 >= cap) {
+        fprintf(stderr,
+                "qwen_tokenize_encode_n: OUTPUT CAP TOO SMALL -- produced %d tokens for "
+                "%d bytes of text (cap=%d). Returned value is a TOKEN PREFIX of the input; "
+                "the prompt is INCOMPLETE. Size the buffer from the text length.\n",
+                m2, n, cap);
+    }
     return m2;
+}
+
+/* NUL-terminated convenience wrapper. Prefer qwen_tokenize_encode_n() for
+ * anything that can carry embedded NUL bytes (i.e. real prompt text).
+ *
+ * A NUL inside `text` cannot be detected here -- that is exactly the problem,
+ * which is why the _n() form exists. The one thing this wrapper CAN check is
+ * that text_len was not silently shortened: callers that hand us a buffer they
+ * measured themselves should use _n(). */
+int qwen_tokenize_encode(qwen_enc_t *enc, const char *text, int *out, int cap) {
+    return qwen_tokenize_encode_n(enc, text, (int)strlen(text), out, cap);
 }
 
 /* Decode one token ID to UTF-8 text. Returns bytes written.

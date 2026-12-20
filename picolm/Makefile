@@ -100,6 +100,8 @@ OPENMP_FLAGS = -fopenmp
 DARWIN_FLAGS =
 endif
 
+# tools/q4probe holds the logit/intermediate differencing harness.
+# Each source file that needs it includes "tools/q4probe/qprobe.h" explicitly.
 CFLAGS  ?= -O3 -g -std=c11 -D_GNU_SOURCE $(DARWIN_FLAGS) -Wall -Wextra -Wpedantic -fno-common $(OPENMP_FLAGS) -DPICOLM_SERVER
 LDFLAGS = -lm -lpthread $(OPENMP_FLAGS)
 
@@ -122,7 +124,7 @@ endif
 
 # Source files and corresponding .o files
 # model.c has been split into modular files
-MODEL_SRCS = model_core.c model_recurrent_state.c model_attention.c model_moe.c model_gemma3n.c model_gemma4.c model_glm5.c model_deepseek2.c model_sensenova.c model_ssm.c model_kv_cache.c model_gguf.c
+MODEL_SRCS = model_core.c model_recurrent_state.c model_dsv41_state.c model_attention.c model_moe.c model_gemma3n.c model_gemma4.c model_glm5.c model_deepseek2.c model_deepseek41.c model_sensenova.c model_qwen4.c qprobe_picolm.c model_ergo.c model_ssm.c model_kv_cache.c model_gguf.c
 SGEMM_SRCS = sgemm.c sgemm_q0_neon_fast.c sgemm_q2_k_r4_neon.c sgemm_iq4nl_neon_fast.c sgemm_k_q8k_neon_fast.c sgemm_q2_k_neon.c sgemm_k_q8k_neon.c sgemm_q4_0x8.c sgemm_q4i_0x8.c sgemm_q4_0_r8.c sgemm_q8_0_r8.c sgemm_q8_k_r8.c sgemm_q8_k_r8_neon.c sgemm_iq2_k.c sgemm_iq2_k_r4.c sgemm_iq3_k.c sgemm_iq3_k_r4.c sgemm_iq4_k.c sgemm_iq4_nl_r4.c sgemm_q4_k_r4.c sgemm_q6_k_r4.c sgemm_iq6_k.c sgemm_iq4_xs.c
 SRCS    = picolm.c $(MODEL_SRCS) steer.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) tokenizer.c qwen_tokenize.c sampler.c grammar.c gbnf.c cJSON.c server.c csafetensors.c json.c safetensors.c
 OBJS    = $(SRCS:.c=.o)
@@ -251,7 +253,7 @@ native:
 # Uses $(RM) (Make built-in, defaults to `rm -f`) for cross-platform safety.
 .PHONY: viz-clean-objs
 viz-clean-objs:
-	-$(RM) model.o picolm.o server.o model_core.o model_ssm.o model_attention.o model_gemma3n.o model_sensenova.o
+	-$(RM) model.o picolm.o server.o model_core.o model_ssm.o model_attention.o model_gemma3n.o model_sensenova.o model_qwen4.o model_deepseek41.o model_glm5.o model_deepseek2.o model_ergo.o model_moe.o qprobe_picolm.o
 
 viz: viz-clean-objs
 	$(MAKE) $(TARGET) CFLAGS="$(CFLAGS) $(NATIVE_MARCH) $(call simd_flags_for,$(NATIVE_MARCH)) $(call simd_defines_for,$(NATIVE_MARCH)) $(if $(filter 1,$(call _have_neon,$(NATIVE_MARCH))),-DPICOLM_NEON,) $(if $(filter 1,$(call _have_i8mm,$(NATIVE_MARCH))),-DPICOLM_I8MM,) -DPICOLM_VIZ=1 -DPICOLM_SERVER" OBJS="$(OBJS) viz.o"
@@ -307,7 +309,14 @@ model_gemma3n.o: model_gemma3n.c  model.h quant.h tensor.h model_internal.h
 model_gemma4.o: model_gemma4.c model_gemma4.h model.h quant.h tensor.h model_internal.h
 model_glm5.o: model_glm5.c  model.h quant.h tensor.h model_internal.h
 model_deepseek2.o: model_deepseek2.c  model.h quant.h tensor.h model_internal.h
+model_deepseek41.o: model_deepseek41.c  model.h quant.h tensor.h model_internal.h tools/q4probe/qprobe.h
+	$(CC) $(CFLAGS) -c -o model_deepseek41.o model_deepseek41.c
 model_sensenova.o: model_sensenova.c  model.h quant.h tensor.h model_internal.h
+model_qwen4.o: model_qwen4.c  model.h quant.h tensor.h model_internal.h tools/q4probe/qprobe.h
+	$(CC) $(CFLAGS) -c -o model_qwen4.o model_qwen4.c
+qprobe_picolm.o: tools/q4probe/qprobe_picolm.c tools/q4probe/qprobe.h
+	$(CC) $(CFLAGS) -c -o qprobe_picolm.o tools/q4probe/qprobe_picolm.c
+model_ergo.o: model_ergo.c  model.h quant.h tensor.h model_internal.h
 model_ssm.o:    model_ssm.c  model.h quant.h tensor.h model_internal.h
 model_kv_cache.o: model_kv_cache.c  model.h quant.h tensor.h model_internal.h
 tensor.o: tensor.c tensor.h quant.h model.h
@@ -367,13 +376,13 @@ iphoneos1:
 # --- OSF/1 Tru64 UNIX (DEC Alpha, GCC 3.3.6) ---
 # Scalar only. compat/ has portable snprintf + fmaf/atoll/roundf/memlk stubs.
 osf: compat/snprintf_portable.o compat/snprintf_osf1_supplement.o
-	$(MAKE) $(TARGET) CFLAGS="-O2 -g -std=c99 -D_DARWIN_C_SOURCE -D_GNU_SOURCE -Wall -mieee" LDFLAGS="-lm -lc_r -lpthread" OBJS="$(OBJS) compat/snprintf_portable.o compat/snprintf_osf1_supplement.o" OSF1_LINK=1
+	$(MAKE) $(TARGET) CFLAGS="-O2 -g -std=c99 -D_DARWIN_C_SOURCE -D_GNU_SOURCE -mieee" LDFLAGS="-lm -lc_r -lpthread" OBJS="$(OBJS) compat/snprintf_portable.o compat/snprintf_osf1_supplement.o" OSF1_LINK=1
 
 compat/snprintf_portable.o: compat/snprintf_portable_src.c compat/osf1_compat.h
-	$(CC) -O2 -g -std=c99 -D_DARWIN_C_SOURCE -D_GNU_SOURCE -Wall -DUSE_SNPRINTF -DHAVE_SNPRINTF -DPREFER_PORTABLE_SNPRINTF -c -o $@ $<
+	$(CC) -O2 -g -std=c99 -D_DARWIN_C_SOURCE -D_GNU_SOURCE -DUSE_SNPRINTF -DHAVE_SNPRINTF -DPREFER_PORTABLE_SNPRINTF -c -o $@ $<
 
 compat/snprintf_osf1_supplement.o: compat/snprintf_osf1_supplement.c compat/osf1_compat.h
-	$(CC) -O2 -g -std=c99 -D_DARWIN_C_SOURCE -D_GNU_SOURCE -Wall -c -o $@ $<
+	$(CC) -O2 -g -std=c99 -D_DARWIN_C_SOURCE -D_GNU_SOURCE -c -o $@ $<
 
 # --- Mac OS X 10.6 Snow Leopard (Core 2 Duo, GCC 4.2.1, SSE4.1) ---
 # GCC 4.2: no -march=native, no -std=c11, no -Wpedantic, no <immintrin.h>
@@ -423,9 +432,22 @@ test-glm5-ops: tests/test_glm5_ops
 tests/test_glm5_ops: tests/test_glm5_ops.c
 	$(CC) -std=c11 -O2 -g -D_GNU_SOURCE -Wall -Wextra -o $@ $< -lm
 
+# DSV4.1 recurrent-state checkpoint round-trip. Guards the class of bug where
+# an architecture with a compressor is treated as "plain KV, so positional, so
+# nothing to snapshot": after a server-side rollback the compressor ring then
+# still holds tokens that were discarded, and every later compressed row is
+# pooled against the future.
+.PHONY: check-dsv41-state
+check-dsv41-state: tests/test_dsv41_recurrent
+	./tests/test_dsv41_recurrent
+
+tests/test_dsv41_recurrent: tests/test_dsv41_recurrent.c model_dsv41_state.c model_internal.h model.h
+	$(CC) -std=c11 -O2 -g -D_GNU_SOURCE -Wall -Wextra -I. -o $@ \
+	    tests/test_dsv41_recurrent.c model_dsv41_state.c -lm
+
 .PHONY: asan
 asan:
-	$(MAKE) $(TARGET) CFLAGS="-fsanitize=address -g -O2 $(NATIVE_MARCH) $(call simd_defines_for,$(NATIVE_MARCH)) -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wpedantic -fopenmp" LDFLAGS="-lm -lpthread -fopenmp -fsanitize=address"
+	$(MAKE) $(TARGET) CFLAGS="-fsanitize=address -g -O2 $(NATIVE_MARCH) $(call simd_defines_for,$(NATIVE_MARCH)) -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wpedantic -fopenmp -Itools/q4probe -DPICOLM_SERVER" LDFLAGS="-lm -lpthread -fopenmp -fsanitize=address"
 
 # check-all under ASan+UBSan. The bug classes seen most often in this codebase
 # are out-of-bounds writes into scratch buffers carved from one malloc and
@@ -455,7 +477,7 @@ check-all-san:
 .PHONY: gpu-clean-objs
 gpu-clean-objs:
 	-$(RM) model.o tensor.o quant.o picolm.o
-	-$(RM) model_core.o model_attention.o model_moe.o model_gemma3n.o model_gemma4.o model_glm5.o model_deepseek2.o model_sensenova.o model_ssm.o model_kv_cache.o model_gguf.o
+	-$(RM) model_core.o model_attention.o model_moe.o model_gemma3n.o model_gemma4.o model_glm5.o model_deepseek2.o model_sensenova.o model_qwen4.o model_ssm.o model_kv_cache.o model_gguf.o
 
 # --- ROCm/HIP GPU backend ---
 
@@ -549,6 +571,26 @@ test-attn-hmma-gpu: tests/test_attn_hmma_gpu.cu backend_gpu_kernels-cuda.o
 # Randomised check of the GPU KV host-mirror watermark (backend_kv_watermark.h), the exact logic the
 # backend runs: prefill / decode / rewind / decode-replay / bulk upload / clear / overflow, host == device
 # after every sync. `./test_kv_watermark --old` runs the previous model-level logic and must FAIL.
+.PHONY: test-kv-stream
+# KV streaming planner/spans/fence schedule (backend_kv_stream.h), pure C, no GPU. `./test_kv_stream --mutate`
+# drops the ring-slot FREE fence and must be DETECTED (exit 1), proving the test sees the race it guards.
+test-kv-stream: tests/test_kv_stream.c backend_kv_stream.h
+	$(CC) -std=c99 -O2 -Wall -I. -o test_kv_stream tests/test_kv_stream.c
+
+.PHONY: check-kvs-wrappers
+# Static check that every kvs_active() branch in backend_gpu_host_misc.cu is in the right function and dispatches to
+# the right kvs_* implementation (a misplaced `return 0` there once silently broke /slots save).
+check-kvs-wrappers: tests/check_kvs_wrappers.py backend_gpu_host_misc.cu
+	python3 tests/check_kvs_wrappers.py backend_gpu_host_misc.cu
+
+.PHONY: test-kv-stream-mock
+# Compiles the REAL backend_gpu_kvstream.cuh on the CPU against a mock GPU runtime (lazy streams, exact event
+# semantics, random interleavings, garbage/NaN-filled fresh allocations) and checks decode + FA3-chained prefill
+# output against a double reference through prefill, decode, rewinds and a restore. No GPU needed.
+test-kv-stream-mock: tests/kvstream_mock.cpp backend_gpu_kvstream.cuh backend_gpu_kvstream_state.h backend_kv_stream.h
+	sed -E 's/([A-Za-z0-9_]+)<<<(.*)>>>\(/\1(mock_cfg(\2), /' backend_gpu_kvstream.cuh > kvstream_mock_pp.inc
+	$(CXX) -std=c++14 -O2 -g -Wall -Wno-unused-function -pthread -I. -o kvstream_mock tests/kvstream_mock.cpp
+
 .PHONY: test-kv-watermark
 test-kv-watermark: tests/test_kv_watermark.c backend_kv_watermark.h
 	$(CC) -std=c99 -O2 -Wall -I. -o test_kv_watermark tests/test_kv_watermark.c
@@ -805,6 +847,9 @@ DJGPP_RUNTIME = /data4/work/djgpp-build/djgpp-runtime
 dos_stubs.o.dos: dos_stubs.c
 	$(DJGPP_CC) $(DJGPP_CFLAGS) -c -o $@ $<
 
+qprobe_picolm.o.dos: tools/q4probe/qprobe_picolm.c tools/q4probe/qprobe.h
+	$(DJGPP_CC) $(DJGPP_CFLAGS) -c -o $@ $<
+
 dos: dos_stubs.o.dos $(DJGPP_OBJS)
 	$(DJGPP_CC) -nostartfiles -o picolm.exe $< $(DJGPP_RUNTIME)/lib/crt0.o \
 	 $(DJGPP_OBJS) -L$(DJGPP_RUNTIME)/lib -lc -lm -lgcc
@@ -840,10 +885,34 @@ check_r4_gemv: tests/check_r4_gemv.c quant.c $(SGEMM_SRCS)
 	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ tests/check_r4_gemv.c quant.c $(SGEMM_SRCS) \
 	    -lm -lpthread -fopenmp
 
+# IQ1 multi-column (decode-once) dots must equal the single-column kernels
+# exactly, for every (nb, ncols) shape. guards the MoE prefill GEMM.
+check_iq1_cols: tests/check_iq1_cols.c quant.c $(SGEMM_SRCS)
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ tests/check_iq1_cols.c quant.c $(SGEMM_SRCS) \
+	    -lm -lpthread -fopenmp
+
+.PHONY: check-iq1
+check-iq1: check_iq1_m check_iq1_cols
+	./check_iq1_m
+	./check_iq1_cols
+
 # Differential test for the IQ grid-quant GEMV kernels (IQ2_XXS/2_XS/1_S/3_S/2_S):
 # synthetic blocks vs the scalar vec_dot_iq*_q8_k_scalar() oracle. No model file.
 check_iq_gemv: tests/check_iq_gemv.c quant.c $(SGEMM_SRCS)
 	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ tests/check_iq_gemv.c quant.c $(SGEMM_SRCS) \
+	    -lm -lpthread -fopenmp
+
+# Differential test for MXFP4 (GGUF type 39): dequant + vec_dot vs a scalar
+# oracle, all SIMD tiers. Synthetic blocks, no model file needed.
+check_mxfp4: tests/check_mxfp4.c quant.c $(SGEMM_SRCS)
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ tests/check_mxfp4.c quant.c $(SGEMM_SRCS) \
+	    -lm -lpthread -fopenmp
+
+# IQ1_M / IQ1_S: block-stride assert + dequant vs an independent reference +
+# the IQ1_M x Q8_K dot that every decode GEMV uses. IQ1_M (GGUF type 29) only
+# became loadable once the internal activation tags moved to PICOLM_ACT_*.
+check_iq1_m: tests/check_iq1_m.c quant.c $(SGEMM_SRCS)
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ tests/check_iq1_m.c quant.c $(SGEMM_SRCS) \
 	    -lm -lpthread -fopenmp
 
 # Dequantizer round-trip check for the newest row-interleaved formats: builds a
@@ -1047,6 +1116,16 @@ test_bmulti_chunk: tests/test_bmulti_chunk.c tensor.c type_dispatch.c quant.c $(
 check-bmulti-chunk: test_bmulti_chunk
 	PICOLM_BMULTI_TEST_VERBOSE=1 ./test_bmulti_chunk
 
+# Equivalence test for the optimised Ergo CPU path (model_ergo.c): routing, ReLU^2,
+# Q/K RMSNorm, ERGO_MIX tables and the threaded shared+routed expert FFN are compared
+# against verbatim copies of the original scalar code on random IQ2_XXS/Q2_K experts.
+test_ergo_opt: tests/test_ergo_opt.c model_ergo.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) type_dispatch.h quant.h tensor.h model.h
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -O2 -o $@ tests/test_ergo_opt.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp -lstdc++
+
+.PHONY: check-ergo-opt
+check-ergo-opt: test_ergo_opt
+	./test_ergo_opt
+
 # vec_dot_iq3_xxs_q8_k_cols() (decode-once multi-column IQ3_XXS dot, used by the table GEMM
 # below the R8 gate) must equal the single-column dot bit for bit, for every column count.
 test_iq3xxs_cols: tests/test_iq3xxs_cols.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) type_dispatch.h quant.h tensor.h
@@ -1055,6 +1134,37 @@ test_iq3xxs_cols: tests/test_iq3xxs_cols.c tensor.c type_dispatch.c quant.c $(SG
 .PHONY: check-iq3xxs-cols
 check-iq3xxs-cols: test_iq3xxs_cols
 	./test_iq3xxs_cols
+
+# vec_dot_iq2_xxs_q8_k_cols() and sgemm_iq2_xxs_q8_k_best(): the decode-once multi-column
+# IQ2_XXS dot must be bit-identical to the per-column vec_dot_iq2_xxs_q8_k(), and the table
+# fn_gemm must match below the R8 gate.
+test_iq2xxs_cols: tests/test_iq2xxs_cols.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) type_dispatch.h quant.h tensor.h
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -O2 -o $@ tests/test_iq2xxs_cols.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp -lstdc++
+
+.PHONY: check-iq2xxs-cols
+check-iq2xxs-cols: test_iq2xxs_cols
+	./test_iq2xxs_cols
+
+test_iq2s_cols: tests/test_iq2s_cols.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) type_dispatch.h quant.h tensor.h
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -O2 -o $@ tests/test_iq2s_cols.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp -lstdc++
+
+.PHONY: check-iq2s-cols
+check-iq2s-cols: test_iq2s_cols
+	./test_iq2s_cols
+
+# IQ2_XS multi-column dot. The kernel did not exist, so IQ2_XS had no fn_gemm
+# and every IQ2_XS expert in a MoE prefill ran the row-parallel GEMV (one full
+# weight decode per row and token). DeepSeek-V4.1 uses IQ2_XS for the DOWN
+# projections of layers 30-39.
+test_iq2xs_cols: tests/test_iq2xs_cols.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) type_dispatch.h quant.h tensor.h
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -O2 -o $@ tests/test_iq2xs_cols.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp -lstdc++
+
+.PHONY: check-iq2xs-cols
+check-iq2xs-cols: test_iq2xs_cols
+	./test_iq2xs_cols
+
+bench_iq2xxs_gemm: tests/bench_iq2xxs_gemm.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) type_dispatch.h quant.h tensor.h
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -O2 -o $@ tests/bench_iq2xxs_gemm.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp -lstdc++
 
 # The vectorized IQ3_XXS group decode in the R8 engines must give byte-identical GEMM output
 # to the reference scalar decode (PICOLM_IQ3_VDEC=0), for r8v and r8t, all column counts.

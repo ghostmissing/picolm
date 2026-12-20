@@ -60,11 +60,13 @@ int picolm_gpu_dbg_layer = -1;
 extern "C" void picolm_gpu_set_dbg_layer(int l) { picolm_gpu_dbg_layer = l; }
 
 static void gpu_dispatch_print(const char *name) {
-    /* Called on EVERY kernel launch (~350 per decode token). Once all 64 slots
-     * are used there is provably nothing left to print, so bail immediately
-     * instead of running 64 strcmp()s per launch. This is not a micro
-     * optimisation: at 350 launches/token the scan alone was measurable next
-     * to the launch cost. */
+    /* Called on EVERY kernel launch (~350 per decode token). Only print when
+     * PICOLM_DISPATCH is set to a non-zero value. Once all 64 slots are used
+     * there is provably nothing left to print, so bail immediately instead of
+     * running 64 strcmp()s per launch. This is not a micro optimisation: at
+     * 350 launches/token the scan alone was measurable next to the launch cost. */
+    const char *d = getenv("PICOLM_DISPATCH");
+    if (!d || d[0] == '0') return;
     static char seen[64][64] = {0};
     static int  filled = 0;
     static int  full = 0;
@@ -113,7 +115,23 @@ static int kquant_which(gguf_type_t qt) {
     case GGUF_TYPE_Q5_K: return 5;
     case GGUF_TYPE_Q6_K: return 6;
     case GGUF_TYPE_IQ6_K: return 141;
+    /* IQ types with native GEMVs (picolm_iq_gemv_launch). Q8_K
+     * activations for all of them; IQ4_NL (20) is NOT in this set --
+     * its activation format is Q8_0, handled by iq4nl_gemv_dev. */
+    case GGUF_TYPE_IQ4_K: return 139;
+    case GGUF_TYPE_IQ4_XS: return 23;
+    case GGUF_TYPE_IQ3_XXS: return 18;
+    case GGUF_TYPE_IQ3_K: return 138;
+    case GGUF_TYPE_IQ2_K: return 137;
     case GGUF_TYPE_IQ3_S: return 21;
+    case GGUF_TYPE_IQ2_XS: return 17;
+    case GGUF_TYPE_IQ2_S: return 22;
+    case GGUF_TYPE_IQ2_XXS: return 16;
+    case GGUF_TYPE_IQ1_S: return 19;
+    /* IQ4_NL joins the GEMV set too, but its activation format is Q8_0
+     * (32-value blocks), not Q8_K -- kquant_gemv_dev branches on it before
+     * the Q8_K quantize. */
+    case GGUF_TYPE_IQ4_NL: return 20;
     default: return 0;
     }
 }
@@ -627,6 +645,7 @@ static int gguf_block_size(gguf_type_t qtype) {
     case 17: return 74;   /* IQ2_XS: d(2)+qs[32]u16(64)+scales(8) per 256 */
     case 22: return 82;   /* IQ2_S: d(2)+qs(64)+qh(8)+scales(8) per 256 */
     case 16: return 66;   /* IQ2_XXS: d(2)+qs[32]u16(64) per 256 */
+    case 19: return 50;   /* IQ1_S: d(2)+qs(32)+qh[8]u16(16) per 256 */
     default: return 0;
     }
 }
@@ -660,7 +679,7 @@ int picolm_gpu_tensor_upload(void **tensor,
         vals_per_block = 1;
     } else if (qtype == 10 || qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 141 ||
                qtype == 139 || qtype == 18 || qtype == 23 || qtype == 138 || qtype == 137 ||
-               qtype == 21 || qtype == 17 || qtype == 22 || qtype == 16) {
+               qtype == 21 || qtype == 17 || qtype == 22 || qtype == 16 || qtype == 19) {
         vals_per_block = 256;
         row_bytes = (size_t)((I + vals_per_block - 1) / vals_per_block) * bs;
     } else if (qtype == 41 || qtype == 42) {
@@ -752,7 +771,7 @@ int picolm_gpu_tensor_upload(void **tensor,
     /* Native K-quant upload path. All K-quant types (Q2_K through Q6_K)
      * use native IMMA fast path when eligible. Fall back to scalar
      * dequant when IMMA cannot fire (small S/O, non-256-aligned I). */
-    if ((qtype == 10 || qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 141 || qtype == 139 || qtype == 18 || qtype == 23 || qtype == 138 || qtype == 137 || qtype == 21 || qtype == 17) && (I % 256) == 0 && O >= 8) {
+    if ((qtype == 10 || qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 141 || qtype == 139 || qtype == 18 || qtype == 23 || qtype == 138 || qtype == 137 || qtype == 21 || qtype == 17 || qtype == 16 || qtype == 19 || qtype == 22 || qtype == 20) && (I % 256) == 0 && O >= 8) {
         size_t blk_size = (qtype == 141) ? GPU_BLOCK_IQ6_K_SIZE :
                           (qtype == 139) ? 144 :
                           (qtype == 18) ? 98 :
@@ -763,6 +782,8 @@ int picolm_gpu_tensor_upload(void **tensor,
                           (qtype == 17) ? 74 :
                           (qtype == 22) ? 82 :
                           (qtype == 16) ? 66 :
+                          (qtype == 19) ? 50 :
+                          (qtype == 20) ? 144 :  /* IQ4_NL: 8 blocks x 18 bytes per 256 */
                           (qtype == 14) ? GPU_BLOCK_Q6_K_SIZE :
                           (qtype == 13) ? GPU_BLOCK_Q5_K_SIZE :
                           (qtype == 12) ? GPU_BLOCK_Q4_K_SIZE :
@@ -797,6 +818,8 @@ int picolm_gpu_tensor_upload(void **tensor,
                                     (qtype == 17) ? "IQ2_XS" :
                                     (qtype == 22) ? "IQ2_S" :
                                     (qtype == 16) ? "IQ2_XXS" :
+                                    (qtype == 19) ? "IQ1_S" :
+                                    (qtype == 20) ? "IQ4_NL" :
                                     (qtype == 141) ? "IQ6_K" : "Q6_K";
                 /* Check if IMMA is available on this GPU */
                 const char *path = "GPU dequant + IMMA";
@@ -889,14 +912,17 @@ int picolm_gpu_tensor_upload(void **tensor,
         return 1;
     }
 
-    /* IQ4_NL (type 20): convert to Q8_0 at upload time.
-     * On GPUs without IMMA/MFMA (e.g. MI50), the scalar picolm_quant_matmul
-     * dequant path with LUT is extremely slow. Converting to Q8_0 on CPU at
-     * upload time lets us use the much faster Q8_0 scalar int8 MAC path.
-     * On GPUs with IMMA (NVIDIA), a native IQ4_NL IMMA kernel would be better,
-     * but Q8_0 fallback is still fast enough. */
+    /* IQ4_NL (type 20) fallback: convert to Q8_0 at upload time. Reached
+     * only when the native branch above declined the tensor (I%256 != 0
+     * or O < 8) -- shape-eligible type 20 uploads native bytes since the
+     * fp16 tensor-core GEMM (GEMMF_IQ4_NL) handles it directly, and the
+     * +89% VRAM overhead of the Q8_0 repack (34 vs 18 bytes per 32 values)
+     * can OOM large models that fit natively. On GPUs without IMMA/MFMA
+     * (e.g. MI50) the scalar picolm_quant_matmul dequant path with LUT is
+     * extremely slow; the Q8_0 repack keeps those usable (faster scalar
+     * int8 MAC path), which is why this branch is still here at all. */
     if (qtype == 20 && !g_upload_native) {
-        float *f32_buf = (float *)calloc((size_t)I * O, sizeof(float));
+        float *f32_buf = (float *)calloc(I * O, sizeof(float));
         if (!f32_buf) { gpuFree(t->weights); free(t); return 0; }
 
         /* Dequant IQ4_NL to F32 on CPU */
@@ -1717,7 +1743,33 @@ kquant_hmma_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
 static int
 kquant_gemv_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
                 const float *x_dev, int I, int O, int ys, int x_stride,
-                int which /* 5 or 6 */, int quantize /* 0: reuse ctx's Q8_K x */) {
+                int which /* 2..6, 141, or the IQ ids 16..23 */, int quantize /* 0: reuse ctx's Q8_K x */) {
+
+    /* IQ4_NL (20): activations are Q8_0 (32-value blocks), not Q8_K --
+     * quantize with picolm_quantize_q8_0 and run the dedicated GEMV.
+     * Everything else below quantizes Q8_K (256-value super-blocks). */
+    if (which == 20) {   /* always quantizes: its Q8_0 x is not the shared Q8_K x */
+        if (I % 32 != 0) return 0;
+        if (x_stride > 0 && x_stride != I) return 0;
+        const int n_blocks = I / 32;
+        if (!reserve_i8(&ctx->q8_xq, &ctx->q8_xq_cap, (size_t)I) ||
+            !reserve(&ctx->q8_xd, &ctx->q8_xd_cap, (size_t)n_blocks * sizeof(float)))
+            return 0;
+        if (getenv("PICOLM_GEMV_DBG"))
+            fprintf(stderr, "[GEMV] L=%d which=20 I=%d O=%d row_bytes=%d\n",
+                    picolm_gpu_dbg_layer, I, O, (int)t->row_bytes);
+        int _psn = picolm_gpu_prof_slot("gemv_iq4_NL");
+        picolm_gpu_prof_begin(ctx->device);
+        picolm_quantize_q8_0<<<dim3((unsigned)n_blocks, 1), 32, 32 * sizeof(float), ctx->stream>>>(
+            ctx->q8_xq, ctx->q8_xd, x_dev, I, 1);
+        if (!gpu_ok(gpuGetLastError(), "q8_0 quantize (iq4nl gemv)")) return 0;
+        if (!picolm_iq4nl_gemv_launch(ctx->stream, y_dev, ctx->q8_xq, ctx->q8_xd,
+                                      t->weights, I, O, (int)t->row_bytes))
+            return 0;
+        picolm_gpu_prof_end(_psn);
+        return gpu_ok(gpuGetLastError(), "iq4nl gemv (dev)");
+    }
+
     const int n_super = I / 256;
     if (n_super < 1 || I % 256 != 0) return 0;
     if (x_stride > 0 && x_stride != I) return 0;   /* GEMV assumes packed x */
@@ -1744,7 +1796,7 @@ kquant_gemv_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
     if (getenv("PICOLM_GEMV_DBG"))
         fprintf(stderr, "[GEMV] L=%d which=%d I=%d O=%d row_bytes=%d\n",
                 picolm_gpu_dbg_layer, which, I, O, (int)t->row_bytes);
-    int _ps = picolm_gpu_prof_slot(which == 141 ? "gemv_iq6_K" : which == 21 ? "gemv_iq3_S" : which == 2 ? "gemv_q2_K" : which == 3 ? "gemv_q3_K" : which == 4 ? "gemv_q4_K" : which == 5 ? "gemv_q5_K" : "gemv_q6_K");
+    int _ps = picolm_gpu_prof_slot(which == 141 ? "gemv_iq6_K" : which == 2 ? "gemv_q2_K" : which == 3 ? "gemv_q3_K" : which == 4 ? "gemv_q4_K" : which == 5 ? "gemv_q5_K" : which == 139 ? "gemv_iq4_K" : which == 23 ? "gemv_iq4_XS" : which == 18 ? "gemv_iq3_XXS" : which == 138 ? "gemv_iq3_K" : which == 137 ? "gemv_iq2_K" : which == 21 ? "gemv_iq3_S" : which == 17 ? "gemv_iq2_XS" : which == 22 ? "gemv_iq2_S" : which == 16 ? "gemv_iq2_XXS" : which == 19 ? "gemv_iq1_S" : "gemv_q6_K");
     /* The begin must cover the activation quantize too: it is a real kernel on
      * this stream and, at one launch per matmul call, it is part of the cost
      * being attributed. This used to pass device 0 unconditionally as well,
@@ -1777,6 +1829,14 @@ kquant_gemv_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
         gpu_dispatch_print("matmul_iq3s_gemv_dev");
         picolm_iq3_s_gemv<<<dim3((unsigned)((O + 7) / 8)), 256, 0, ctx->stream>>>(   /* IQ3S_GEMV_ROWS 8 */
             y_dev, ctx->q8_xq, ctx->q8_xd, t->weights, I, O, (int)t->row_bytes);
+    } else if (which >= 16) {
+        /* Unified IQ GEMV: one templated kernel, per-type group dequant.
+         * which is the GGUF type id here (139/23/18/138/137/21/17/22/16/19);
+         * the K-quants (2..6) and IQ6_K (141) are handled above. */
+        gpu_dispatch_print("matmul_iq_gemv_dev");
+        if (!picolm_iq_gemv_launch(which, ctx->stream, y_dev, ctx->q8_xq, ctx->q8_xd,
+                                   t->weights, I, O, (int)t->row_bytes))
+            return 0;
     } else {
         gpu_dispatch_print(which == 4 ? "matmul_q4_gemv_dev" : which == 5 ? "matmul_q5_gemv_dev" : "matmul_q6_gemv_dev");
         picolm_kquant_gemv_w_launch(which, ctx->stream, y_dev, ctx->q8_xq, ctx->q8_xd,
@@ -1824,7 +1884,8 @@ kquant_gemv_shared(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t **t, float **y, in
         if (!t[i] || !y[i] || t[i]->I != I || t[i]->O < 8 || !kquant_which(t[i]->qtype)) return 0;
     for (int i = 0; i < n; i++)
         if (!kquant_gemv_dev(ctx, t[i], y[i], x_dev, I, t[i]->O, t[i]->O, x_stride,
-                             kquant_which(t[i]->qtype), i == 0)) return 0;
+                             kquant_which(t[i]->qtype),
+                             i == 0 || t[i]->qtype == GGUF_TYPE_IQ4_NL || t[i - 1]->qtype == GGUF_TYPE_IQ4_NL)) return 0;
     return 1;
 }
 
@@ -1917,11 +1978,12 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
         }
     }
 
-    /* fp16 tensor-core GEMM with in-smem dequant (Q5_K / Q6_K / IQ6_K / IQ4_K / Q8_0)
-     * for prefill batches. No Q8_0 activation quantisation and no per-sub-block
-     * epilogue; see backend_gpu_gemm_f16.cuh. Opt in with PICOLM_F16_GEMM=1 until it
-     * has been validated on the target GPU (tests/test_gemm_f16_gpu), then invert
-     * this check.
+    /* fp16 tensor-core GEMM with in-smem dequant (Q5_K / Q6_K / IQ6_K / IQ4_K /
+     * IQ4_XS / IQ3_XXS / IQ3_K / IQ2_K / IQ3_S / IQ2_XS / IQ2_S / IQ2_XXS /
+     * IQ1_S / IQ4_NL / Q8_0) for prefill batches. No Q8_0 activation
+     * quantisation and no per-sub-block
+     * epilogue; see backend_gpu_gemm_f16.cuh. Enabled by default; opt out
+     * with PICOLM_F16_GEMM=0.
      * PICOLM_F16_GEMM_MIN_S sets the smallest batch it takes (default 32);
      * PICOLM_GEMM_F16_TILE=BMxBN forces a tile shape. Falls through to the int8 kernels
      * whenever the launcher declines (alignment, shape, shared memory).
@@ -1932,7 +1994,8 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
     {
         static int f16g = -1, f16g_min_s = 32;
         if (f16g < 0) {
-            f16g = getenv("PICOLM_F16_GEMM") ? 1 : 0;
+            const char *e = getenv("PICOLM_F16_GEMM");
+            f16g = (!e || atoi(e)) ? 1 : 0;
             const char *m = getenv("PICOLM_F16_GEMM_MIN_S");
             if (m && atoi(m) > 0) f16g_min_s = atoi(m);
         }
@@ -1948,7 +2011,9 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
                           : t->qtype == GGUF_TYPE_IQ3_S ? 14
                           : t->qtype == GGUF_TYPE_IQ2_XS ? 15
                           : t->qtype == GGUF_TYPE_IQ2_S ? 16
-                          : t->qtype == GGUF_TYPE_IQ2_XXS ? 17 : 0;
+                          : t->qtype == GGUF_TYPE_IQ2_XXS ? 17
+                          : t->qtype == GGUF_TYPE_IQ1_S ? 18
+                          : t->qtype == GGUF_TYPE_IQ4_NL ? 19 : 0;
             if (fmt && picolm_gpu_gemm_f16_launch(ctx->stream, fmt, y_dev, x_dev, t->weights,
                                                   S, I, O, (size_t)t->row_bytes, x_stride, y_stride)) {
                 gpu_dispatch_print("matmul_f16_gemm_dev");
@@ -2500,7 +2565,7 @@ static int matmul_dev_prof_slot(const picolm_gpu_tensor_t *t, int S) {
     case GGUF_TYPE_Q5_K: return picolm_gpu_prof_slot("pf_matmul_q5_K");
     case GGUF_TYPE_Q4_K: return picolm_gpu_prof_slot("pf_matmul_q4_K");
     case GGUF_TYPE_Q4_0: return picolm_gpu_prof_slot("pf_matmul_q4_0");
-    case GGUF_TYPE_Q8_K: return picolm_gpu_prof_slot("pf_matmul_q8_K");
+    case PICOLM_ACT_Q8_K: return picolm_gpu_prof_slot("pf_matmul_q8_K");
     case GGUF_TYPE_F16:  return picolm_gpu_prof_slot("pf_matmul_f16");
     case GGUF_TYPE_BF16: return picolm_gpu_prof_slot("pf_matmul_bf16");
     case GGUF_TYPE_F32:  return picolm_gpu_prof_slot("pf_matmul_f32");
@@ -3286,6 +3351,42 @@ int picolm_gpu_w4a16_matmul(picolm_gpu_tensor_t *t, float *y, const float *x, in
     (void)t; (void)y; (void)x; (void)S; (void)device;
     return 0;
 #endif
+}
+
+/* ---- Weight streaming API (stub) ----
+ *
+ * TODO(STREAMING): Implement picolm_gpu_stream_* for CUDA/HIP.
+ * The Vulkan backend already has a working implementation.
+ * See backend_gpu.h for the API contract and backend_vulkan.c
+ * for the reference implementation.
+ *
+ * For now all functions return 0/NOOP so the caller falls back
+ * to the non-streamed (CPU tail) path. */
+extern "C" size_t picolm_gpu_tensor_device_bytes(gguf_type_t qtype, int I, int O) {
+    (void)qtype; (void)I; (void)O;
+    return 0; /* unsupported */
+}
+extern "C" int picolm_gpu_stream_init(int n_slots, size_t slot_bytes, int device) {
+    (void)n_slots; (void)slot_bytes; (void)device;
+    return 0; /* unsupported */
+}
+extern "C" void picolm_gpu_stream_shutdown(int device) {
+    (void)device;
+}
+extern "C" int picolm_gpu_stream_begin(int slot, int device) {
+    (void)slot; (void)device;
+    return 0;
+}
+extern "C" int picolm_gpu_stream_end(int slot, int device) {
+    (void)slot; (void)device;
+    return 0;
+}
+extern "C" int picolm_gpu_stream_wait(int slot, int device) {
+    (void)slot; (void)device;
+    return 0;
+}
+extern "C" void picolm_gpu_stream_release(int slot, int device) {
+    (void)slot; (void)device;
 }
 
 /* ---- SSM recurrence API ---- */

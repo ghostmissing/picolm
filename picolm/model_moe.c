@@ -23,6 +23,9 @@ static inline void *picolm_aligned_alloc(size_t align, size_t size) {
       * It's in OS/X 10.6+ I think though. I need an iPhoneOS-specific define
         here. TODO */
     return valloc((size) + (align) - 1);
+#elif defined(__osf__)
+     /* Tru64 UNIX: no posix_memalign; use valloc (page-aligned, >= 64B) */
+    return valloc((size) + (align) - 1);
 #else
     void *ptr = NULL;
     if (posix_memalign(&ptr, align, size) != 0) return NULL;
@@ -298,6 +301,9 @@ void moe_route_token(const model_config_t *c, const layer_weights_t *lw, float *
     for (int i = 0; i < n_used; i++) wsum += weights[i];
     float inv_wsum = (wsum > 0.0f) ? 1.0f / wsum : 0.0f;
     for (int i = 0; i < n_used; i++) weights[i] *= inv_wsum;
+    /* Qwen4: routed-expert weight scale (applied after renormalisation) */
+    if (c->is_qwen4 && c->q4_moe_scale != 0.0f && c->q4_moe_scale != 1.0f)
+        for (int i = 0; i < n_used; i++) weights[i] *= c->q4_moe_scale;
 }
 
 static void moe_forward_impl(model_t *m, run_state_t *s, const float *x, float *residual,
@@ -757,42 +763,38 @@ void moe_forward_batch(model_t *m, run_state_t *s,
         }
     }
 
-    /* ---- Phase 7: Shared expert (batched via matmul_q8_batch) ---- */
+    /* ---- Phase 7: Shared expert (batched) ---- */
     {
         int sh_ff = c->n_ff_shexp;
         float *sh_gate = s->sh_gate;
         float *sh_up = s->sh_up;
+        float *sh_down = s->mm_down_out;
 
-        matmul_q8_batch(sh_gate, qx_all, qx_d_off, q8_buf_per_token,
-                        lw->ffn_gate_shexp, dim, sh_ff, n_tokens, lw->type_ffn_gate_shexp);
-        matmul_q8_batch(sh_up, qx_all, qx_d_off, q8_buf_per_token,
-                        lw->ffn_up_shexp, dim, sh_ff, n_tokens, lw->type_ffn_up_shexp);
+        matmul_batch(sh_gate, (const float *)x_batch, n_tokens,
+                     lw->ffn_gate_shexp, dim, sh_ff, lw->type_ffn_gate_shexp);
+        matmul_batch(sh_up, (const float *)x_batch, n_tokens,
+                     lw->ffn_up_shexp, dim, sh_ff, lw->type_ffn_up_shexp);
 
         for (int t = 0; t < n_tokens; t++) {
-            float *g = sh_gate + t * sh_ff;
-            float *u = sh_up + t * sh_ff;
-            float *out = residual_batch + t * dim;
-
+            float *g = sh_gate + (size_t)t * sh_ff;
+            float *u = sh_up + (size_t)t * sh_ff;
             silu(g, sh_ff);
             elemwise_mul(g, g, u, sh_ff);
+        }
 
-            {
-                size_t dnb = sh_ff / 32;
-                quantize_row_q8_0(g, s->shared_down_qx, sh_ff);
-                for (size_t bi = 0; bi < dnb; bi++) {
-                    s->shared_down_qx_d[bi] = fp16_to_fp32(s->shared_down_qx[bi].d);
-                }
-                matmul_q8(s->xb2, s->shared_down_qx, s->shared_down_qx_d, lw->ffn_down_shexp, sh_ff, dim, lw->type_ffn_down_shexp);
-                }
+        matmul_batch(sh_down, sh_gate, n_tokens, lw->ffn_down_shexp,
+                     sh_ff, dim, lw->type_ffn_down_shexp);
 
-            if (lw->ffn_gate_inp_shexp) {   /* gated shared expert (Qwen); glm4moe: ungated */
-                float gate_val;
-                matmul(&gate_val, x_batch + t * dim, lw->ffn_gate_inp_shexp, dim, 1, lw->type_ffn_gate_inp_shexp);
+        for (int t = 0; t < n_tokens; t++) {
+            float *out = residual_batch + (size_t)t * dim;
+            float *dn  = sh_down + (size_t)t * dim;
+            float gate_val = 1.0f;   /* gated shared expert (Qwen); glm4moe: ungated */
+            if (lw->ffn_gate_inp_shexp) {
+                matmul(&gate_val, (const float *)x_batch + (size_t)t * dim,
+                       lw->ffn_gate_inp_shexp, dim, 1, lw->type_ffn_gate_inp_shexp);
                 gate_val = 1.0f / (1.0f + expf(-gate_val));
-                for (int d = 0; d < dim; d++) s->xb2[d] *= gate_val;
             }
-
-            for (int d = 0; d < dim; d++) out[d] += s->xb2[d];
+            for (int d = 0; d < dim; d++) out[d] += dn[d] * gate_val;
         }
     }
 

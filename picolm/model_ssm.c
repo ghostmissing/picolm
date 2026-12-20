@@ -2304,7 +2304,10 @@ void ssm_forward(model_t *m, run_state_t *s, float *x, float *residual,
     float *tmp = s->ssm_tmp;
 
     /* 1. RMSNorm (attn_norm) */
-    rmsnorm(s->xb, x, s->attn_norm_w[il], dim, eps);
+    /* Qwen4: the hyper-connection mixer already produced the (normalised)
+     * sublayer input; there is no attn_norm tensor. */
+    if (s->ssm_no_input_norm) memcpy(s->xb, x, (size_t)dim * sizeof(float));
+    else rmsnorm(s->xb, x, s->attn_norm_w[il], dim, eps);
 #ifdef DEBUG_SSM
     if (il == 0 && pos == 0) dbg_vec("xb[:8]", s->xb, 8, 8);
 #endif
@@ -2614,7 +2617,7 @@ void ssm_forward(model_t *m, run_state_t *s, float *x, float *residual,
          * state the host also owns, which is the corruption the comment below
          * describes. The layer must be inside the GPU range as well. */
         if (m->gpu.ssm_state_dev[il] && m->gpu.kv_active &&
-            (m->gpu.n_gpu_layers <= 0 || il < m->gpu.n_gpu_layers)) {
+            (il < m->gpu.n_gpu_layers)) {
             /* m->gpu.ssm_state_dev[il] is the ONLY up-to-date copy of this
              * layer's recurrence state once GPU-native decode is running:
              * picolm_gpu_ssm_recurrence_dev() deliberately never D2H's the
@@ -2694,7 +2697,7 @@ void ssm_forward(model_t *m, run_state_t *s, float *x, float *residual,
         /* Try GPU gated norm if GPU is active.
          * Note: we pass head_map=NULL so the kernel writes in sequential order.
          * The GGUF v-head remap (do_remap) is handled separately in step 19. */
-        if (gpu_lw && m->gpu.active && m->gpu.kv_active) {
+        if (gpu_lw && m->gpu.active && m->gpu.kv_active && !s->ssm_gate_sigmoid) {
             if (picolm_gpu_ssm_gated_norm(final_output, ssm_output, s->xb2,
                                            norm_w, NULL, head_v_dim, n_v_heads, eps,
                                            m->gpu.device)) {
@@ -2714,7 +2717,9 @@ void ssm_forward(model_t *m, run_state_t *s, float *x, float *residual,
                 for (int d = 0; d < head_v_dim; d++) {
                     float v = ssm_output[d * n_v_heads + h];
                     float zv = s->xb2[h * head_v_dim + d];
-                    float silu_z = zv * (1.0f / (1.0f + expf(-zv)));
+                    /* Qwen3.5: silu(z).  Qwen4: sigmoid(z). */
+                    float sg = 1.0f / (1.0f + expf(-zv));
+                    float silu_z = s->ssm_gate_sigmoid ? sg : zv * sg;
                     final_output[h * head_v_dim + d] = v * nrm * norm_w[d] * silu_z;
                 }
             }
@@ -4342,6 +4347,7 @@ typedef struct {
     int n_v_heads;
     int head_v_dim;
     float eps;
+    int use_sigmoid;     /* Qwen4: sigmoid(z) instead of silu(z) */
 } gatednorm_ctx_t;
 
 static void ssm_gatednorm_task(int task, void *ctxp) {
@@ -4366,9 +4372,11 @@ static void ssm_gatednorm_task(int task, void *ctxp) {
     for (int d = 0; d < hd; d++) nrm += out_head[d] * out_head[d];
     nrm = 1.0f / sqrtf(nrm / (float)hd + c->eps);
 
-    /* out = out * nrm * norm_w * silu(z), fused.
+    /* out = out * nrm * norm_w * gate(z), fused.
+     * gate(z) = silu(z) = z/(1+exp(-z)) for Qwen3.x, sigmoid(z) = 1/(1+exp(-z)) for Qwen4.
      * Same operations in the same order as the previous loop body, so the
-     * result stays bit-identical. */
+     * result stays bit-identical within each mode. */
+    const int use_sigmoid = c->use_sigmoid;
 #ifdef PICOLM_HAVE_EXP256
     { const __m256 one = _mm256_set1_ps(1.0f);
       const __m256 nrmv = _mm256_set1_ps(nrm);
@@ -4376,22 +4384,25 @@ static void ssm_gatednorm_task(int task, void *ctxp) {
       for (; d + 7 < hd; d += 8) {
           __m256 zv = _mm256_loadu_ps(z_head + d);
           __m256 e = picolm_exp256_ps(_mm256_sub_ps(_mm256_setzero_ps(), zv));
-          __m256 silu_z = _mm256_div_ps(zv, _mm256_add_ps(one, e));
+          __m256 denom = _mm256_add_ps(one, e);
+          __m256 gate_z = use_sigmoid ? _mm256_div_ps(one, denom) : _mm256_div_ps(zv, denom);
           __m256 v = _mm256_loadu_ps(out_head + d);
           __m256 w = _mm256_loadu_ps(nw + d);
           _mm256_storeu_ps(out_head + d,
               _mm256_mul_ps(_mm256_mul_ps(v, nrmv),
-                            _mm256_mul_ps(w, silu_z)));
+                            _mm256_mul_ps(w, gate_z)));
       }
       for (; d < hd; d++) {
           float zv = z_head[d];
-          out_head[d] = out_head[d] * nrm * nw[d] * zv * (1.0f / (1.0f + expf(-zv)));
+          float eg = 1.0f / (1.0f + expf(-zv));
+          out_head[d] = out_head[d] * nrm * nw[d] * (use_sigmoid ? eg : zv * eg);
       }
     }
 #else
     for (int d = 0; d < hd; d++) {
         float zv = z_head[d];
-        out_head[d] = out_head[d] * nrm * nw[d] * zv * (1.0f / (1.0f + expf(-zv)));
+        float eg = 1.0f / (1.0f + expf(-zv));
+        out_head[d] = out_head[d] * nrm * nw[d] * (use_sigmoid ? eg : zv * eg);
     }
 #endif
 }
@@ -4559,9 +4570,15 @@ void ssm_prefill_layer(model_t *m, run_state_t *s,
 #define _SSM_SKIP(idx) ssm_step_skipped(idx)
 #define _SSM_STEP_GUARD(idx) if (!_SSM_SKIP(idx))
 /* 1. Batched RMSNorm (write to local ssm_xb with stride dim) */
+    /* Qwen4: the HC mixer already normalised the input; skip when ssm_no_input_norm. */
     if (!_SSM_SKIP(1)) {
-    for (bi = 0; bi < n_tokens; bi++)
-        rmsnorm(ssm_xb + bi * dim, x_batch + bi * dim, s->attn_norm_w[l], dim, eps);
+    if (s->ssm_no_input_norm) {
+        for (bi = 0; bi < n_tokens; bi++)
+            memcpy(ssm_xb + bi * dim, x_batch + bi * dim, (size_t)dim * sizeof(float));
+    } else {
+        for (bi = 0; bi < n_tokens; bi++)
+            rmsnorm(ssm_xb + bi * dim, x_batch + bi * dim, s->attn_norm_w[l], dim, eps);
+    }
     }
     _SSM_STEP_TMR(0);
 
@@ -5144,6 +5161,7 @@ void ssm_prefill_layer(model_t *m, run_state_t *s,
         gnc.n_v_heads = n_v_heads;
         gnc.head_v_dim = head_v_dim;
         gnc.eps = eps;
+        gnc.use_sigmoid = s->ssm_gate_sigmoid;
         tensor_parallel_for(n_tokens * n_v_heads, ssm_gatednorm_task, &gnc);
     }
     if (l == 0 && _SSM_DBG) {
@@ -5313,7 +5331,8 @@ void ssm_prefill_layer(model_t *m, run_state_t *s,
     _SSM_STEP_TMR(9);
 
     /* 10. Residual add (batched) */
-    if (!_SSM_SKIP(10))
+    /* Qwen4: ssm_skip_residual means the caller (HC combine) handles the residual. */
+    if (!s->ssm_skip_residual && !_SSM_SKIP(10))
     for (bi = 0; bi < n_tokens; bi++) {
         float *a = x_batch + bi * dim, *b = xb2_batch + bi * xb2_stride;
         for (int d = 0; d < dim; d++) a[d] += b[d];
@@ -5326,6 +5345,8 @@ void ssm_prefill_layer(model_t *m, run_state_t *s,
     _SSM_STEP_TMR(10);
 
     /* 11. Batched FFN (if present) */
+    /* Qwen4: ssm_skip_residual means caller handles FFN via HC mix/MoE/combine. */
+    if (!s->ssm_skip_residual) {
     if (c->has_moe) {
         for (bi = 0; bi < n_tokens; bi++) {
             rmsnorm(ssm_xb + bi * dim, x_batch + bi * dim, s->post_attn_norm_w[l], dim, eps);
@@ -5406,6 +5427,7 @@ void ssm_prefill_layer(model_t *m, run_state_t *s,
             for (int d = 0; d < dim; d++) a[d] += b[d];
         }
     }
+    } /* end: if (!s->ssm_skip_residual) */
 #ifdef PICOLM_SSM_VERIFY
     if (l <= 4 && _SSM_DBG) {
         int lt = n_tokens - 1;
@@ -5595,6 +5617,11 @@ static int gpu_kv_hadamard_supported(const run_state_t *s, int head_dim) {
 
 float *model_forward_gpu(model_t *m, int token, int pos) {
     if (m->config.is_gemma4) return gemma4_forward_gpu(m, token, pos);
+    static int gpu_dbg_n = -2;
+    if (gpu_dbg_n == -2) {
+        const char *en = getenv("PICOLM_DBG_LAYER_N");
+        gpu_dbg_n = en ? atoi(en) : 3;
+    }
     double _dec_t0 = ssm_now_ms();
     /* Phase 2: GPU-pipelined forward pass.
      * Keeps activations on-device across all layers.
@@ -5620,6 +5647,11 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
 
     /* Verify pipeline is ready */
     if (!gw->kv_active) return model_forward(m, token, pos);
+    /* -ngl 0 (weight streaming): no layer is resident, so there is no GPU decode to
+     * run. Decode is the whole model on the CPU against the host KV cache, which the
+     * streamed prefill filled (model_forward_range clears gpu_ok when streaming). */
+    if (gw->n_gpu_layers == 0)
+        return model_forward_range(m, token, pos, 0, c->n_layers - c->n_mtp_layers, 1, 1);
     if (!picolm_gpu_pipe_x(gpu_dev)) { fprintf(stderr, "[GPU] fw_gpu fallback: !pipe_x\n"); return model_forward(m, token, pos); }
     if (!gw->rope_cos_dev || !gw->rope_sin_dev) { fprintf(stderr, "[GPU] fw_gpu fallback: !rope\n"); return model_forward(m, token, pos); }
 
@@ -5739,7 +5771,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
      * through Qwen3.6's blk.N MTP block before the final norm. */
     const int n_active_layers = c->n_layers - c->n_mtp_layers;
     int n_gpu_layers = gw->n_gpu_layers;
-    if (n_gpu_layers <= 0 || n_gpu_layers > n_active_layers) n_gpu_layers = n_active_layers;
+    if (n_gpu_layers < 0 || n_gpu_layers > n_active_layers) n_gpu_layers = n_active_layers;
     for (int il = 0; il < n_gpu_layers; il++) {
 #ifdef PICOLM_VIZ
         int l = viz_layer_permute(il);
@@ -5770,7 +5802,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                     dim, c->rms_norm_eps, gpu_dev);
 
                 /* DEBUG: dump LayerNorm output for layer 0 */
-                if (getenv("PICOLM_DBG_LAYER") && l == 0) {
+                if (getenv("PICOLM_DBG_LAYER") && l < gpu_dbg_n) {
                     picolm_gpu_sync(gpu_dev);
                     float dmp[8];
                     picolm_gpu_memcpy(dmp, pipe_xb, 32, -1, gpu_dev);
@@ -5781,6 +5813,13 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                 picolm_gpu_rmsnorm_dev(pipe_xb, pipe_x,
                     (float *)gw->attn_norm_dev[l],
                     dim, c->rms_norm_eps, gpu_dev);
+                if (getenv("PICOLM_DBG_LAYER") && l < gpu_dbg_n && pos <= 3) {
+                    picolm_gpu_sync(gpu_dev);
+                    float dmp[8];
+                    picolm_gpu_memcpy(dmp, pipe_xb, 32, -1, gpu_dev);
+                    fprintf(stderr, "[LNDBG] GPU decode l=%d LN_out[0:8]={%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f}\n",
+                            l, dmp[0],dmp[1],dmp[2],dmp[3],dmp[4],dmp[5],dmp[6],dmp[7]);
+                }
             }
 
             /* B. Q/K/V projections */
@@ -5808,7 +5847,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                 }
 
                 /* DEBUG: dump Q projection for layer 0 */
-                if (getenv("PICOLM_DBG_LAYER") && l == 0) {
+                if (getenv("PICOLM_DBG_LAYER") && l < gpu_dbg_n) {
                     picolm_gpu_sync(gpu_dev);
                     float dmp[8];
                     picolm_gpu_memcpy(dmp, pipe_q, 32, -1, gpu_dev);
@@ -6028,7 +6067,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
             }
 
             /* DEBUG: dump attention output for layer 0 */
-            if (getenv("PICOLM_DBG_LAYER") && l == 0) {
+            if (getenv("PICOLM_DBG_LAYER") && l < gpu_dbg_n) {
                 picolm_gpu_sync(gpu_dev);
                 float dmp[8];
                 picolm_gpu_memcpy(dmp, pipe_attn_out, 32, -1, gpu_dev);
@@ -6070,7 +6109,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
             }
 
             /* DEBUG: dump output projection (pipe_xb) for layer 0 */
-            if (getenv("PICOLM_DBG_LAYER") && l == 0 && pos == 3) {
+            if (getenv("PICOLM_DBG_LAYER") && l < gpu_dbg_n && pos <= 3) {
                 picolm_gpu_sync(gpu_dev);
                 float dmp[8];
                 picolm_gpu_memcpy(dmp, pipe_xb, 32, -1, gpu_dev);
@@ -6169,7 +6208,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
             }
 
             /* DEBUG: dump FFN LayerNorm output for layer 0 */
-            if (getenv("PICOLM_DBG_LAYER") && l == 0 && pos == 3) {
+            if (getenv("PICOLM_DBG_LAYER") && l < gpu_dbg_n && pos <= 3) {
                 picolm_gpu_sync(gpu_dev);
                 float dmp[8];
                 picolm_gpu_memcpy(dmp, pipe_ffn_norm, 32, -1, gpu_dev);
@@ -6211,7 +6250,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                                             (float *)gw->ffn_up_bias_dev[l], 1, n_ffn, 0, gpu_dev);
                 }
                 /* DEBUG: dump FFN up output (pre-GELU) for layer 0 */
-                if (getenv("PICOLM_DBG_LAYER") && l == 0 && pos == 3) {
+                if (getenv("PICOLM_DBG_LAYER") && l < gpu_dbg_n && pos <= 3) {
                     picolm_gpu_sync(gpu_dev);
                     float dmp[8];
                     picolm_gpu_memcpy(dmp, pipe_gate, 32, -1, gpu_dev);
@@ -6231,7 +6270,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
             }
 
             /* DEBUG: dump FFN output for layer 0 */
-            if (getenv("PICOLM_DBG_LAYER") && l == 0 && pos == 3) {
+            if (getenv("PICOLM_DBG_LAYER") && l < gpu_dbg_n && pos <= 3) {
                 picolm_gpu_sync(gpu_dev);
                 float dmp[8];
                 picolm_gpu_memcpy(dmp, pipe_xb, 32, -1, gpu_dev);
@@ -6420,6 +6459,52 @@ decode_done:
  * start_pos is the global position of the first token in this ubatch.
  * n_ubatch is the number of tokens in this ubatch.
  * Returns 0 on success, -1 on failure. */
+/* ---- weight streaming (prefill of non-resident layers) -------------------------
+ * Layers [n_gpu_layers, n_trunk) have no resident GPU weights. For a streamed
+ * prefill their tensors are copied into rotating slots just before the layer runs
+ * and the layer body runs UNCHANGED against gw->layers[l], which temporarily holds
+ * non-owning slot views. The views are dead the moment their slot is refilled, so
+ * they must never outlive the ubatch: stream_clear_handles() restores the NULLs the
+ * CPU paths rely on (they treat a NULL handle as "run this on the CPU"). */
+static void stream_clear_handles(model_t *m) {
+    gpu_weights_t *gw = &m->gpu;
+    if (!gw->stream_active) return;
+    int n_trunk = m->config.n_layers - m->config.n_mtp_layers;
+    for (int l = gw->n_gpu_layers; l < n_trunk; l++) {
+        memset(&gw->layers[l], 0, sizeof(gw->layers[l]));
+        gw->ssm_alpha_dev[l] = NULL;
+        gw->ssm_beta_dev[l] = NULL;
+    }
+}
+
+static int stream_acquire_layer(model_t *m, int l, int slot) {
+    gpu_weights_t *gw = &m->gpu;
+    int dev = gw->device;
+    memset(&gw->layers[l], 0, sizeof(gw->layers[l]));
+    if (!picolm_gpu_stream_begin(slot, dev)) {
+        fprintf(stderr, "ERROR: weight streaming: cannot bind slot %d for layer %d\n", slot, l);
+        return 0;
+    }
+    int att = 0, up = 0;
+    model_gpu_upload_layer(m, l, &gw->layers[l], dev, &att, &up);
+    int fit = picolm_gpu_stream_end(slot, dev);
+    if (!fit || up != att) {
+        fprintf(stderr, "ERROR: weight streaming: layer %d %s (%d/%d tensors)\n", l,
+                fit ? "failed to upload" : "does not fit its slot", up, att);
+        memset(&gw->layers[l], 0, sizeof(gw->layers[l]));
+        return 0;
+    }
+    /* The SSM kernels read raw device pointers bridged out of the tensor handles. */
+    if (m->config.has_ssm && !m->weights.layers[l].is_attn_layer) {
+        gpu_layer_weights_t *gl = &gw->layers[l];
+        if (gl->ssm_alpha)
+            gw->ssm_alpha_dev[l] = (void *)picolm_gpu_tensor_weights((picolm_gpu_tensor_t *)gl->ssm_alpha);
+        if (gl->ssm_beta)
+            gw->ssm_beta_dev[l] = (void *)picolm_gpu_tensor_weights((picolm_gpu_tensor_t *)gl->ssm_beta);
+    }
+    return 1;
+}
+
 static int _prefill_gpu_ubatch(model_t *m, run_state_t *s, gpu_weights_t *gw,
     const int *tokens_for_tail,
     int gpu_dev, int dim, int n_ffn, int n_heads, int n_kv_heads, int head_dim,
@@ -6461,8 +6546,17 @@ static int _prefill_gpu_ubatch(model_t *m, run_state_t *s, gpu_weights_t *gw,
      * through Qwen3.6's blk.N MTP block before the final norm. */
     const int n_active_layers = c->n_layers - c->n_mtp_layers;
     int n_gpu_layers = gw->n_gpu_layers;
-    if (n_gpu_layers <= 0 || n_gpu_layers > n_active_layers) n_gpu_layers = n_active_layers;
-    for (int il = 0; il < n_gpu_layers; il++) {
+    if (n_gpu_layers < 0 || n_gpu_layers > n_active_layers) n_gpu_layers = n_active_layers;
+    /* Weight streaming: the layers past the resident range also run on the GPU. */
+    int streaming = gw->stream_active && n_gpu_layers < n_active_layers;
+    int n_run = streaming ? n_active_layers : n_gpu_layers;
+    int n_slots = gw->stream_slots > 0 ? gw->stream_slots : 1;
+    stream_clear_handles(m);   /* anything left over from an abandoned ubatch is dead */
+    if (streaming && !stream_acquire_layer(m, n_gpu_layers, 0)) {
+        stream_clear_handles(m);
+        return -1;
+    }
+    for (int il = 0; il < n_run; il++) {
 #ifdef PICOLM_VIZ
         int l = viz_layer_permute(il);
 #else
@@ -6472,7 +6566,24 @@ static int _prefill_gpu_ubatch(model_t *m, run_state_t *s, gpu_weights_t *gw,
             picolm_gpu_batch_end(gpu_dev);
             picolm_gpu_batch_begin(gpu_dev);
         }
-        if (interrupt && *interrupt) return -1;
+        if (interrupt && *interrupt) { stream_clear_handles(m); return -1; }
+        if (streaming) {
+            /* Layer il-1's compute has been fully issued: its slot may be recycled.
+             * Layer il's weights were acquired one iteration ago (or before the loop
+             * for the first streamed layer), so while the GPU works on layer il the
+             * copy of layer il+1 is already in flight on backends that can overlap. */
+            if (il > n_gpu_layers)
+                picolm_gpu_stream_release((il - 1 - n_gpu_layers) % n_slots, gpu_dev);
+            if (il >= n_gpu_layers) {
+                picolm_gpu_stream_wait((il - n_gpu_layers) % n_slots, gpu_dev);
+                if (il + 1 < n_run &&
+                    !stream_acquire_layer(m, il + 1, (il + 1 - n_gpu_layers) % n_slots)) {
+                    stream_clear_handles(m);
+                    return -1;
+                }
+            }
+        }
+
         { char _ts_label[64]; snprintf(_ts_label, 64, "LAYER_%d_START", l); picolm_gpu_ts_write(_ts_label); }
         picolm_gpu_set_dbg_layer(l);
 
@@ -6817,9 +6928,10 @@ after_qkv:
             void *rope_cos_tbl = is_swa ? gw->rope_cos_swa_dev : gw->rope_cos_dev;
             void *rope_sin_tbl = is_swa ? gw->rope_sin_swa_dev : gw->rope_sin_dev;
             if (!rope_cos_tbl || !rope_sin_tbl) {
-                /* Missing SWA table: fail this ubatch so model_forward_prefill_gpu()
-                 * falls back to the CPU prefill, rather than indexing
-                 * NULL + pos*rope_half. */
+                /* Missing SWA table: return 0 (=success) so the caller falls back
+                 * to CPU prefill for the whole prompt, rather than indexing
+                 * NULL + pos*rope_half.  The non-zero return convention is
+                 * "hard failure" (abort); 0 means "try CPU instead". */
                 fprintf(stderr, "WARN: GPU prefill: no %s RoPE table for layer %d, "
                         "falling back to CPU prefill\n", is_swa ? "SWA" : "global", l);
                 return 0;
@@ -6842,12 +6954,19 @@ after_qkv:
          * would cache unrotated rows while Q gets rotated below. */
         if (s->kv_hadamard_k &&
             !picolm_gpu_hadamard_batched(bk, n_ubatch, n_kv_heads, head_dim,
-                                          s->kv_hadamard_size, 0, gpu_dev))
+                                          s->kv_hadamard_size, 0, gpu_dev)) {
+            /* TODO: return 0 here means "success" to the caller, which then
+             * falls back to CPU prefill.  This is intentional (the Hadamard
+             * kernel is optional) but the 0/non-zero convention is inverted
+             * for this path.  Clean up in a follow-up. */
             return 0;
+        }
         if (s->kv_hadamard_v &&
             !picolm_gpu_hadamard_batched(bv, n_ubatch, n_kv_heads, head_dim,
-                                          s->kv_hadamard_size, 0, gpu_dev))
+                                          s->kv_hadamard_size, 0, gpu_dev)) {
+            /* TODO: same as above -- return 0 = "try CPU" not "hard error". */
             return 0;
+        }
 
         /* bk/bv are contiguous kv_dim rows from matmul (y_stride_kv = kv_dim),
          * NOT strided at xb_stride. Use non-strided variant on all platforms. */        picolm_gpu_kv_store_dev_batched(1, attn_ord, start_pos, n_ubatch,
@@ -7145,6 +7264,7 @@ after_qkv:
 #endif
     }
     { char _ts_label[64]; snprintf(_ts_label, 64, "ALL_LAYERS_DONE"); picolm_gpu_ts_write(_ts_label); }
+    if (streaming) picolm_gpu_stream_release((n_run - 1 - n_gpu_layers) % n_slots, gpu_dev);
 
     /* End batch: submit + fence wait. Measure total GPU execution time,
      * then emit synthetic per-layer benchmark callbacks so the --benchmark
@@ -7153,6 +7273,7 @@ after_qkv:
     double _gpu_layer_t0 = ssm_now_ms();
     picolm_gpu_batch_end(gpu_dev);
     double _gpu_layer_total = ssm_now_ms() - _gpu_layer_t0;
+    stream_clear_handles(m);   /* the batch has retired; the slot views are dead */
     /* Debug: dump KV cache for layer 0, token 0 */
     if (getenv("PICOLM_DBG_KV")) {
         int kv_dim = n_kv_heads * head_dim;
@@ -7170,7 +7291,7 @@ after_qkv:
         }
     }
     double _gpu_per_layer = _gpu_layer_total / (double)c->n_layers;
-    for (int _bl = 0; _bl < n_gpu_layers; _bl++) {
+    for (int _bl = 0; _bl < n_run; _bl++) {
         _gpu_bench_emit(_bl, 1, _gpu_per_layer, 0, 0);
     }
 
@@ -7188,7 +7309,7 @@ after_qkv:
      * later D2H's bx[last token], normalises and projects, so the tail's
      * output must land back in bx or that epilogue would run on the GPU-range
      * residual and discard this work. */
-    if (n_gpu_layers < n_active_layers) {
+    if (!streaming && n_gpu_layers < n_active_layers) {
         picolm_gpu_sync(gpu_dev);
         float *xb_host = (float *)malloc((size_t)n_ubatch * dim * sizeof(float));
         float *tail_out = (float *)malloc((size_t)n_ubatch * dim * sizeof(float));
@@ -7234,6 +7355,8 @@ float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, in
         if (!w) { fprintf(stderr, "INFO: PICOLM_ATTN_PREFILL_CPU=1, falling through to CPU prefill\n"); w = 1; }
         return model_forward_prefill(m, tokens, n_tokens, start_pos, interrupt);
     }
+    /* DeepSeek V4.1: no GPU prefill path yet */
+    if (m->config.is_deepseek41) return NULL;
 #ifdef PICOLM_GPU
     /* Allow nsys to skip model upload: profile only this function */
 #ifdef PICOLM_CUDA
@@ -7280,6 +7403,33 @@ float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, in
     if (!gw->rope_cos_dev || !gw->rope_sin_dev) return model_forward_prefill(m, tokens, n_tokens, start_pos, interrupt);
     /* On Vulkan, GPU prefill writes KV cache to GPU memory only.
      * CPU decode needs CPU KV cache. Will flush at the end of this function. */
+
+    /* Weight streaming: the tail layers' KV for [0, start_pos) is owned by the HOST
+     * (CPU decode, and any CPU prefill fallback, write it there), but a streamed
+     * prefill attends over the DEVICE cache. Refresh the device copy first. Done
+     * unconditionally rather than tracked: it is a handful of whole-layer H2D copies
+     * (tens of ms) against seconds of chunk compute, and it stays correct no matter
+     * what rewrote the host cache (decode, --cache restore, rewind, checkpoint). */
+    if (gw->stream_active && start_pos > 0 && !getenv("PICOLM_STREAM_NO_KV_REFRESH")) {   /* debug knob: A/B the refresh */
+        if (!kv_mirror_ensure(m)) return model_forward_prefill(m, tokens, n_tokens, start_pos, interrupt);
+        model_config_t *sc = &m->config;
+        for (int l = gw->n_gpu_layers; l < sc->n_layers - sc->n_mtp_layers; l++) {
+            if (!(w->layers[l].is_attn_layer || !sc->has_ssm)) continue;
+            int ao = m->state.kv_layer_ordinal[l];
+            const void *k_rows = (const void *)(m->state.key_cache +
+                (size_t)ao * sc->max_seq_len * m->state.kv_row_size_k);
+            const void *v_rows = (const void *)(m->state.val_cache +
+                (size_t)ao * sc->max_seq_len * m->state.kv_row_size_v);
+            picolm_gpu_kv_upload_layer(1, ao, start_pos, k_rows, sc->n_kv_heads,
+                                       sc->head_dim, sc->max_seq_len, gpu_dev);
+            picolm_gpu_kv_upload_layer(0, ao, start_pos, v_rows, sc->n_kv_heads,
+                                       sc->head_dim, sc->max_seq_len, gpu_dev);
+        }
+        picolm_gpu_sync(gpu_dev);
+        if (getenv("PICOLM_STREAM_DEBUG"))
+            fprintf(stderr, "[stream] refreshed device KV of layers %d-%d for positions [0,%d)\n",
+                    gw->n_gpu_layers, sc->n_layers - sc->n_mtp_layers - 1, start_pos);
+    }
 
     /* Batch buffer pointers */
     float *bx = picolm_gpu_pipe_x_b(gpu_dev);
@@ -7369,6 +7519,7 @@ float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, in
                 bx, bxb, bq, bk, bv,
                 battn_out, bffn_norm, bgate, bup,
                 this_ubatch, ubatch_start_pos, interrupt);            if (ubatch_rc) {
+                stream_clear_handles(m);
                 free(host_embd);
                 return NULL;
             }
