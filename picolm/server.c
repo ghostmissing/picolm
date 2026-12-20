@@ -625,6 +625,7 @@ typedef struct picolm_checkpoint {
     uint8_t *data;            /* heap-allocated SSM state snapshot */
     struct picolm_checkpoint *next; /* linked list, ordered by n_tokens ascending */
     int is_protected;         /* 1: exempt from eviction (tail checkpoint) */
+    int is_tail;              /* end of a recent prompt: evicted only when nothing else can go */
 } picolm_checkpoint_t;
 
 /* Shared completion parameters (parsed from either OpenAI or llama.cpp JSON) */
@@ -850,10 +851,12 @@ static int checkpoint_evict_one(void) {
     /* Collect checkpoint positions and protection flags */
     int *tokens = alloca((size_t)n * sizeof(int));
     int *protected = alloca((size_t)n * sizeof(int));
+    int *tail = alloca((size_t)n * sizeof(int));
     int i = 0;
     for (picolm_checkpoint_t *cp = srv.checkpoints; cp; cp = cp->next) {
         tokens[i] = cp->n_tokens;
         protected[i] = cp->is_protected;
+        tail[i] = cp->is_tail;
         i++;
     }
 
@@ -873,8 +876,14 @@ static int checkpoint_evict_one(void) {
     double best_var = 1e30;
     int best_idx = -1;
 
+    /* Pass 0 keeps the ends of recent prompts (is_tail): a request that branches
+     * off an earlier prompt (regenerate, edit, a second tool step on the same
+     * prefix) restores from there instead of from near position 0. Pass 1
+     * takes them too when nothing else is left. */
+    for (int pass = 0; pass < 2 && best_idx < 0; pass++)
     for (int remove = 1; remove < n - 1; remove++) {
         if (protected[remove]) continue; /* skip protected */
+        if (pass == 0 && tail[remove]) continue;
         double sum_sq = 0;
         int gap_count = 0;
         for (int j = 0; j < n - 1; j++) {
@@ -1098,6 +1107,8 @@ static void checkpoint_rolling_update(int n_tokens) {
     fprintf(stderr, "  [ssm rolling checkpoint] updated (n_tokens=%d, %.1f ms)\n", n_tokens, creation_ms);
 }
 
+#define CHECKPOINT_TAILS 2
+
 /* Clear protection flags on all checkpoints.
  * Protection is a per-request concept: the tail is protected during decode so
  * eviction doesn't discard it.  Between requests the flag must be cleared,
@@ -1121,6 +1132,12 @@ static void checkpoint_protect_tail(void) {
     }
     if (last) {
         last->is_protected = 1;
+        /* Remember the last CHECKPOINT_TAILS prompt ends (see checkpoint_evict_one). */
+        last->is_tail = 1;
+        int seen = 0;
+        for (picolm_checkpoint_t *cp = srv.checkpoints; cp; cp = cp->next) seen += cp->is_tail;
+        for (picolm_checkpoint_t *cp = srv.checkpoints; cp && seen > CHECKPOINT_TAILS; cp = cp->next)
+            if (cp->is_tail && cp != last) { cp->is_tail = 0; seen--; }
         fprintf(stderr, "  [ssm checkpoint] protected tail checkpoint at n_tokens=%d\n", last->n_tokens);
     }
 }
@@ -3249,6 +3266,38 @@ static char *deepseek2_chat_build(cJSON *messages, const char *system_template) 
     return cb_release(&b, NULL);
 }
 
+/* GLM-5 / GLM-5-next chat (the GGUF's jinja, text-only subset):
+ *   [gMASK]<sop><|system|>S<|user|>U<|assistant|><think></think>A ... <|assistant|>
+ * Past assistant turns get an empty think block. The generation prompt ends in
+ * an empty think block too (no thinking) unless enable_thinking is set, as the
+ * template does with chat_template_kwargs.enable_thinking=false; GLM-5-next
+ * otherwise thinks at length before every reply. Tool calls are not rendered. */
+static char *glm5_chat_build(cJSON *messages, const char *system_template,
+                             int enable_thinking, size_t *out_len) {
+    int n = cJSON_GetArraySize(messages);
+    chat_buf_t b; cb_init(&b);
+    if (!b.buf) return NULL;
+    cb_append(&b, "[gMASK]<sop>");
+    if (system_template && *system_template) { cb_append(&b, "<|system|>"); cb_append(&b, system_template); }
+    const char *last_role = NULL;
+    for (int i = 0; i < n; i++) {
+        cJSON *msg = cJSON_GetArrayItem(messages, i);
+        cJSON *role = cJSON_GetObjectItem(msg, "role");
+        cJSON *content = cJSON_GetObjectItem(msg, "content");
+        const char *rs = role ? cJSON_GetStringValue(role) : NULL;
+        if (!rs) continue;
+        last_role = rs;
+        if (strcmp(rs, "system") == 0) cb_append(&b, "<|system|>");
+        else if (strcmp(rs, "assistant") == 0) cb_append(&b, "<|assistant|><think></think>");
+        else if (strcmp(rs, "tool") == 0) cb_append(&b, "<|observation|>");
+        else cb_append(&b, "<|user|>");
+        if (content) cb_append_json(&b, content);
+    }
+    if (!(last_role && strcmp(last_role, "assistant") == 0))
+        cb_append(&b, enable_thinking ? "<|assistant|>" : "<|assistant|><think></think>");
+    return cb_release(&b, out_len);
+}
+
 /* Convert chat messages to a prompt string.
  * Qwen models get the chatml template (verified correct for instruct Qwen);
  * Granite 4.x gets its im-start/im-end chatml; Mistral/Ministral 3 gets the
@@ -3256,16 +3305,23 @@ static char *deepseek2_chat_build(cJSON *messages, const char *system_template) 
  * Returns a malloc'd string. */
 static char *chat_to_prompt(cJSON *messages, const char *system_template,
                             int is_qwen, int is_granite, int is_mistral3,
-                            int is_deepseek2, size_t *out_len) {
+                            int is_deepseek2, int is_glm5, int enable_thinking,
+                            size_t *out_len) {
     if (out_len) *out_len = 0;
+    /* Builders without an out_len report their length by strlen (their output
+     * has no embedded NUL); without this the prompt went out empty. */
+    char *r = NULL;
     if (is_qwen)
         return qwen_chatml_build(messages, system_template, out_len);
-    if (is_granite)
-        return granite_chatml_build(messages, system_template);
-    if (is_mistral3)
-        return mistral3_chat_build(messages, system_template);
-    if (is_deepseek2)
-        return deepseek2_chat_build(messages, system_template);
+    if (is_glm5)
+        return glm5_chat_build(messages, system_template, enable_thinking, out_len);
+    if (is_granite) r = granite_chatml_build(messages, system_template);
+    else if (is_mistral3) r = mistral3_chat_build(messages, system_template);
+    else if (is_deepseek2) r = deepseek2_chat_build(messages, system_template);
+    if (r || is_granite || is_mistral3 || is_deepseek2) {
+        if (r && out_len) *out_len = strlen(r);
+        return r;
+    }
     size_t total_len = 0;
     int n_msgs = cJSON_GetArraySize(messages);
 
@@ -3325,6 +3381,7 @@ static char *chat_to_prompt(cJSON *messages, const char *system_template,
         }
     }
 
+    if (out_len) *out_len = strlen(prompt);
     return prompt;
 }
 
@@ -3514,10 +3571,16 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
         cJSON *sti = cJSON_GetObjectItem(req, "system_template");
         if (sti) sys_template = cJSON_GetStringValue(sti);
 
+        /* chat_template_kwargs.enable_thinking (llama.cpp/vLLM style); GLM-5 only */
+        int enable_thinking = 0;
+        cJSON *ctk = cJSON_GetObjectItem(req, "chat_template_kwargs");
+        cJSON *et = ctk ? cJSON_GetObjectItem(ctk, "enable_thinking") : NULL;
+        if (et && cJSON_IsBool(et)) enable_thinking = cJSON_IsTrue(et);
         chat_prompt = chat_to_prompt(messages, sys_template,
                                      model->config.is_qwen, model->config.is_granite,
                                      model->config.is_mistral3,
-                                     model->config.is_deepseek2, &prompt_len);
+                                     model->config.is_deepseek2, model->config.is_glm5,
+                                     enable_thinking, &prompt_len);
         if (!chat_prompt) {
             http_send(sock, 400, "application/json", "{\"error\":{\"message\":\"Failed to build prompt\"}}");
             cJSON_Delete(req);
