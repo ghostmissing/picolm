@@ -3875,15 +3875,12 @@ static int glm5_moe_ffn_batch_ep(const model_t *m, const glm5_layer_weights_t *g
      * GPU, streaming the layer's expert weights from RAM. Pays for its upload
      * only with enough tokens per chunk (PICOLM_GLM5_GPU_MOE_MIN, default 64). */
     {
-      /* The GPU expert kernels address up with the gate stride and row size:
-       * files that quantise gate and up differently (bartowski GLM-Steam v2
-       * Q6_K: gate Q6_K, up Q8_0) stay on the CPU here. */
-      if (gpu_moe_try && up_stride == gate_stride && lw->type_ffn_up_exps == lw->type_ffn_gate_exps) {
+      if (gpu_moe_try) {
           EPP_BEGIN(tg);
           moe_gpu_done = picolm_gpu_moe_experts(glm5_gpu_dev, NE, count, cursor, (int)pairs, D, FF, xg,
               lw->ffn_gate_exps, lw->ffn_up_exps, lw->ffn_down_exps,
               (int)lw->type_ffn_gate_exps, (int)lw->type_ffn_up_exps, (int)lw->type_ffn_down_exps,
-              gate_stride, down_stride, clamp_v, dwn);
+              gate_stride, up_stride, down_stride, clamp_v, dwn);
           EPP_END(tg, EPP_GATEUP);
       } }
 #endif
