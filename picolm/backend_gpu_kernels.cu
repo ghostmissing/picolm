@@ -7485,10 +7485,13 @@ int picolm_gpu_attention_decode_warp_launch(dim3 grid, gpuStream_t stream,
     int g = kv_mul <= 1 ? 1 : kv_mul <= 2 ? 2 : kv_mul <= 4 ? 4 : kv_mul <= 8 ? 8 : kv_mul <= 12 ? 12 : kv_mul <= 16 ? 16 : 0;
     /* F16 KV with at least 64 keys per split: the key-tile kernel (fewer keys
      * leave its 32-key tiles mostly empty; PICOLM_ATTN_DECODE_TILE=0: always
-     * the warp kernel) */
+     * the warp kernel). The tile kernel knows neither key spans (KV streaming)
+     * nor a V cache in another format or stride than K. */
     static int tile = -1;
     if (tile < 0) { const char *e = getenv("PICOLM_ATTN_DECODE_TILE"); tile = !(e && atoi(e) == 0); }
-    if (tile && (kv_type == 0 || kv_type == 1) && chunk_size >= 64) {
+    const int plain = t_lo == 0 && t_hi == pos + 1 && n_splits_total == n_splits && split_off == 0 &&
+                      kv_type_v == kv_type && kv_pos_stride_v_bytes == kv_pos_stride_bytes;
+    if (tile && plain && (kv_type == 0 || kv_type == 1) && chunk_size >= 64) {
 #define ADT_CASE(G, D) \
         if (g == G && head_dim == 32 * D) { \
             if (kv_type) picolm_gpu_attention_decode_tile_kernel<G, D, 1><<<grid, 128, 0, stream>>>( \
