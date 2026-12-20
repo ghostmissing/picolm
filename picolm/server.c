@@ -625,6 +625,7 @@ typedef struct picolm_checkpoint {
     uint8_t *data;            /* heap-allocated SSM state snapshot */
     struct picolm_checkpoint *next; /* linked list, ordered by n_tokens ascending */
     int is_protected;         /* 1: exempt from eviction (tail checkpoint) */
+    int is_tail;              /* end of a recent prompt: evicted only when nothing else can go */
 } picolm_checkpoint_t;
 
 /* Shared completion parameters (parsed from either OpenAI or llama.cpp JSON) */
@@ -850,10 +851,12 @@ static int checkpoint_evict_one(void) {
     /* Collect checkpoint positions and protection flags */
     int *tokens = alloca((size_t)n * sizeof(int));
     int *protected = alloca((size_t)n * sizeof(int));
+    int *tail = alloca((size_t)n * sizeof(int));
     int i = 0;
     for (picolm_checkpoint_t *cp = srv.checkpoints; cp; cp = cp->next) {
         tokens[i] = cp->n_tokens;
         protected[i] = cp->is_protected;
+        tail[i] = cp->is_tail;
         i++;
     }
 
@@ -873,8 +876,14 @@ static int checkpoint_evict_one(void) {
     double best_var = 1e30;
     int best_idx = -1;
 
+    /* Pass 0 keeps the ends of recent prompts (is_tail): a request that branches
+     * off an earlier prompt (regenerate, edit, a second tool step on the same
+     * prefix) restores from there instead of from near position 0. Pass 1
+     * takes them too when nothing else is left. */
+    for (int pass = 0; pass < 2 && best_idx < 0; pass++)
     for (int remove = 1; remove < n - 1; remove++) {
         if (protected[remove]) continue; /* skip protected */
+        if (pass == 0 && tail[remove]) continue;
         double sum_sq = 0;
         int gap_count = 0;
         for (int j = 0; j < n - 1; j++) {
@@ -1098,6 +1107,8 @@ static void checkpoint_rolling_update(int n_tokens) {
     fprintf(stderr, "  [ssm rolling checkpoint] updated (n_tokens=%d, %.1f ms)\n", n_tokens, creation_ms);
 }
 
+#define CHECKPOINT_TAILS 2
+
 /* Clear protection flags on all checkpoints.
  * Protection is a per-request concept: the tail is protected during decode so
  * eviction doesn't discard it.  Between requests the flag must be cleared,
@@ -1121,6 +1132,12 @@ static void checkpoint_protect_tail(void) {
     }
     if (last) {
         last->is_protected = 1;
+        /* Remember the last CHECKPOINT_TAILS prompt ends (see checkpoint_evict_one). */
+        last->is_tail = 1;
+        int seen = 0;
+        for (picolm_checkpoint_t *cp = srv.checkpoints; cp; cp = cp->next) seen += cp->is_tail;
+        for (picolm_checkpoint_t *cp = srv.checkpoints; cp && seen > CHECKPOINT_TAILS; cp = cp->next)
+            if (cp->is_tail && cp != last) { cp->is_tail = 0; seen--; }
         fprintf(stderr, "  [ssm checkpoint] protected tail checkpoint at n_tokens=%d\n", last->n_tokens);
     }
 }
