@@ -2723,7 +2723,7 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                      * Only announce the split for models that can actually run a GPU
                      * layer: for a vetoed architecture nothing goes to the GPU, so the
                      * message would claim a split that does not exist. */
-                    if (eligible && m->gpu.n_gpu_layers < c->n_layers - c->n_mtp_layers) {
+                    if (eligible && m->gpu.n_gpu_layers > 0 && m->gpu.n_gpu_layers < c->n_layers - c->n_mtp_layers) {
                         fprintf(stderr, "INFO: -ngl split: layers 0-%d GPU, %d-%d CPU\n",
                                 m->gpu.n_gpu_layers - 1, m->gpu.n_gpu_layers, c->n_layers - 1);
                     }
