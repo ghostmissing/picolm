@@ -5197,6 +5197,10 @@ void model_free(model_t *m) {
         if (gl->ffn_up) { picolm_gpu_tensor_free(gl->ffn_up); gl->ffn_up = NULL; }
         if (gl->ffn_down) { picolm_gpu_tensor_free(gl->ffn_down); gl->ffn_down = NULL; }
     }
+    {
+        extern void glm5_gpu_free_pinned_experts(void);
+        glm5_gpu_free_pinned_experts();
+    }
     picolm_gpu_shutdown();
 #endif
     for (int i = 0; i < MAX_LAYERS; i++)
