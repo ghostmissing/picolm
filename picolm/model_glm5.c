@@ -2921,6 +2921,7 @@ static void glm5_moe_ffn_ex(const model_t *m, const glm5_layer_weights_t *gw,
     memset(out, 0, D * sizeof(float));
     {
         const size_t gate_stride = (size_t)FF * gguf_type_row_size(lw->type_ffn_gate_exps, D);
+        const size_t up_stride   = (size_t)FF * gguf_type_row_size(lw->type_ffn_up_exps, D);
         const size_t down_stride = (size_t)D * gguf_type_row_size(lw->type_ffn_down_exps, FF);
         float *gate_b = s->gate_batch;                  /* [FF][AK] */
         float *up_b   = s->up_batch;                    /* [FF][AK] */
@@ -2940,7 +2941,7 @@ static void glm5_moe_ffn_ex(const model_t *m, const glm5_layer_weights_t *gw,
             nj++;
             jobs[nj].out   = up_b + (size_t)k * FF;
             jobs[nj].x     = cur;
-            jobs[nj].W     = (const uint8_t *)lw->ffn_up_exps + (size_t)e * gate_stride;
+            jobs[nj].W     = (const uint8_t *)lw->ffn_up_exps + (size_t)e * up_stride;
             jobs[nj].n     = D;
             jobs[nj].d     = FF;
             jobs[nj].qtype = lw->type_ffn_up_exps;
@@ -3178,6 +3179,7 @@ static void glm5_moe_ffn_batch_ref(const model_t *m, const glm5_layer_weights_t 
     memset(out_b, 0, (size_t)NT * D * sizeof(float));
 
     size_t gate_stride = (size_t)FF * gguf_type_row_size(lw->type_ffn_gate_exps, D);
+    size_t up_stride   = (size_t)FF * gguf_type_row_size(lw->type_ffn_up_exps, D);
     size_t down_stride = (size_t)D * gguf_type_row_size(lw->type_ffn_down_exps, FF);
 
     /* Gather activations for one expert into a contiguous [count][D] block so
@@ -3192,7 +3194,7 @@ static void glm5_moe_ffn_batch_ref(const model_t *m, const glm5_layer_weights_t 
                        (size_t)D * sizeof(float));
 
             const void *gate_w = (const uint8_t *)lw->ffn_gate_exps + (size_t)e * gate_stride;
-            const void *up_w   = (const uint8_t *)lw->ffn_up_exps   + (size_t)e * gate_stride;
+            const void *up_w   = (const uint8_t *)lw->ffn_up_exps   + (size_t)e * up_stride;
             const void *down_w = (const uint8_t *)lw->ffn_down_exps + (size_t)e * down_stride;
 
             /* One read of this expert's gate+up, GEMM'd against all its tokens.
@@ -3373,14 +3375,14 @@ static void ep_swiglu_task(int b, void *vp) {
 }
 
 typedef struct { const layer_weights_t *lw; const int *single; const int *cursor;
-                 const float *xg; float *gu, *gu2, *dwn; size_t gate_stride, down_stride;
+                 const float *xg; float *gu, *gu2, *dwn; size_t gate_stride, up_stride, down_stride;
                  int D, FF; int phase; } ep_single_t;
 static void ep_single_task(int i, void *vp) {
     const ep_single_t *x = (const ep_single_t *)vp;
     const int e = x->single[i], pos = x->cursor[e];
     if (x->phase == 0) {
         const void *gate_w = (const uint8_t *)x->lw->ffn_gate_exps + (size_t)e * x->gate_stride;
-        const void *up_w   = (const uint8_t *)x->lw->ffn_up_exps   + (size_t)e * x->gate_stride;
+        const void *up_w   = (const uint8_t *)x->lw->ffn_up_exps   + (size_t)e * x->up_stride;
         matmul(x->gu  + (size_t)pos * x->FF, x->xg + (size_t)pos * x->D, gate_w, x->D, x->FF, x->lw->type_ffn_gate_exps);
         matmul(x->gu2 + (size_t)pos * x->FF, x->xg + (size_t)pos * x->D, up_w,   x->D, x->FF, x->lw->type_ffn_up_exps);
     } else {
@@ -3434,7 +3436,7 @@ static int ep_grow(void **p, size_t *cap, size_t bytes) {
 typedef struct {
     const float *cur_b; const int *bucket; const int *count; const int *cursor;
     float *xbuf, *gu, *gu2, *dwn, *slot_out;
-    size_t gate_stride, down_stride;
+    size_t gate_stride, up_stride, down_stride;
     int D, FF, AK; gguf_type_t gate_t, up_t, down_t;
     float clamp_v;
     const void *gate_exps, *up_exps, *down_exps;
@@ -3470,7 +3472,7 @@ static void glm5_ep_expert_task(int e, void *vp)
                (size_t)x->D * sizeof(float));
 
     const void *gate_w = (const uint8_t *)x->gate_exps + (size_t)e * x->gate_stride;
-    const void *up_w   = (const uint8_t *)x->up_exps   + (size_t)e * x->gate_stride;
+    const void *up_w   = (const uint8_t *)x->up_exps   + (size_t)e * x->up_stride;
     const void *down_w = (const uint8_t *)x->down_exps + (size_t)e * x->down_stride;
 
     if (n_e == 1) {
@@ -3623,6 +3625,7 @@ static int glm5_moe_ffn_batch_ep_any(const model_t *m, const glm5_layer_weights_
      * The batched path needs a gather buffer laid out exactly like the bucket
      * (pos, not i) because the job list addresses experts by cursor[e]. */
     const size_t gate_stride = (size_t)FF * gguf_type_row_size(lw->type_ffn_gate_exps, D);
+    const size_t up_stride   = (size_t)FF * gguf_type_row_size(lw->type_ffn_up_exps, D);
     const size_t down_stride = (size_t)D  * gguf_type_row_size(lw->type_ffn_down_exps, FF);
 
     int use_batched = tensor_matmul_batch_multi_ok(lw->type_ffn_gate_exps, D, FF) &&
@@ -3668,7 +3671,7 @@ static int glm5_moe_ffn_batch_ep_any(const model_t *m, const glm5_layer_weights_
                                       (const uint8_t *)lw->ffn_gate_exps + (size_t)e * gate_stride,
                                       n_e, D, FF, lw->type_ffn_gate_exps };
             jobs[nj++] = (mm_bjob_t){ gu2 + (size_t)pos * FF, xbuf + (size_t)pos * D,
-                                      (const uint8_t *)lw->ffn_up_exps + (size_t)e * gate_stride,
+                                      (const uint8_t *)lw->ffn_up_exps + (size_t)e * up_stride,
                                       n_e, D, FF, lw->type_ffn_up_exps };
         }
         /* Single-row experts still need matmul() -- but that is a serial call,
@@ -3691,7 +3694,7 @@ static int glm5_moe_ffn_batch_ep_any(const model_t *m, const glm5_layer_weights_
             const float *xin = xbuf + (size_t)pos * D;
             matmul(g, xin, (const uint8_t *)lw->ffn_gate_exps + (size_t)e * gate_stride,
                    D, FF, lw->type_ffn_gate_exps);
-            matmul(u, xin, (const uint8_t *)lw->ffn_up_exps + (size_t)e * gate_stride,
+            matmul(u, xin, (const uint8_t *)lw->ffn_up_exps + (size_t)e * up_stride,
                    D, FF, lw->type_ffn_up_exps);
             for (int j = 0; j < FF; j++) {
                 float gv = g[j], uv = u[j];
@@ -3769,7 +3772,7 @@ static int glm5_moe_ffn_batch_ep_any(const model_t *m, const glm5_layer_weights_
         /* Per-expert fallback (see the comment above on why this is slow). */
         ep_task_t ctx = { cur_b, bucket, count, cursor,
                           xbuf, gu, gu2, dwn, slot_out,
-                          gate_stride, down_stride,
+                          gate_stride, up_stride, down_stride,
                           D, FF, AK, lw->type_ffn_gate_exps, lw->type_ffn_up_exps, lw->type_ffn_down_exps,
                           clamp_v, lw->ffn_gate_exps, lw->ffn_up_exps, lw->ffn_down_exps };
         tensor_parallel_for(NE, glm5_ep_expert_task, &ctx);
@@ -3863,15 +3866,19 @@ static int glm5_moe_ffn_batch_ep(const model_t *m, const glm5_layer_weights_t *g
     EPP_END(t1, EPP_BUCKET);
 
     const size_t gate_stride = (size_t)FF * gguf_type_row_size(lw->type_ffn_gate_exps, D);
+    const size_t up_stride   = (size_t)FF * gguf_type_row_size(lw->type_ffn_up_exps, D);
     const size_t down_stride = (size_t)D  * gguf_type_row_size(lw->type_ffn_down_exps, FF);
-    ep_single_t sc = { lw, single, cursor, xg, gu, gu2, dwn, gate_stride, down_stride, D, FF, 0 };
+    ep_single_t sc = { lw, single, cursor, xg, gu, gu2, dwn, gate_stride, up_stride, down_stride, D, FF, 0 };
     int moe_gpu_done = 0;
 #ifdef PICOLM_GPU
     /* PICOLM_GPU hybrid: gate/up, SwiGLU and down of every routed expert on the
      * GPU, streaming the layer's expert weights from RAM. Pays for its upload
      * only with enough tokens per chunk (PICOLM_GLM5_GPU_MOE_MIN, default 64). */
     {
-      if (gpu_moe_try) {
+      /* The GPU expert kernels address up with the gate stride and row size:
+       * files that quantise gate and up differently (bartowski GLM-Steam v2
+       * Q6_K: gate Q6_K, up Q8_0) stay on the CPU here. */
+      if (gpu_moe_try && up_stride == gate_stride && lw->type_ffn_up_exps == lw->type_ffn_gate_exps) {
           EPP_BEGIN(tg);
           moe_gpu_done = picolm_gpu_moe_experts(glm5_gpu_dev, NE, count, cursor, (int)pairs, D, FF, xg,
               lw->ffn_gate_exps, lw->ffn_up_exps, lw->ffn_down_exps,
@@ -3894,7 +3901,7 @@ static int glm5_moe_ffn_batch_ep(const model_t *m, const glm5_layer_weights_t *g
           jobs[nj++] = (mm_bjob_t){ gu  + (size_t)pos * FF, xg + (size_t)pos * D,
                                     (const uint8_t *)lw->ffn_gate_exps + (size_t)e * gate_stride, count[e], D, FF, lw->type_ffn_gate_exps };
           jobs[nj++] = (mm_bjob_t){ gu2 + (size_t)pos * FF, xg + (size_t)pos * D,
-                                    (const uint8_t *)lw->ffn_up_exps   + (size_t)e * gate_stride, count[e], D, FF, lw->type_ffn_up_exps };
+                                    (const uint8_t *)lw->ffn_up_exps   + (size_t)e * up_stride, count[e], D, FF, lw->type_ffn_up_exps };
       }
       if (nj && !tensor_matmul_batch_multi(jobs, nj))
           for (int j = 0; j < nj; j++) matmul_batch(jobs[j].out, jobs[j].x, jobs[j].n_batch, jobs[j].W, jobs[j].n, jobs[j].d, jobs[j].qtype); }
