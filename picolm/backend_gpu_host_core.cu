@@ -3463,7 +3463,10 @@ moe_expert_loop(gpu_device_ctx_t *ctx, int device, int di, int NE, const int *co
                 uint8_t *dg, uint8_t *du, uint8_t *dd,
                 const void *gate_w, const void *up_w, const void *down_w,
                 int qt_gate, int qt_up, int qt_down,
-                size_t gate_stride, size_t down_stride, float clamp_v, int resident = 0, int allow_grouped = 0) {
+                size_t gate_stride, size_t down_stride, float clamp_v, int resident = 0, int allow_grouped = 0,
+                size_t up_stride_ = 0) {
+    /* up_stride_: per-expert bytes of up when its type differs from gate's (0: same as gate). */
+    const size_t us = up_stride_ ? up_stride_ : gate_stride;
     /* resident: dg/du/dd already hold this layer's experts (prefetched; the
      * caller made ctx->stream wait for them), grouped path only. */
     /* Weights go up on a second stream, one expert at a time, so expert e's
@@ -3527,7 +3530,7 @@ moe_expert_loop(gpu_device_ctx_t *ctx, int device, int di, int NE, const int *co
             if (!count[e]) continue;
             if (!gpu_ok(gpuMemcpyAsync(dg + e * gate_stride, (const uint8_t *)gate_w + e * gate_stride, gate_stride,
                                        gpuMemcpyHostToDevice, cs[di]), "moe H2D gate") ||
-                !gpu_ok(gpuMemcpyAsync(du + e * gate_stride, (const uint8_t *)up_w + e * gate_stride, gate_stride,
+                !gpu_ok(gpuMemcpyAsync(du + e * us, (const uint8_t *)up_w + e * us, us,
                                        gpuMemcpyHostToDevice, cs[di]), "moe H2D up") ||
                 !gpu_ok(gpuMemcpyAsync(dd + e * down_stride, (const uint8_t *)down_w + e * down_stride, down_stride,
                                        gpuMemcpyHostToDevice, cs[di]), "moe H2D down"))
@@ -3554,7 +3557,7 @@ moe_expert_loop(gpu_device_ctx_t *ctx, int device, int di, int NE, const int *co
         if (!picolm_kq_q8_K_matmul_hmma_grouped_launch(qt_gate, g1, ctx->stream, dgu, ctx->q8_xq, ctx->q8_xd, bs,
                 dg, pairs, D, FF, (int)(gate_stride / FF), FF, d_tiles[di], gate_stride) ||
             !picolm_kq_q8_K_matmul_hmma_grouped_launch(qt_up, g1, ctx->stream, dgu2, ctx->q8_xq, ctx->q8_xd, bs,
-                du, pairs, D, FF, (int)(gate_stride / FF), FF, d_tiles[di], gate_stride)) return 0;
+                du, pairs, D, FF, (int)(us / FF), FF, d_tiles[di], us)) return 0;
         const size_t m = (size_t)pairs * FF;
         unsigned nb = (unsigned)((m + 255) / 256); if (nb > 4096) nb = 4096;
         picolm_glm5_swiglu_kernel<<<nb, 256, 0, ctx->stream>>>(dgu, dgu2, m, clamp_v);
@@ -3603,7 +3606,7 @@ moe_expert_loop(gpu_device_ctx_t *ctx, int device, int di, int NE, const int *co
                 if (!count[e]) continue;
                 if (!gpu_ok(gpuMemcpyAsync(dg + e * gate_stride, (const uint8_t *)gate_w + e * gate_stride, gate_stride,
                                            gpuMemcpyHostToDevice, cs[di]), "moe H2D gate") ||
-                    !gpu_ok(gpuMemcpyAsync(du + e * gate_stride, (const uint8_t *)up_w + e * gate_stride, gate_stride,
+                    !gpu_ok(gpuMemcpyAsync(du + e * us, (const uint8_t *)up_w + e * us, us,
                                            gpuMemcpyHostToDevice, cs[di]), "moe H2D up") ||
                     !gpu_ok(gpuMemcpyAsync(dd + e * down_stride, (const uint8_t *)down_w + e * down_stride, down_stride,
                                            gpuMemcpyHostToDevice, cs[di]), "moe H2D down"))
@@ -3619,7 +3622,7 @@ moe_expert_loop(gpu_device_ctx_t *ctx, int device, int di, int NE, const int *co
             const int pos = cursor[e], n = count[e];
             if (!picolm_dequant_f16_launch(ctx->stream, W0, dg + (size_t)e * gate_stride, qt_gate, D, FF, rg) ||
                 !picolm_h16_gemm_launch(ctx->stream, dgu + (size_t)pos * FF, W0, X + (size_t)pos * D, xsc + pos, n, D, FF, FF) ||
-                !picolm_dequant_f16_launch(ctx->stream, W0, du + (size_t)e * gate_stride, qt_up, D, FF, rg) ||
+                !picolm_dequant_f16_launch(ctx->stream, W0, du + (size_t)e * us, qt_up, D, FF, (int)(us / FF)) ||
                 !picolm_h16_gemm_launch(ctx->stream, dgu2 + (size_t)pos * FF, W0, X + (size_t)pos * D, xsc + pos, n, D, FF, FF))
                 return 0;
         }
@@ -3641,7 +3644,7 @@ moe_expert_loop(gpu_device_ctx_t *ctx, int device, int di, int NE, const int *co
     picolm_gpu_tensor_t tg, tu, td;
     memset(&tg, 0, sizeof tg); tg.qtype = (gguf_type_t)qt_gate; tg.I = D; tg.O = FF; tg.device = device;
     tg.row_bytes = gate_stride / FF; tg.block_size = gguf_block_size((gguf_type_t)qt_gate);
-    tu = tg; tu.qtype = (gguf_type_t)qt_up; tu.block_size = gguf_block_size((gguf_type_t)qt_up);
+    tu = tg; tu.qtype = (gguf_type_t)qt_up; tu.block_size = gguf_block_size((gguf_type_t)qt_up); tu.row_bytes = us / FF;
     memset(&td, 0, sizeof td); td.qtype = (gguf_type_t)qt_down; td.I = FF; td.O = D; td.device = device;
     td.row_bytes = down_stride / D; td.block_size = gguf_block_size((gguf_type_t)qt_down);
     for (int e = 0; e < NE; e++) {
@@ -3649,7 +3652,7 @@ moe_expert_loop(gpu_device_ctx_t *ctx, int device, int di, int NE, const int *co
         const size_t pos = (size_t)cursor[e], n = (size_t)count[e];
         if (!resident && (!gpu_ok(gpuMemcpyAsync(dg + e * gate_stride, (const uint8_t *)gate_w + e * gate_stride, gate_stride,
                                    gpuMemcpyHostToDevice, cs[di]), "moe H2D gate") ||
-            !gpu_ok(gpuMemcpyAsync(du + e * gate_stride, (const uint8_t *)up_w + e * gate_stride, gate_stride,
+            !gpu_ok(gpuMemcpyAsync(du + e * us, (const uint8_t *)up_w + e * us, us,
                                    gpuMemcpyHostToDevice, cs[di]), "moe H2D up") ||
             !gpu_ok(gpuMemcpyAsync(dd + e * down_stride, (const uint8_t *)down_w + e * down_stride, down_stride,
                                    gpuMemcpyHostToDevice, cs[di]), "moe H2D down") ||
@@ -3657,7 +3660,7 @@ moe_expert_loop(gpu_device_ctx_t *ctx, int device, int di, int NE, const int *co
             !gpu_ok(gpuStreamWaitEvent(ctx->stream, cev[di], 0), "moe copy wait")))
             return 0;
         tg.weights = dg + (size_t)e * gate_stride;
-        tu.weights = du + (size_t)e * gate_stride;
+        tu.weights = du + (size_t)e * us;
         td.weights = dd + (size_t)e * down_stride;
         if (!picolm_gpu_matmul_dev(&tg, dgu + pos * FF, dxg + pos * D, (int)n, device, 0, 0) ||
             !picolm_gpu_matmul_dev(&tu, dgu2 + pos * FF, dxg + pos * D, (int)n, device, 0, 0)) return 0;
@@ -3696,24 +3699,25 @@ picolm_gpu_moe_experts(int device, int NE, const int *count, const int *cursor, 
                        int D, int FF, const float *xg,
                        const void *gate_w, const void *up_w, const void *down_w,
                        int qt_gate, int qt_up, int qt_down,
-                       size_t gate_stride, size_t down_stride, float clamp_v, float *dwn) {
+                       size_t gate_stride, size_t up_stride, size_t down_stride, float clamp_v, float *dwn) {
     if (NE < 1 || pairs < 1 || D < 1 || FF < 1) return 0;
     gpu_device_ctx_t *ctx = find_ctx(device);
     if (!ctx || !select_ctx(ctx)) return 0;
     if (!moe_types_ok(ctx, qt_gate, qt_up, qt_down)) return 0;
     if (!gguf_block_size((gguf_type_t)qt_gate) && qt_gate > 1) return 0;
-    const size_t wbytes = (size_t)NE * (2 * gate_stride + down_stride);
+    const size_t wbytes = (size_t)NE * (gate_stride + up_stride + down_stride);
     const size_t abytes = ((size_t)pairs * (2 * (size_t)D + 2 * (size_t)FF)) * sizeof(float);
     const int di = device < PICOLM_GPU_MAX_DEVICES ? device : 0;
     uint8_t *wb; float *ab;
     if (!moe_buffers(di, wbytes, abytes, &wb, &ab)) return 0;
-    uint8_t *dg = wb, *du = dg + (size_t)NE * gate_stride, *dd = du + (size_t)NE * gate_stride;
+    uint8_t *dg = wb, *du = dg + (size_t)NE * gate_stride, *dd = du + (size_t)NE * up_stride;
     float *dxg = ab, *dgu = dxg + (size_t)pairs * D, *dgu2 = dgu + (size_t)pairs * FF,
           *ddwn = dgu2 + (size_t)pairs * FF;
     if (!gpu_ok(gpuMemcpyAsync(dxg, xg, (size_t)pairs * D * sizeof(float), gpuMemcpyHostToDevice, ctx->stream), "moe H2D x"))
         return 0;
     if (!moe_expert_loop(ctx, device, di, NE, count, cursor, D, FF, dxg, dgu, dgu2, ddwn, dg, du, dd,
-                         gate_w, up_w, down_w, qt_gate, qt_up, qt_down, gate_stride, down_stride, clamp_v))
+                         gate_w, up_w, down_w, qt_gate, qt_up, qt_down, gate_stride, down_stride, clamp_v,
+                         0, 0, up_stride))
         return 0;
     if (!gpu_ok(gpuStreamSynchronize(ctx->stream), "moe sync")) return 0;
     return gpu_ok(gpuMemcpy(dwn, ddwn, (size_t)pairs * D * sizeof(float), gpuMemcpyDeviceToHost), "moe D2H");

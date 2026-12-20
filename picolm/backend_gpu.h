@@ -709,7 +709,7 @@ int picolm_gpu_moe_experts(int device, int NE, const int *count, const int *curs
                            int D, int FF, const float *xg,
                            const void *gate_w, const void *up_w, const void *down_w,
                            int qt_gate, int qt_up, int qt_down,
-                           size_t gate_stride, size_t down_stride, float clamp_v, float *dwn);
+                           size_t gate_stride, size_t up_stride, size_t down_stride, float clamp_v, float *dwn);
 int picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *cursor, int pairs,
                               int n, int K, int D, int FF, const float *x_dev, int x_stride,
                               const int *src, const int *slot, const float *w,

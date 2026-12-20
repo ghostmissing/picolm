@@ -3875,15 +3875,12 @@ static int glm5_moe_ffn_batch_ep(const model_t *m, const glm5_layer_weights_t *g
      * GPU, streaming the layer's expert weights from RAM. Pays for its upload
      * only with enough tokens per chunk (PICOLM_GLM5_GPU_MOE_MIN, default 64). */
     {
-      /* The GPU expert kernels address up with the gate stride and row size:
-       * files that quantise gate and up differently (bartowski GLM-Steam v2
-       * Q6_K: gate Q6_K, up Q8_0) stay on the CPU here. */
-      if (gpu_moe_try && up_stride == gate_stride && lw->type_ffn_up_exps == lw->type_ffn_gate_exps) {
+      if (gpu_moe_try) {
           EPP_BEGIN(tg);
           moe_gpu_done = picolm_gpu_moe_experts(glm5_gpu_dev, NE, count, cursor, (int)pairs, D, FF, xg,
               lw->ffn_gate_exps, lw->ffn_up_exps, lw->ffn_down_exps,
               (int)lw->type_ffn_gate_exps, (int)lw->type_ffn_up_exps, (int)lw->type_ffn_down_exps,
-              gate_stride, down_stride, clamp_v, dwn);
+              gate_stride, up_stride, down_stride, clamp_v, dwn);
           EPP_END(tg, EPP_GATEUP);
       } }
 #endif
@@ -7075,6 +7072,8 @@ size_t model_glm5_state_restore(model_t *m, const uint8_t *buf, size_t buf_size,
 }
 
 #ifdef PICOLM_GPU
+static int glm5_pin_failed = 0;   /* a split of the mapping could not be pinned */
+
 /* PICOLM_GPU=1: allow every non-expert weight for the matmul_batch GPU
  * registry (tensor_gpu_allow), so the batched prefill projections -- KDA
  * q/k/v and gates, MLA q/kv/out, hyper-connection fn, dense FFN, shared
@@ -7083,6 +7082,65 @@ size_t model_glm5_state_restore(model_t *m, const uint8_t *buf, size_t buf_size,
  * slices made 64 small synchronous GPU calls per chunk, slower than the CPU
  * (v_b 11.5 -> 39 ms per layer on a V100), so they stay on the CPU until
  * they can run as one batched call. Returns the number of weights allowed. */
+typedef struct { uint8_t *dst; const uint8_t *src; size_t n, chunk; } glm5_pcopy_t;
+static void glm5_pcopy_task(int i, void *vp) {
+    const glm5_pcopy_t *x = (const glm5_pcopy_t *)vp;
+    const size_t o = (size_t)i * x->chunk, k = o + x->chunk > x->n ? x->n - o : x->chunk;
+    memcpy(x->dst + o, x->src + o, k);
+}
+
+/* Where the mapping could not be pinned (e.g. in a container), copy the routed
+ * experts into page-locked buffers instead, as llama.cpp's CUDA_Host buffer does:
+ * the prefill's expert streaming then DMAs at full PCIe speed (A40 host: 26 GB/s
+ * pinned vs ~5 GB/s from the pageable mapping). Uses RAM on top of the page
+ * cache, so it stops at MemAvailable minus PICOLM_GPU_PIN_RESERVE_MB (8192);
+ * PICOLM_GPU_PIN_COPY=0 turns it off. */
+static void glm5_copy_experts_pinned(model_t *m) {
+    const char *e = getenv("PICOLM_GPU_PIN_COPY");
+    if (e && atoi(e) == 0) return;
+    const model_config_t *c = &m->config;
+    size_t cap = (size_t)-1;
+    {
+        const char *rs = getenv("PICOLM_GPU_PIN_RESERVE_MB");
+        const size_t res = (size_t)(rs ? atol(rs) : 8192) << 20;
+        FILE *mi = fopen("/proc/meminfo", "r");
+        if (mi) {
+            char ln[256]; unsigned long long kb = 0;
+            while (fgets(ln, sizeof ln, mi))
+                if (sscanf(ln, "MemAvailable: %llu kB", &kb) == 1) break;
+            fclose(mi);
+            if (kb) cap = (size_t)kb * 1024 > res ? (size_t)kb * 1024 - res : 0;
+        }
+    }
+    const double t0 = glm5_prof_now();
+    size_t done = 0; int nl = 0, all = 0;
+    for (int l = 0; l < c->n_layers; l++) {
+        layer_weights_t *lw = &m->weights.layers[l];
+        if (!lw->ffn_gate_exps || !lw->ffn_up_exps || !lw->ffn_down_exps) continue;
+        all++;
+        const void **pp[3] = { &lw->ffn_gate_exps, &lw->ffn_up_exps, &lw->ffn_down_exps };
+        const size_t sz[3] = {
+            (size_t)c->n_expert * c->n_ff_exp * gguf_type_row_size(lw->type_ffn_gate_exps, c->n_embd),
+            (size_t)c->n_expert * c->n_ff_exp * gguf_type_row_size(lw->type_ffn_up_exps, c->n_embd),
+            (size_t)c->n_expert * c->n_embd * gguf_type_row_size(lw->type_ffn_down_exps, c->n_ff_exp) };
+        if (done + sz[0] + sz[1] + sz[2] > cap) break;
+        void *buf[3] = { NULL, NULL, NULL };
+        int ok = 1;
+        for (int k = 0; k < 3 && ok; k++) ok = (buf[k] = picolm_gpu_host_alloc(sz[k], glm5_gpu_dev)) != NULL;
+        if (!ok) break;   /* leaks at most two buffers of one layer; pinned RAM is the limit anyway */
+        for (int k = 0; k < 3; k++) {
+            glm5_pcopy_t pc = { (uint8_t *)buf[k], (const uint8_t *)*pp[k], sz[k], (size_t)64 << 20 };
+            tensor_parallel_for((int)((sz[k] + pc.chunk - 1) / pc.chunk), glm5_pcopy_task, &pc);
+            *pp[k] = buf[k];
+            done += sz[k];
+        }
+        nl++;
+    }
+    if (nl)
+        fprintf(stderr, "INFO: GLM-5: copied the routed experts of %d/%d layers into pinned memory (%.1f GB, %.1f s)\n",
+                nl, all, done / 1e9, (glm5_prof_now() - t0) / 1000.0);
+}
+
 int glm5_gpu_allow_weights(model_t *m, int device) {
     const model_config_t *c = &m->config;
     glm5_gpu_dev = device;
@@ -7118,11 +7176,13 @@ int glm5_gpu_allow_weights(model_t *m, int device) {
             for (int i = 0; i < ns; i++) {
                 void *pa = m->n_splits > 0 ? m->splits[i].mmap_addr : m->mmap_addr;
                 size_t ps = m->n_splits > 0 ? m->splits[i].mmap_size : m->mmap_size;
-                if (picolm_gpu_pin_host(pa, ps)) pinned += ps;
+                if (picolm_gpu_pin_host(pa, ps)) pinned += ps; else glm5_pin_failed = 1;
             }
             if (pinned)
                 fprintf(stderr, "INFO: GLM-5: pinned %.1f GB of model mapping for expert streaming (%.1f s)\n",
                         pinned / 1e9, (glm5_prof_now() - t0) / 1000.0);
+            if (glm5_pin_failed)
+                glm5_copy_experts_pinned(m);
         }
     }
     return n;
