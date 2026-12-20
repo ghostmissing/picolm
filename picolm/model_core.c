@@ -2723,7 +2723,7 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                      * Only announce the split for models that can actually run a GPU
                      * layer: for a vetoed architecture nothing goes to the GPU, so the
                      * message would claim a split that does not exist. */
-                    if (eligible && m->gpu.n_gpu_layers < c->n_layers - c->n_mtp_layers) {
+                    if (eligible && m->gpu.n_gpu_layers > 0 && m->gpu.n_gpu_layers < c->n_layers - c->n_mtp_layers) {
                         fprintf(stderr, "INFO: -ngl split: layers 0-%d GPU, %d-%d CPU\n",
                                 m->gpu.n_gpu_layers - 1, m->gpu.n_gpu_layers, c->n_layers - 1);
                     }
@@ -5196,6 +5196,10 @@ void model_free(model_t *m) {
         if (gl->exp_down) { picolm_gpu_tensor_free(gl->exp_down); gl->exp_down = NULL; }
         if (gl->ffn_up) { picolm_gpu_tensor_free(gl->ffn_up); gl->ffn_up = NULL; }
         if (gl->ffn_down) { picolm_gpu_tensor_free(gl->ffn_down); gl->ffn_down = NULL; }
+    }
+    {
+        extern void glm5_gpu_free_pinned_experts(void);
+        glm5_gpu_free_pinned_experts();
     }
     picolm_gpu_shutdown();
 #endif

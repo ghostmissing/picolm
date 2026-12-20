@@ -119,13 +119,25 @@ static void moe_expert_worker(int i, void *vctx) {
 
     /* Scale by expert weight */
 #ifdef PICOLM_AVX512
-    /* (Was 16-wide stores at offsets 0/8 per 16-step: overlapping, so 8 of
-     * every 16 values were scaled twice.) */
-    for (int d = 0; d < dim; d++) out[d] *= w_i;
+    {
+        __m512 bw = _mm512_set1_ps(w_i);
+        int di = 0;
+        for (; di + 15 < dim; di += 16) {
+            __m512 v = _mm512_loadu_ps(out + di);
+            _mm512_storeu_ps(out + di, _mm512_mul_ps(bw, v));
+        }
+        for (; di < dim; di++) out[di] *= w_i;
+    }
 #elif defined(PICOLM_AVX2)
-    /* (Was a 16-per-step loop of 8-wide stores at offsets 0/4/8/12, which
-     * scaled 4 of every 16 values twice.) */
-    for (int d = 0; d < dim; d++) out[d] *= w_i;
+    {
+        __m256 bw = _mm256_set1_ps(w_i);
+        int di = 0;
+        for (; di + 7 < dim; di += 8) {
+            __m256 v = _mm256_loadu_ps(out + di);
+            _mm256_storeu_ps(out + di, _mm256_mul_ps(bw, v));
+        }
+        for (; di < dim; di++) out[di] *= w_i;
+    }
 #elif defined(PICOLM_AVX)
     {
         __m128 bw = _mm_set1_ps(w_i);
@@ -735,14 +747,29 @@ void moe_forward_batch(model_t *m, run_state_t *s,
                 float *expert_out = mm_down_out + (size_t)t * n_used * dim + (size_t)sl * dim;
 
 #ifdef PICOLM_AVX512
-                /* (Was 16-wide stores at offsets 0/8 per 16-step: overlapping,
-                 * so w * expert was added twice to half the values.) */
-                for (int d = 0; d < dim; d++) out[d] += w_i * expert_out[d];
+                {
+                    __m512 bw = _mm512_set1_ps(w_i);
+                    int di = 0;
+                    for (; di + 15 < dim; di += 16) {
+                        __m512 va = _mm512_loadu_ps(out + di);
+                        __m512 vb = _mm512_loadu_ps(expert_out + di);
+                        _mm512_storeu_ps(out + di, _mm512_add_ps(va, _mm512_mul_ps(bw, vb)));
+                    }
+                    for (; di < dim; di++)
+                        out[di] += w_i * expert_out[di];
+                }
 #elif defined(PICOLM_AVX2)
-                /* (Was a 16-per-step loop of 8-wide stores at offsets 0/4/8/12:
-                 * 4 of every 16 values got w * expert added twice, so every
-                 * batched MoE output -- the whole CPU prefill -- was wrong.) */
-                for (int d = 0; d < dim; d++) out[d] += w_i * expert_out[d];
+                {
+                    __m256 bw = _mm256_set1_ps(w_i);
+                    int di = 0;
+                    for (; di + 7 < dim; di += 8) {
+                        __m256 va = _mm256_loadu_ps(out + di);
+                        __m256 vb = _mm256_loadu_ps(expert_out + di);
+                        _mm256_storeu_ps(out + di, _mm256_add_ps(va, _mm256_mul_ps(bw, vb)));
+                    }
+                    for (; di < dim; di++)
+                        out[di] += w_i * expert_out[di];
+                }
 #elif defined(PICOLM_NEON)
                 {
                     float32x4_t bw = vdupq_n_f32(w_i);

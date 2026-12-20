@@ -7073,6 +7073,16 @@ size_t model_glm5_state_restore(model_t *m, const uint8_t *buf, size_t buf_size,
 
 #ifdef PICOLM_GPU
 static int glm5_pin_failed = 0;   /* a split of the mapping could not be pinned */
+static void *glm5_pinned_exps[MAX_LAYERS][3];
+
+void glm5_gpu_free_pinned_experts(void) {
+    for (int l = 0; l < MAX_LAYERS; l++)
+        for (int k = 0; k < 3; k++)
+            if (glm5_pinned_exps[l][k]) {
+                picolm_gpu_host_free(glm5_pinned_exps[l][k]);
+                glm5_pinned_exps[l][k] = NULL;
+            }
+}
 
 /* PICOLM_GPU=1: allow every non-expert weight for the matmul_batch GPU
  * registry (tensor_gpu_allow), so the batched prefill projections -- KDA
@@ -7114,10 +7124,13 @@ static void glm5_copy_experts_pinned(model_t *m) {
     }
     const double t0 = glm5_prof_now();
     size_t done = 0; int nl = 0, all = 0;
-    for (int l = 0; l < c->n_layers; l++) {
+    for (int l = 0; l < c->n_layers && l < MAX_LAYERS; l++) {
+        layer_weights_t *lw = &m->weights.layers[l];
+        if (lw->ffn_gate_exps && lw->ffn_up_exps && lw->ffn_down_exps) all++;
+    }
+    for (int l = 0; l < c->n_layers && l < MAX_LAYERS; l++) {
         layer_weights_t *lw = &m->weights.layers[l];
         if (!lw->ffn_gate_exps || !lw->ffn_up_exps || !lw->ffn_down_exps) continue;
-        all++;
         const void **pp[3] = { &lw->ffn_gate_exps, &lw->ffn_up_exps, &lw->ffn_down_exps };
         const size_t sz[3] = {
             (size_t)c->n_expert * c->n_ff_exp * gguf_type_row_size(lw->type_ffn_gate_exps, c->n_embd),
@@ -7127,11 +7140,15 @@ static void glm5_copy_experts_pinned(model_t *m) {
         void *buf[3] = { NULL, NULL, NULL };
         int ok = 1;
         for (int k = 0; k < 3 && ok; k++) ok = (buf[k] = picolm_gpu_host_alloc(sz[k], glm5_gpu_dev)) != NULL;
-        if (!ok) break;   /* leaks at most two buffers of one layer; pinned RAM is the limit anyway */
+        if (!ok) {
+            for (int k = 0; k < 3; k++) if (buf[k]) picolm_gpu_host_free(buf[k]);
+            break;
+        }
         for (int k = 0; k < 3; k++) {
             glm5_pcopy_t pc = { (uint8_t *)buf[k], (const uint8_t *)*pp[k], sz[k], (size_t)64 << 20 };
             tensor_parallel_for((int)((sz[k] + pc.chunk - 1) / pc.chunk), glm5_pcopy_task, &pc);
             *pp[k] = buf[k];
+            glm5_pinned_exps[l][k] = buf[k];
             done += sz[k];
         }
         nl++;
@@ -7173,6 +7190,8 @@ int glm5_gpu_allow_weights(model_t *m, int device) {
             const double t0 = glm5_prof_now();
             size_t pinned = 0;
             const int ns = m->n_splits > 0 ? m->n_splits : 1;
+            glm5_gpu_free_pinned_experts();
+            glm5_pin_failed = 0;
             for (int i = 0; i < ns; i++) {
                 void *pa = m->n_splits > 0 ? m->splits[i].mmap_addr : m->mmap_addr;
                 size_t ps = m->n_splits > 0 ? m->splits[i].mmap_size : m->mmap_size;
