@@ -2882,7 +2882,7 @@ static int moe_batch_gpu(model_t *m, const layer_weights_t *lw, const float *x, 
         if (!gl->moe_router || !gl->shexp_gate || !gl->shexp_up || !gl->shexp_down) return 0;
         if (!dscr) {
             dscr_n = picolm_prefill_ubatch();
-            dscr = (float *)picolm_gpu_alloc_device((size_t)dscr_n * (NE + 2 * SFF + D + 1) * sizeof(float), dev);
+            dscr = (float *)picolm_gpu_alloc_device((size_t)dscr_n * (NE + 2 * SFF + 2 * D + 1) * sizeof(float), dev);
             if (!dscr) { dscr_n = 0; return 0; }
         }
         if (n > dscr_n) return 0;
@@ -2908,7 +2908,7 @@ static int moe_batch_gpu(model_t *m, const layer_weights_t *lw, const float *x, 
     /* Route every token (top-k by insertion, earlier expert first on ties, as
      * moe_forward_batch's selection), then group the (token, k) pairs by expert. */
     float *d_lg = dscr, *d_sg = dscr + (size_t)dscr_n * NE, *d_su = d_sg + (size_t)dscr_n * SFF,
-          *d_sh = d_su + (size_t)dscr_n * SFF, *d_gv = d_sh + (size_t)dscr_n * D;
+          *d_sh = d_su + (size_t)dscr_n * SFF, *d_gv = d_sh + (size_t)dscr_n * D, *d_hb = d_gv + dscr_n;
     if (x) matmul_batch(lg, x, n, lw->ffn_gate_inp, D, NE, lw->type_ffn_gate_inp);
     else {
         if (!picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->moe_router, d_lg, in_dev, n, dev, NE, stride)) return 0;
@@ -2935,8 +2935,52 @@ static int moe_batch_gpu(model_t *m, const layer_weights_t *lw, const float *x, 
         const float inv = wsum > 0.0f ? 1.0f / wsum : 0.0f;
         for (int i = 0; i < K; i++) { w[i] *= inv; cnt[id[i]]++; }
     }
-    for (int e = 0, acc = 0; e < NE; e++) { cur[e] = acc; fill[e] = acc; acc += cnt[e]; }
+
+    /* Short chunks on a streamed layer (experts page-locked in host RAM, not in
+     * VRAM): the PCIe copy of every routed expert is most of the time (a 20-token
+     * chunk routes to ~70% of the experts, ~0.4 GB per layer at ~13 GB/s). The
+     * host reads RAM faster than that, so it takes the experts with the fewest
+     * rows (each row reads the expert once more on the host, but only once on
+     * the GPU) while the GPU copies and runs the rest; their sum joins the shared
+     * expert's rows before the reduce. Balanced as host pairs <= HOST_RATE x GPU
+     * experts: the host's IQ dots run at ~22 GB/s (see the decode split).
+     * Glm4moe below the prefetch size (n*K < 4*NE); PICOLM_MOE_SPLIT=0 off. */
+    static int hsplit = -1;
+    const float host_rate = 1.7f;   /* 1.2 / 2.4 / 3.5 were slower on GLM-4.5-Air IQ2_M */
+    if (hsplit < 0) { const char *e = getenv("PICOLM_MOE_SPLIT"); hsplit = !(e && atoi(e) == 0); }
+    static void *b_hx, *b_hb, *b_hexp, *b_wg;
+    static size_t c_hx, c_hb, c_hexp, c_wg;
+    uint8_t *hexp = (uint8_t *)moe_grow(&b_hexp, &c_hexp, (size_t)NE);
+    if (!hexp) return 0;
+    memset(hexp, 0, (size_t)NE);
+    int nhost = 0;
+    const int L_ = (int)(lw - m->weights.layers);
+    if (!x && hsplit && c->is_glm4moe && !gl->exp_gate && L_ >= 0 && L_ < MAX_LAYERS && m->gpu.moe_pinned[L_] &&
+        !lw->ffn_gate_inp_shexp && !gl->shexp_gate_inp && K <= 16 && pairs < 4 * (size_t)NE) {
+        int ge = 0, hp = 0, full = 0;
+        for (int e = 0; e < NE; e++) ge += cnt[e] > 0;
+        for (int cc = 1; cc <= n && !full; cc++)
+            for (int e = 0; e < NE; e++) {
+                if (cnt[e] != cc) continue;
+                if ((float)(hp + cc) > host_rate * (float)(ge - 1)) { full = 1; break; }
+                hexp[e] = 1; hp += cc; ge--; nhost++;
+            }
+    }
+    float *hx = NULL, *hb = NULL, *wg = wt;
+    if (nhost) {
+        hx = (float *)moe_grow(&b_hx, &c_hx, (size_t)n * D * sizeof(float));
+        hb = (float *)moe_grow(&b_hb, &c_hb, (size_t)n * D * sizeof(float));
+        wg = (float *)moe_grow(&b_wg, &c_wg, pairs * sizeof(float));
+        const size_t row = (size_t)D * sizeof(float), pitch = (size_t)(stride > 0 ? stride : D) * sizeof(float);
+        /* the router's sync above: in_dev is ready and the GPU idle */
+        if (!hx || !hb || !wg || !picolm_gpu_memcpy_2d(hx, row, in_dev, pitch, row, (size_t)n, -1, dev)) return 0;
+        for (int e = 0; e < NE; e++) if (hexp[e]) cnt[e] = 0;   /* no GPU rows */
+    }
+    int rows = 0;
+    for (int e = 0; e < NE; e++) { cur[e] = rows; fill[e] = rows; rows += cnt[e]; }
     for (size_t p = 0; p < pairs; p++) {
+        if (nhost && hexp[ids[p]]) { slot[p] = 0; wg[p] = 0.0f; continue; }   /* the host's */
+        if (nhost) wg[p] = wt[p];
         const int sl = fill[ids[p]]++;
         slot[p] = sl;
         src[sl] = (int)(p / K);
@@ -2958,7 +3002,7 @@ static int moe_batch_gpu(model_t *m, const layer_weights_t *lw, const float *x, 
         }
     }
     const int vram = gl->exp_gate && gl->exp_up && gl->exp_down;   /* experts resident in VRAM */
-    if (!picolm_gpu_moe_ffn_routed(dev, NE, cnt, cur, (int)pairs, n, K, D, FF, in_dev, stride, src, slot, wt,
+    if (!picolm_gpu_moe_ffn_routed(dev, NE, cnt, cur, rows, n, K, D, FF, in_dev, stride, src, slot, wg,
                                    vram ? picolm_gpu_tensor_data(gl->exp_gate) : lw->ffn_gate_exps,
                                    vram ? picolm_gpu_tensor_data(gl->exp_up) : lw->ffn_up_exps,
                                    vram ? picolm_gpu_tensor_data(gl->exp_down) : lw->ffn_down_exps,
@@ -2975,6 +3019,17 @@ static int moe_batch_gpu(model_t *m, const layer_weights_t *lw, const float *x, 
         if (ok && gl->shexp_gate_inp) {
             ok = picolm_gpu_matmul_dev((picolm_gpu_tensor_t *)gl->shexp_gate_inp, d_gv, in_dev, n, dev, 1, stride);
             gv = d_gv;
+        }
+        if (ok && nhost) {   /* the host's experts while the GPU works, added to the (ungated) shared rows */
+            tensor_set_gpu_tensor(NULL, 0);
+            for (int t = 0; t < n; t++) {
+                int hid[16], nh = 0; float hw[16];
+                for (int k = 0; k < K; k++)
+                    if (hexp[ids[(size_t)t * K + k]]) { hid[nh] = ids[(size_t)t * K + k]; hw[nh] = wt[(size_t)t * K + k]; nh++; }
+                moe_forward_experts(m, &m->state, hx + (size_t)t * D, hb + (size_t)t * D, lw, hid, hw, nh);
+            }
+            ok = picolm_gpu_memcpy_async(d_hb, hb, (size_t)n * D * sizeof(float), 1, dev) &&
+                 picolm_gpu_scale_add_dev(d_sh, d_hb, 1.0f, n * D, dev);
         }
         if (!ok) {   /* the routed work is queued: finish it without the shared expert would be wrong */
             fprintf(stderr, "FATAL: GPU shared expert failed (layer %d)\n", (int)(lw - m->weights.layers));
