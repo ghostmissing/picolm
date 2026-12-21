@@ -2853,23 +2853,26 @@ static void *moe_grow(void **p, size_t *cap, size_t bytes) {
  * gate/up, SwiGLU and down per expert (picolm_gpu_moe_ffn_routed); meanwhile
  * the host computes the shared expert, and one reduce kernel writes
  * sum_k w_k * expert_k + shared into out_dev. Returns 0 with nothing written
- * when the chunk is below PICOLM_GPU_MOE_MIN (32) tokens, PICOLM_GPU_MOE=0, or a
+ * when the chunk is below PICOLM_GPU_MOE_MIN (32; glm4moe 4) tokens, PICOLM_GPU_MOE=0, or a
  * type has no plain GPU layout; the caller then runs moe_forward_batch.
  * model_load page-locks the expert tensors (PICOLM_GPU_MOE_PIN). */
 static int moe_batch_gpu(model_t *m, const layer_weights_t *lw, const float *x, int n,
                          const float *in_dev, float *out_dev, int stride, int dev) {
     const model_config_t *c = &m->config;
     const int D = c->n_embd, NE = c->n_expert, K = c->n_expert_used, FF = c->n_ff_exp;
-    static int on = -1, min_n = 32;
+    static int on = -1, min_n = 32, min_set = 0;
     if (on < 0) {
         const char *e = getenv("PICOLM_GPU_MOE"); on = !(e && atoi(e) == 0);
-        e = getenv("PICOLM_GPU_MOE_MIN"); if (e && atoi(e) > 0) min_n = atoi(e);
+        e = getenv("PICOLM_GPU_MOE_MIN"); if (e && atoi(e) > 0) { min_n = atoi(e); min_set = 1; }
     }
     const gpu_layer_weights_t *gl = &m->gpu.layers[lw - m->weights.layers];
-    /* experts resident in VRAM: no streaming cost, so short chunks go to the GPU too
-     * (glm4moe: the host's batched path is slow for its IQ expert types) */
+    /* experts resident in VRAM: no streaming cost, so short chunks go to the GPU too.
+     * glm4moe: the host runs its IQ experts one token at a time, so streamed layers
+     * also go to the GPU from 4 tokens on (20-token chat turn on GLM-4.5-Air,
+     * 18 of 45 layers streamed: 1.34 -> 0.98 s). */
     const int vram_ = gl->exp_gate && gl->exp_up && gl->exp_down;
-    if (!on || (n < min_n && !(vram_ && c->is_glm4moe)) || K < 1 || K > NE || !lw->ffn_gate_exps || !lw->ffn_up_exps ||
+    const int min_eff = c->is_glm4moe && !min_set ? 4 : min_n;
+    if (!on || (n < min_eff && !(vram_ && c->is_glm4moe)) || K < 1 || K > NE || !lw->ffn_gate_exps || !lw->ffn_up_exps ||
         !lw->ffn_down_exps || !lw->ffn_gate_inp) return 0;
     /* x == NULL: router and shared expert on the GPU (decode's uploaded tensors);
      * only the router logits come down. */
