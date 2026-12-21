@@ -1921,6 +1921,20 @@ static int h16_prefill_wanted(const gpu_device_ctx_t *ctx, int S) {
     return h16 && ctx->has_hmma && S >= h16_min;
 }
 
+/* The IQ grid types (IQ2_XXS / IQ2_XS / IQ3_XXS / IQ2_S) have only the one-token
+ * GEMV and the generic picolm_quant_matmul below the h16 threshold, and the
+ * generic kernel is far slower than dequantising once (~35 ms vs ~1 ms for a
+ * 60-token 4096 x 12288 IQ2_S projection): they take the h16 GEMM from two
+ * tokens on, unless PICOLM_H16_MIN is set. */
+static int h16_prefill_wanted_t(const gpu_device_ctx_t *ctx, int S, int qt) {
+    if (h16_prefill_wanted(ctx, S)) return 1;
+    const int iq_grid = qt == GGUF_TYPE_IQ2_XXS || qt == GGUF_TYPE_IQ2_XS || qt == GGUF_TYPE_IQ3_XXS ||
+                        qt == GGUF_TYPE_IQ2_S;
+    static int min_set = -1;
+    if (min_set < 0) min_set = getenv("PICOLM_H16_MIN") ? 1 : 0;
+    return iq_grid && S >= 2 && !min_set && h16_prefill_wanted(ctx, 1 << 30);
+}
+
 /* With cuBLAS the fp16 GEMM beats the int8 IMMA kernels the fused Q8_0 QKV and
  * gate+up calls use, so on Volta prefill those calls decline and the callers run
  * the projections one by one through picolm_gpu_matmul_dev. */
@@ -1966,7 +1980,7 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
      * kernels below decode every weight once per 128-token tile. Q4_K/Q5_K/Q6_K/
      * Q8_0/IQ3_S; PICOLM_H16_GEMM=0 keeps the fused kernels. */
     {
-        if (h16_prefill_wanted(ctx, S) && picolm_h16_supported((int)t->qtype) && (I % 256 == 0 || (t->qtype == GGUF_TYPE_IQ4_NL && I % 32 == 0)) &&
+        if (h16_prefill_wanted_t(ctx, S, (int)t->qtype) && picolm_h16_supported((int)t->qtype) && (I % 256 == 0 || (t->qtype == GGUF_TYPE_IQ4_NL && I % 32 == 0)) &&
             (x_stride <= 0 || x_stride >= I) && !picolm_gpu_force_f32()) {
             static __half *wbuf[PICOLM_GPU_MAX_DEVICES], *xbuf[PICOLM_GPU_MAX_DEVICES];
             static size_t wcap[PICOLM_GPU_MAX_DEVICES], xcap[PICOLM_GPU_MAX_DEVICES];
@@ -3634,6 +3648,56 @@ moe_expert_loop(gpu_device_ctx_t *ctx, int device, int di, int NE, const int *co
                     return 0;
             }
         }
+        /* Few rows per expert (short prompts, chat turns): one float-activation IQ
+         * GEMV launch per projection over all routed rows (slot p reads its expert's
+         * weights through a pointer table) instead of a dequantise + fp16 GEMM per
+         * expert and projection. Those GEMMs are only O/64 blocks wide and cost
+         * about the same for 4 rows as for 64; the GEMV reads the quantised weights
+         * once per row. Up to MOE_IQV_ROWS rows per routed expert on average. */
+        {
+            auto iqv_t = [](int q) { return q == 17 || q == 18 || q == 22; };
+            int active = 0;
+            for (int e = 0; e < NE; e++) active += count[e] > 0;
+            const int MOE_IQV_ROWS = 24;
+            if (iqv_t(qt_gate) && iqv_t(qt_up) && (iqv_t(qt_down) || qt_down == GGUF_TYPE_IQ4_NL) && D % 256 == 0 &&
+                (qt_down == GGUF_TYPE_IQ4_NL ? FF % 32 == 0 : FF % 256 == 0) && FF % 4 == 0 && pairs <= 65535 &&
+                pairs <= MOE_IQV_ROWS * active) {
+                static const void **htab; static size_t htab_cap;
+                static const void **dtab[PICOLM_GPU_MAX_DEVICES]; static size_t dtab_cap[PICOLM_GPU_MAX_DEVICES];
+                const size_t tn = (size_t)3 * pairs;
+                if (htab_cap < tn) {
+                    const void **nt = (const void **)realloc(htab, tn * sizeof(void *));
+                    if (!nt) return 0;
+                    htab = nt; htab_cap = tn;
+                }
+                if (dtab_cap[di] < tn) {
+                    if (dtab[di]) gpuFree(dtab[di]);
+                    dtab[di] = NULL; dtab_cap[di] = 0;
+                    if (!gpu_ok(gpuMalloc((void **)&dtab[di], tn * sizeof(void *)), "moe iqv tables")) return 0;
+                    dtab_cap[di] = tn;
+                }
+                for (int e = 0; e < NE; e++)
+                    for (int p = cursor[e]; p < cursor[e] + count[e]; p++) {
+                        htab[p] = dg + (size_t)e * gate_stride;
+                        htab[pairs + p] = du + (size_t)e * us;
+                        htab[2 * (size_t)pairs + p] = dd + (size_t)e * down_stride;
+                    }
+                const void *const *tg = dtab[di], *const *tu = tg + pairs, *const *td = tu + pairs;
+                if (!gpu_ok(gpuMemcpyAsync(dtab[di], htab, tn * sizeof(void *), gpuMemcpyHostToDevice, ctx->stream), "moe iqv H2D") ||
+                    (!resident && (!gpu_ok(gpuEventRecord(cev[di], cs[di]), "moe copy record") ||
+                                   !gpu_ok(gpuStreamWaitEvent(ctx->stream, cev[di], 0), "moe copy wait"))))
+                    return 0;
+                if (!picolm_iq_gemv_moe_launch(qt_gate, ctx->stream, dgu, dxg, tg, D, FF, (int)(gate_stride / FF), pairs, 0) ||
+                    !picolm_iq_gemv_moe_launch(qt_up, ctx->stream, dgu2, dxg, tu, D, FF, (int)(us / FF), pairs, 0))
+                    return 0;
+                const size_t m = (size_t)pairs * FF;
+                unsigned nb = (unsigned)((m + 255) / 256); if (nb > 4096) nb = 4096;
+                picolm_glm5_swiglu_kernel<<<nb, 256, 0, ctx->stream>>>(dgu, dgu2, m, clamp_v);
+                if (!picolm_iq_gemv_moe_launch(qt_down, ctx->stream, ddwn, dgu, td, FF, D, (int)(down_stride / D), pairs, 0))
+                    return 0;
+                return gpu_ok(gpuGetLastError(), "moe iqv");
+            }
+        }
         if (!picolm_f32_to_f16_launch(ctx->stream, X, xsc, dxg, pairs, D, 0)) return 0;
         if (!resident && (!gpu_ok(gpuEventRecord(cev[di], cs[di]), "moe copy record") ||
                           !gpu_ok(gpuStreamWaitEvent(ctx->stream, cev[di], 0), "moe copy wait"))) return 0;
@@ -3840,8 +3904,13 @@ picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *curso
     static const void *owner[PICOLM_GPU_MAX_DEVICES][2];
     static gpuEvent_t ready_ev[PICOLM_GPU_MAX_DEVICES][2], done_ev[PICOLM_GPU_MAX_DEVICES][2];
     static int done_rec[PICOLM_GPU_MAX_DEVICES][2], ev_ok[PICOLM_GPU_MAX_DEVICES];
-    static int pf_min = -1;
-    if (pf_min < 0) { const char *e = getenv("PICOLM_MOE_PREFETCH_MIN"); pf_min = e ? atoi(e) : 256; }
+    static int pf_min = 0;
+    /* Default: prefetch once the chunk routes about four rows per expert (all but
+     * ~2% of the experts get rows, so copying the whole next layer wastes little);
+     * 128 tokens for 128 experts top-8, where a fixed 256 left chat turns without it. */
+    static int pf_set = -1;   /* PICOLM_MOE_PREFETCH_MIN: tokens (0: never) instead of the default */
+    if (pf_set < 0) { const char *e = getenv("PICOLM_MOE_PREFETCH_MIN"); pf_set = e ? 1 : 0; pf_min = e ? atoi(e) : 0; }
+    const int pf_n = pf_set ? (pf_min > 0 ? pf_min : 1 << 30) : (4 * NE + K - 1) / K;
     if (!ev_ok[di]) {
         ev_ok[di] = 1;
         for (int i = 0; i < 2; i++)
@@ -3853,7 +3922,7 @@ picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *curso
     const int h16x = ctx->has_hmma && (moe_h16_type(qt_gate) || moe_h16_type(qt_up) || moe_h16_type(qt_down)) &&
                      picolm_h16_supported(qt_gate) && picolm_h16_supported(qt_up) && picolm_h16_supported(qt_down) &&
                      D % 256 == 0 && FF % 32 == 0;
-    const int pf_ok = ev_ok[di] == 1 && pf_min > 0 && n >= pf_min &&
+    const int pf_ok = ev_ok[di] == 1 && n >= pf_n &&
                       ((kq3 && ctx->has_hmma && picolm_gpu_q8_hmma() && D % 256 == 0 && FF % 256 == 0 &&
                         !(getenv("PICOLM_MOE_GROUPED") && atoi(getenv("PICOLM_MOE_GROUPED")) == 0)) || h16x);
     if (wb != wb_seen[di]) { owner[di][0] = NULL; wb_seen[di] = wb; }   /* slot 0 was reallocated */
