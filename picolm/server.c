@@ -3567,14 +3567,26 @@ static const unsigned char *dry_breaker_mask(const cJSON *req, const sampling_pa
         free(key);
         return dry_mask_cache;
     }
-    const tokenizer_t *tk = &srv.tokenizer;
-    unsigned char *mask = (unsigned char *)calloc((size_t)tk->vocab_size, 1);
+    /* Sized for the logits (the sampler indexes it by any sampled id), and
+     * decoded the way the GBNF vocabulary is: GPT-2 BPE models have no
+     * srv.tokenizer.vocab. */
+    int nv = srv.model.config.vocab_size;
+    if (srv.tokenizer.vocab_size > nv) nv = srv.tokenizer.vocab_size;
+    unsigned char *mask = (unsigned char *)calloc((size_t)nv, 1);
     if (!mask) { free(key); return NULL; }
-    for (int t = 0; t < tk->vocab_size; t++) {
-        const char *txt = tokenizer_decode(tk, -1, t);
-        if (!txt || !txt[0]) continue;
+    char dbuf[512];
+    for (int t = 0; t < nv; t++) {
+        dbuf[0] = '\0';
+        if (srv.use_qwen_tok) {
+            if (t < srv.qwen_enc.vocab_size)
+                qwen_tokenize_decode2(&srv.qwen_enc, t, dbuf, (int)sizeof(dbuf), 0);
+        } else if (srv.tokenizer.vocab && t < srv.tokenizer.vocab_size) {
+            const char *d = tokenizer_decode(&srv.tokenizer, -1, t);
+            if (d) snprintf(dbuf, sizeof(dbuf), "%s", d);
+        }
+        if (!dbuf[0]) continue;
         for (int i = 0; i < n; i++)
-            if (strstr(txt, list[i])) { mask[t] = 1; break; }
+            if (strstr(dbuf, list[i])) { mask[t] = 1; break; }
     }
     free(dry_mask_cache);
     free(dry_mask_key);
