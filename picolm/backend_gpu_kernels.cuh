@@ -145,7 +145,8 @@ template <int NV>
 __global__ void picolm_moe_topk_kernel(const float *logits, int NE, int K, const float *x, const float *gi, int D,
                        int *ids, float *w, float *sg,
                        const uint8_t *bg, const uint8_t *bu, const uint8_t *bd, size_t gs, size_t ds,
-                       const void *shg, const void *shu, const void *shd, const void **tab_gu, const void **tab_d);
+                       const void *shg, const void *shu, const void *shd, const void **tab_gu, const void **tab_d,
+                       float *xd, int8_t *xq, int16_t *xbs);
 __global__ void picolm_f32_gemv_block(float *y, const float *x, const float *w, int I, int O, const int *row_map);
 __global__ void picolm_moe_combine_kernel(float *out, const float *dn, const float *w, const float *sg, int K, int D,
                                           int sh_in_dn);
@@ -257,6 +258,13 @@ __global__ void picolm_bf16_f32_matmul_tiled(float *y, const float *x, const uin
  * Element-wise: gate[i] = gate[i] / (1 + exp(-gate[i])) * up[i] */
 
 __global__ void picolm_silu_mul(float *gate, const float *up, size_t n);
+
+/* gate = silu(gate) * up and its Q8_K / Q8_0 quantisation in one launch,
+ * bit-identical to picolm_silu_mul + picolm_quantize_q8_K / _q8_0.
+ * Grids as the plain quantisers: (I/256, S) x 256 and (I/32, S) x 32. */
+__global__ void picolm_silu_mul_quantize_q8_K(float *d_out, int8_t *qs_out, int16_t *bsums_out,
+                                              float *gate, const float *up, int I, int S);
+__global__ void picolm_silu_mul_quantize_q8_0(int8_t *qs_out, float *d_out, float *gate, const float *up, int I, int S);
 
 /* ================================================================
  * Phase 1: GPU-resident KV cache + attention kernels

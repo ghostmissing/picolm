@@ -476,20 +476,11 @@ picolm_quant_matmul(float *y, const float *x, const void *weights,
     }
 }
 
-/* lines 194-228 from backend_gpu_kernels.cuh */
-__global__ void
-picolm_quantize_q8_0(int8_t *qs_out, float *d_out,
-                      const float *x, int I, int S) {
-    int s = gpuBlockIdx_y;           /* row index */
-    int block = gpuBlockIdx_x;       /* 32-value block within row */
-    int tid = gpuThreadIdx_x;        /* 0..31 */
-    int n_blocks = (I + 31) / 32;
-    if (block >= n_blocks || s >= S) return;
-
-    const float *xb = x + (size_t)s * I + (size_t)block * 32;
-
+/* One Q8_0 block of 32 values, one per thread (32 threads): the body of
+ * picolm_quantize_q8_0, shared with the fused SwiGLU quantiser below. */
+static __device__ __forceinline__ void
+q8_0_store_block(float v, int tid, int8_t *qs_out_b, float *d_out_b) {
     __shared__ float amax_shared[32];
-    float v = (tid < I - block * 32) ? xb[tid] : 0.0f;
     amax_shared[tid] = fabsf(v);
     gpuSyncthreads();
 
@@ -508,7 +499,7 @@ picolm_quantize_q8_0(int8_t *qs_out, float *d_out,
     if (q > 127) q = 127;
     if (q < -127) q = -127;
 
-    qs_out[(size_t)s * (size_t)n_blocks * 32 + (size_t)block * 32 + tid] = (int8_t)q;
+    qs_out_b[tid] = (int8_t)q;
     if (tid == 0)
         /* ROUND d TO FP16, because that is what it is.
          *
@@ -527,8 +518,25 @@ picolm_quantize_q8_0(int8_t *qs_out, float *d_out,
          * argmaxes. Applying the same fp16 rounding makes the two paths
          * compute the same thing at the source instead of drifting apart.
          */
-        d_out[(size_t)s * (size_t)n_blocks + block] =
+        *d_out_b =
             gpu_fp16_to_fp32((int)gpu_fp32_to_fp16(d));
+}
+
+/* lines 194-228 from backend_gpu_kernels.cuh */
+__global__ void
+picolm_quantize_q8_0(int8_t *qs_out, float *d_out,
+                      const float *x, int I, int S) {
+    int s = gpuBlockIdx_y;           /* row index */
+    int block = gpuBlockIdx_x;       /* 32-value block within row */
+    int tid = gpuThreadIdx_x;        /* 0..31 */
+    int n_blocks = (I + 31) / 32;
+    if (block >= n_blocks || s >= S) return;
+
+    const float *xb = x + (size_t)s * I + (size_t)block * 32;
+
+    float v = (tid < I - block * 32) ? xb[tid] : 0.0f;
+    q8_0_store_block(v, tid, qs_out + (size_t)s * (size_t)n_blocks * 32 + (size_t)block * 32,
+                     d_out + (size_t)s * (size_t)n_blocks + block);
 }
 
 /* UNUSED AT PRESENT (see the note at the end of this comment).
@@ -826,18 +834,10 @@ picolm_q8_q8_matmul(float *y,
  * (I/256)*292 bytes per row, not (I/32)*34.
  */
 /* GPU_BLOCK_Q8_K_SIZE is defined in backend_gpu_kernels.cuh. */
-__global__ void
-picolm_quantize_q8_K(float *d_out, int8_t *qs_out, int16_t *bsums_out,
-                      const float *x, int I, int S, int x_stride /* floats between rows, <= 0: I */) {
-    int s = (int)gpuBlockIdx_y;          /* row */
-    int sb = (int)gpuBlockIdx_x;         /* super-block within row */
-    int tid = (int)gpuThreadIdx_x;       /* 0..255 */
-    int n_super = I / 256;
-    if (sb >= n_super || s >= S) return;
-
-    const float *xb = x + (size_t)s * (x_stride > 0 ? x_stride : I) + (size_t)sb * 256;
-    float v = xb[tid];
-
+/* One Q8_K super-block of 256 values, one per thread (256 threads): the body
+ * of picolm_quantize_q8_K, shared with the fused quantisers below. */
+static __device__ __forceinline__ void
+q8_K_store_block(float v, int tid, float *d_out_b, int8_t *qs_out_b, int16_t *bsums_b) {
     /* absmax: warp shuffles, then the 8 warp maxima through shared memory.
      * The shared-memory tree it replaces took 8 barriers; at decode, where
      * each call is one 4096..5120-value row, this kernel was 5.6 us. */
@@ -851,11 +851,6 @@ picolm_quantize_q8_K(float *d_out, int8_t *qs_out, int16_t *bsums_out,
     gpuSyncthreads();
     amax = amax_sh[0];
     for (int w = 1; w < 8; w++) if (amax_sh[w] > amax) amax = amax_sh[w];
-
-    size_t base = (size_t)s * n_super + sb;
-    float  *d_out_b    = d_out    + base;
-    int8_t *qs_out_b   = qs_out   + base * 256;
-    int16_t *bsums_b   = bsums_out + base * 16;
 
     if (amax == 0.0f) {
         /* Match the CPU's explicit zero-fill: avoids 0/0 -> NaN below. */
@@ -883,6 +878,55 @@ picolm_quantize_q8_K(float *d_out, int8_t *qs_out, int16_t *bsums_out,
     int acc = q;
     for (int m = 8; m > 0; m >>= 1) acc += gpuShflXorSync(0xFFFFFFFFu, acc, m);
     if ((tid & 15) == 0) bsums_b[tid >> 4] = (int16_t)acc;
+}
+
+__global__ void
+picolm_quantize_q8_K(float *d_out, int8_t *qs_out, int16_t *bsums_out,
+                      const float *x, int I, int S, int x_stride /* floats between rows, <= 0: I */) {
+    int s = (int)gpuBlockIdx_y;          /* row */
+    int sb = (int)gpuBlockIdx_x;         /* super-block within row */
+    int tid = (int)gpuThreadIdx_x;       /* 0..255 */
+    int n_super = I / 256;
+    if (sb >= n_super || s >= S) return;
+
+    const float *xb = x + (size_t)s * (x_stride > 0 ? x_stride : I) + (size_t)sb * 256;
+    size_t base = (size_t)s * n_super + sb;
+    q8_K_store_block(xb[tid], tid, d_out + base, qs_out + base * 256, bsums_out + base * 16);
+}
+
+/* SwiGLU fused into the activation quantiser of the down projection:
+ * h = silu(gate) * up, written back to gate (as picolm_silu_mul does) and
+ * quantised in the same pass. Same float ops in the same order as
+ * picolm_silu_mul followed by picolm_quantize_q8_K / picolm_quantize_q8_0,
+ * so the results are bit-identical; one launch instead of two.
+ * q8_K: grid (I/256, S), 256 threads. q8_0: grid (I/32, S), 32 threads. */
+static __device__ __forceinline__ float
+swiglu_store(float *gate, const float *up, size_t i) {
+    const float v = gate[i];
+    const float h = (v / (1.0f + expf(-v))) * up[i];
+    gate[i] = h;
+    return h;
+}
+
+__global__ void
+picolm_silu_mul_quantize_q8_K(float *d_out, int8_t *qs_out, int16_t *bsums_out,
+                              float *gate, const float *up, int I, int S) {
+    const int s = (int)gpuBlockIdx_y, sb = (int)gpuBlockIdx_x, tid = (int)gpuThreadIdx_x;
+    const int n_super = I / 256;
+    if (sb >= n_super || s >= S) return;
+    const float h = swiglu_store(gate, up, (size_t)s * I + (size_t)sb * 256 + tid);
+    const size_t base = (size_t)s * n_super + sb;
+    q8_K_store_block(h, tid, d_out + base, qs_out + base * 256, bsums_out + base * 16);
+}
+
+__global__ void
+picolm_silu_mul_quantize_q8_0(int8_t *qs_out, float *d_out, float *gate, const float *up, int I, int S) {
+    const int s = (int)gpuBlockIdx_y, block = (int)gpuBlockIdx_x, tid = (int)gpuThreadIdx_x;
+    const int n_blocks = I / 32;
+    if (block >= n_blocks || s >= S) return;
+    const float h = swiglu_store(gate, up, (size_t)s * I + (size_t)block * 32 + tid);
+    q8_0_store_block(h, tid, qs_out + (size_t)s * n_blocks * 32 + (size_t)block * 32,
+                     d_out + (size_t)s * n_blocks + block);
 }
 
 /* ================================================================
@@ -1318,9 +1362,15 @@ __global__ void __launch_bounds__(256)
 picolm_moe_topk_kernel(const float *logits, int NE, int K, const float *x, const float *gi, int D,
                        int *ids, float *w, float *sg,
                        const uint8_t *bg, const uint8_t *bu, const uint8_t *bd, size_t gs, size_t ds,
-                       const void *shg, const void *shu, const void *shd, const void **tab_gu, const void **tab_d) {
-    __shared__ float dsum[8];
+                       const void *shg, const void *shu, const void *shd, const void **tab_gu, const void **tab_d,
+                       float *xd, int8_t *xq, int16_t *xbs) {
     const int tid = (int)gpuThreadIdx_x, lane = tid & 31, warp = tid >> 5;
+    if (gpuBlockIdx_x) {   /* blocks 1..D/256: x to Q8_K for the gate/up GEMV, as picolm_quantize_q8_K */
+        const int sb = (int)gpuBlockIdx_x - 1;
+        q8_K_store_block(x[(size_t)sb * 256 + tid], tid, xd + sb, xq + (size_t)sb * 256, xbs + (size_t)sb * 16);
+        return;
+    }
+    __shared__ float dsum[8];
     float dot = 0.0f;
     if (gi) for (int d = tid; d < D; d += 256) dot += x[d] * gi[d];
     for (int m = 16; m > 0; m >>= 1) dot += gpuShflXorSync(0xFFFFFFFFu, dot, m);
@@ -1367,10 +1417,10 @@ picolm_moe_topk_kernel(const float *logits, int NE, int K, const float *x, const
 }
 template __global__ void picolm_moe_topk_kernel<8>(const float *, int, int, const float *, const float *, int, int *, float *,
     float *, const uint8_t *, const uint8_t *, const uint8_t *, size_t, size_t, const void *, const void *, const void *,
-    const void **, const void **);
+    const void **, const void **, float *, int8_t *, int16_t *);
 template __global__ void picolm_moe_topk_kernel<32>(const float *, int, int, const float *, const float *, int, int *, float *,
     float *, const uint8_t *, const uint8_t *, const uint8_t *, size_t, size_t, const void *, const void *, const void *,
-    const void **, const void **);
+    const void **, const void **, float *, int8_t *, int16_t *);
 
 /* y[o] = W[row] . x for F32 W [.][I], row = row_map ? row_map[o] : o; one
  * 128-thread block per output, float4 loads (I % 4 == 0). For the small
