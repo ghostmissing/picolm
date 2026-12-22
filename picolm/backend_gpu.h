@@ -97,6 +97,10 @@ int picolm_gpu_matmul_dev_gu(picolm_gpu_tensor_t *tg, picolm_gpu_tensor_t *tu,
                               float *bgate, float *bup,
                               const float *x_dev, int S, int device,
                               int y_stride, int x_stride);
+/* gate = silu(gate) * up; y = t * gate. One fused silu+quantise launch plus the
+ * GEMV at S == 1 for Q8_0 / Q2_K..Q6_K, else silu_mul_dev + matmul_dev. CUDA/HIP. */
+int picolm_gpu_matmul_dev_swiglu(picolm_gpu_tensor_t *t, float *y_dev, float *gate_dev, const float *up_dev,
+                                 int S, int device);
 
 /* Fused expert-style MLP: y = down(silu(gate(x)) * up(x))
  * All three tensors must be resident on the same device.
@@ -734,6 +738,10 @@ int picolm_gpu_moe_ffn_reduce_dev(int device, float *out_dev, int out_stride, co
 int picolm_gpu_scale_add_dev(float *y, const float *x, float a, int n, int device);
 int picolm_gpu_rmsnorm_dev(float *out, const float *x, const float *weight,
                             int dim, float eps, int device);
+/* x += r, then out = rmsnorm(x) * weight in one launch (out != x; out may be r).
+ * Bit-identical to picolm_gpu_residual_add + picolm_gpu_rmsnorm_dev. CUDA/HIP. */
+int picolm_gpu_add_rmsnorm_dev(float *out, float *x, const float *r, const float *weight,
+                               int dim, float eps, int device);
 /* Host-side rmsnorm: takes host pointers, does H2D/D2H/sync. */
 int picolm_gpu_rmsnorm(float *out, const float *x, const float *weight,
                         int dim, float eps, int device);
