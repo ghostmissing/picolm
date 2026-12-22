@@ -290,6 +290,61 @@ static void apply_dry(sampler_t *s, float *logits, int vocab_size) {
     #undef DRY_R
 }
 
+/* Steps 4-7 of sampler_sample on a list sorted by probability (descending),
+ * already cut to top-k: top-p, min-p, temperature, draw. */
+static int sample_sorted(sampler_t *s, prob_index_t *sorted, int k_limit) {
+    const sampling_params_t *p = &s->params;
+    /* 4. Apply top-p: find cutoff where cumulative >= top_p (within top-k) */
+    float cum = 0.0f;
+    int cutoff = 0;
+    for (int i = 0; i < k_limit; i++) {
+        cum += sorted[i].prob;
+        cutoff = i + 1;
+        if (cum >= p->top_p) break;
+    }
+
+    /* 5. Apply min_p: remove tokens with prob < min_p * max_prob */
+    if (p->min_p > 0.0f && cutoff > 1) {
+        float min_threshold = p->min_p * sorted[0].prob;
+        int new_cutoff = 0;
+        for (int i = 0; i < cutoff; i++) {
+            if (sorted[i].prob >= min_threshold) {
+                new_cutoff = i + 1;
+            }
+        }
+        cutoff = new_cutoff;
+        if (cutoff == 0) cutoff = 1; /* keep at least top token */
+    }
+
+    /* 6. Apply temperature: scale to p^(1/T), renormalize */
+    float inv_temp = 1.0f / p->temperature;
+    float sum_scaled = 0.0f;
+    for (int i = 0; i < cutoff; i++) {
+        sorted[i].prob = powf(sorted[i].prob, inv_temp);
+        sum_scaled += sorted[i].prob;
+    }
+    if (sum_scaled > 0.0f) {
+        float inv_sum = 1.0f / sum_scaled;
+        for (int i = 0; i < cutoff; i++) {
+            sorted[i].prob *= inv_sum;
+        }
+    }
+
+    /* 7. Sample */
+    float r = rand_float(&s->rng_state);
+    float acc = 0.0f;
+    int result = sorted[0].index;
+    for (int i = 0; i < cutoff; i++) {
+        acc += sorted[i].prob;
+        if (acc > r) {
+            result = sorted[i].index;
+            break;
+        }
+    }
+
+    return result;
+}
+
 /* llama.cpp order: penalties;dry;top_n_sigma;top_k;typ_p;top_p;min_p;xtc;temperature
    PicoLM implements: penalties -> top_k -> top_p -> min_p -> temperature -> sample */
 int sampler_sample(sampler_t *s, float *logits, int vocab_size) {
@@ -340,6 +395,36 @@ int sampler_sample(sampler_t *s, float *logits, int vocab_size) {
      * top_p; otherwise the full sort below runs (correct, and cheap to detect).
      * Real LM logits are peaked enough that the cap holds in practice, but the
      * check makes that a measurement rather than an assumption. */
+    /* 2a. min_p fast path. Nothing below min_p * p_max survives step 5 no
+     * matter what top-k and top-p keep, so when min_p is set the candidates
+     * are exactly {i : p_i >= min_p * p_max}: one pass to find p_max, one to
+     * collect, then a sort of a few dozen entries. With top-k off (top_k 0,
+     * what text-completion clients usually send) the general path below kept
+     * a sorted 1024-entry list over the whole vocabulary: ~8 ms a token on a
+     * 131K vocabulary, 20% of a 24B model's decode on a V100. Steps 3-7 then
+     * run unchanged on the same sorted list, so the result is the same. */
+    if (p->min_p > 0.0f) {
+        float pmax = 0.0f;
+        for (int i = 0; i < vocab_size; i++) if (logits[i] > pmax) pmax = logits[i];
+        float thr = p->min_p * pmax;
+        int nc = 0;
+        for (int i = 0; i < vocab_size; i++) nc += logits[i] >= thr;
+        if (nc > 0 && nc <= SAMPLER_SELECT_MAX_K) {
+            prob_index_t *c = (prob_index_t *)malloc((size_t)nc * sizeof(prob_index_t));
+            if (c) {
+                int m = 0;
+                for (int i = 0; i < vocab_size; i++)
+                    if (logits[i] >= thr) { c[m].prob = logits[i]; c[m].index = i; m++; }
+                qsort(c, (size_t)m, sizeof(prob_index_t), cmp_prob_desc);
+                int kl = (p->top_k > 0 && p->top_k < m) ? p->top_k : m;
+                int r = sample_sorted(s, c, kl);
+                free(c);
+                history_push(s, r);
+                return r;
+            }
+        }
+    }
+
     int want_k = (p->top_k > 0 && p->top_k < vocab_size) ? p->top_k : SAMPLER_TOPK_UNBOUNDED;
     if (want_k > vocab_size) want_k = vocab_size;
     /* The selection below keeps a sorted k-element list, so it must stay cheap:
@@ -400,54 +485,7 @@ int sampler_sample(sampler_t *s, float *logits, int vocab_size) {
 
     /* 3. Apply top-k: already restricted above (k_limit entries in sorted[]). */
 
-    /* 4. Apply top-p: find cutoff where cumulative >= top_p (within top-k) */
-    float cum = 0.0f;
-    int cutoff = 0;
-    for (int i = 0; i < k_limit; i++) {
-        cum += sorted[i].prob;
-        cutoff = i + 1;
-        if (cum >= p->top_p) break;
-    }
-
-    /* 5. Apply min_p: remove tokens with prob < min_p * max_prob */
-    if (p->min_p > 0.0f && cutoff > 1) {
-        float min_threshold = p->min_p * sorted[0].prob;
-        int new_cutoff = 0;
-        for (int i = 0; i < cutoff; i++) {
-            if (sorted[i].prob >= min_threshold) {
-                new_cutoff = i + 1;
-            }
-        }
-        cutoff = new_cutoff;
-        if (cutoff == 0) cutoff = 1; /* keep at least top token */
-    }
-
-    /* 6. Apply temperature: scale to p^(1/T), renormalize */
-    float inv_temp = 1.0f / p->temperature;
-    float sum_scaled = 0.0f;
-    for (int i = 0; i < cutoff; i++) {
-        sorted[i].prob = powf(sorted[i].prob, inv_temp);
-        sum_scaled += sorted[i].prob;
-    }
-    if (sum_scaled > 0.0f) {
-        float inv_sum = 1.0f / sum_scaled;
-        for (int i = 0; i < cutoff; i++) {
-            sorted[i].prob *= inv_sum;
-        }
-    }
-
-    /* 7. Sample */
-    float r = rand_float(&s->rng_state);
-    float acc = 0.0f;
-    int result = sorted[0].index;
-    for (int i = 0; i < cutoff; i++) {
-        acc += sorted[i].prob;
-        if (acc > r) {
-            result = sorted[i].index;
-            break;
-        }
-    }
-
+    int result = sample_sorted(s, sorted, k_limit);
     free(sorted);
     history_push(s, result);
     return result;
