@@ -579,6 +579,11 @@ test-attn-hmma-gpu: tests/test_attn_hmma_gpu.cu backend_gpu_kernels-cuda.o
 # Randomised check of the GPU KV host-mirror watermark (backend_kv_watermark.h), the exact logic the
 # backend runs: prefill / decode / rewind / decode-replay / bulk upload / clear / overflow, host == device
 # after every sync. `./test_kv_watermark --old` runs the previous model-level logic and must FAIL.
+.PHONY: test-sampler-dry
+test-sampler-dry: tests/test_sampler_dry.c sampler.c sampler.h
+	$(CC) -O2 -Wall -o tests/test_sampler_dry tests/test_sampler_dry.c sampler.c -lm
+	./tests/test_sampler_dry
+
 .PHONY: test-kv-stream
 # KV streaming planner/spans/fence schedule (backend_kv_stream.h), pure C, no GPU. `./test_kv_stream --mutate`
 # drops the ring-slot FREE fence and must be DETECTED (exit 1), proving the test sees the race it guards.
