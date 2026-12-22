@@ -4168,15 +4168,6 @@ static struct {
     int *kv_rows;       /* [n_mla]: device latent rows [0, kv_rows) equal the host's */
 } g5d;
 
-/* Weight types picolm_gpu_matmul_dev() multiplies (its generic kernel's list). */
-static int g5d_type_ok(gguf_type_t t) {
-    switch ((int)t) {
-    case 0: case 1: case 30: case 2: case 3: case 6: case 7: case 8: case 10: case 11: case 12: case 13: case 14:
-    case 20: case 41: case 42: case 133: case 141: return 1;
-    default: return 0;
-    }
-}
-
 static int g5d_bad(const void *W, gguf_type_t qt, int n, int d, int *ok) {
     fprintf(stderr, "INFO: GLM-5 GPU decode: no GPU weight for %stype %d, %d -> %d\n",
             W ? "" : "a missing tensor, ", (int)qt, n, d);
@@ -4186,7 +4177,7 @@ static int g5d_bad(const void *W, gguf_type_t qt, int n, int d, int *ok) {
 
 static picolm_gpu_tensor_t *g5d_w(const void *W, gguf_type_t qt, int n, int d, int *ok) {
     if (!*ok) return NULL;
-    if (!W || !g5d_type_ok(qt) || n < 64) { g5d_bad(W, qt, n, d, ok); return NULL; }
+    if (!W || n < 64) { g5d_bad(W, qt, n, d, ok); return NULL; }
     tensor_gpu_allow(W, glm5_gpu_dev);
     picolm_gpu_tensor_t *t = tensor_gpu_weight(W, qt, n, d);
     if (!t) g5d_bad(W, qt, n, d, ok);
@@ -4195,34 +4186,13 @@ static picolm_gpu_tensor_t *g5d_w(const void *W, gguf_type_t qt, int n, int d, i
 
 /* A 3-D k_b/v_b as one tensor of NH*d rows, multiplied per head with
  * picolm_gpu_matmul_dev_grouped(). Not in the registry: the prefill multiplies
- * the same heads on the CPU, with the head-0 slice at the same pointer. */
+ * the same heads on the CPU, with the head-0 slice at the same pointer. The
+ * backend picks the device format and refuses types it cannot multiply. */
 static picolm_gpu_tensor_t *g5d_heads(const void *W, gguf_type_t qt, int NH, int n, int d, int *ok) {
     if (!*ok) return NULL;
-    const int plain = qt == 0 || qt == 1 || qt == 2 || qt == 8 || (qt >= 10 && qt <= 14);
-    /* BF16 k_b/v_b (as some Q4_K_M files ship them): the grouped GEMVs and the
-     * prefill's per-head GEMMs have no BF16 kernels, so the device copy is
-     * Q8_0, quantised here once (the activations are int8 on those paths anyway). */
-    const int bf16 = (int)qt == 30 && n % 32 == 0;
-    if (!W || !(plain || bf16) || n < 64) { g5d_bad(W, qt, n, d, ok); return NULL; }
+    if (!W || n < 64) { g5d_bad(W, qt, n, d, ok); return NULL; }
     picolm_gpu_tensor_t *t = NULL;
-    if (bf16) {
-        const size_t rows = (size_t)NH * d, rb = gguf_type_row_size(GGUF_TYPE_Q8_0, n);
-        uint8_t *q = (uint8_t *)malloc(rows * rb);
-        float *row = (float *)malloc((size_t)n * sizeof(float));
-        int up = 0;
-        if (q && row) {
-            const uint16_t *src = (const uint16_t *)W;
-            for (size_t r = 0; r < rows; r++) {
-                for (int i = 0; i < n; i++) row[i] = bf16_to_fp32(src[r * n + i]);
-                quantize_row_q8_0(row, q + r * rb, n);
-            }
-            up = picolm_gpu_tensor_upload((void **)&t, q, GGUF_TYPE_Q8_0, n, (int)rows, glm5_gpu_dev);
-        }
-        free(q); free(row);
-        if (!up) g5d_bad(W, qt, n, d, ok);
-        return t;
-    }
-    if (!picolm_gpu_tensor_upload((void **)&t, W, qt, n, NH * d, glm5_gpu_dev)) g5d_bad(W, qt, n, d, ok);
+    if (!picolm_gpu_tensor_upload_grouped((void **)&t, W, qt, n, NH * d, glm5_gpu_dev)) g5d_bad(W, qt, n, d, ok);
     return t;
 }
 
