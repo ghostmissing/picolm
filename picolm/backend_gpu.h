@@ -693,9 +693,13 @@ int picolm_gpu_glm5_d2h(int device, void *dst, const void *src, size_t bytes);
 int picolm_gpu_glm5_mla_prefill(int device, int NH, int KVL, int n_tokens, int start, float scale,
                                 const uint16_t *cache, const float *qabs, float *ctx);
 /* G independent S=1 products on a tensor of G*Og rows (3-D per-head weight):
- * y[g*Og..] = rows [g*Og, (g+1)*Og) @ x[g*I..]. 0 if the type is not a plain
- * copy of the GGUF layout. */
+ * y[g*Og..] = rows [g*Og, (g+1)*Og) @ x[g*I..]. 0 if O is not a multiple of G. */
 int picolm_gpu_matmul_dev_grouped(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev, int G, int device);
+/* Upload a 3-D per-head weight (O = G*Og rows of I) for the two grouped
+ * products. The backend picks the device format: it may store the weight in
+ * another type than qtype when its grouped kernels run that one faster. Same
+ * contract as picolm_gpu_tensor_upload otherwise (0 if the type is unsupported). */
+int picolm_gpu_tensor_upload_grouped(void **tensor, const void *weights, gguf_type_t qtype, int I, int O, int device);
 /* Page-lock a host range (model mapping) read-only for direct DMA; 1 on success. */
 int picolm_gpu_pin_host(const void *p, size_t n);
 int picolm_gpu_matmul_dev_grouped_s(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev, int G, int S,

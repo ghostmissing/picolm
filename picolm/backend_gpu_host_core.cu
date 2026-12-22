@@ -4221,18 +4221,45 @@ picolm_gpu_moe_ffn_reduce(int device, float *out_dev, int out_stride, const floa
     return gpu_ok(gpuGetLastError(), "moe reduce");
 }
 
+/* BF16 per-head weights go up as Q8_0, quantised here once: the grouped
+ * products have a one-launch Q8_0 GEMV but no BF16 kernel (BF16 would run
+ * the generic kernel once per head), and their activations are int8 anyway. */
+extern "C" int
+picolm_gpu_tensor_upload_grouped(void **tensor, const void *weights, gguf_type_t qtype, int I, int O, int device) {
+    if ((int)qtype != 30 || I % 32 || !weights || O < 1)
+        return picolm_gpu_tensor_upload(tensor, weights, qtype, I, O, device);
+    const size_t rb = (size_t)I / 32 * GPU_BLOCK_Q8_0_SIZE;
+    uint8_t *q = (uint8_t *)malloc((size_t)O * rb);
+    float *row = (float *)malloc((size_t)I * sizeof(float));
+    int up = 0;
+    if (q && row) {
+        const uint16_t *src = (const uint16_t *)weights;
+        for (size_t r = 0; r < (size_t)O; r++) {
+            for (int i = 0; i < I; i++) {
+                const uint32_t b = (uint32_t)src[r * I + i] << 16;
+                memcpy(&row[i], &b, sizeof(float));
+            }
+            quantize_row_q8_0(row, q + r * rb, I);
+        }
+        up = picolm_gpu_tensor_upload(tensor, q, GGUF_TYPE_Q8_0, I, O, device);
+    }
+    free(q); free(row);
+    return up;
+}
+
 /* G independent decode products back to back: t holds G*Og rows of I (a 3-D
  * per-head weight such as GLM-5's attn_k_b uploaded whole), group g multiplies
  * rows [g*Og, (g+1)*Og) by x[g*I..] into y[g*Og..]. Q8_0 is one quantise and
  * one grouped GEMV launch, K-quants one Q8_K quantise and one grouped GEMV;
- * other plain-layout types run per group on views.
- * Device pointers, no sync. 0 if the type is not a plain copy. */
+ * other types run per group on row views (every uploaded tensor keeps whole
+ * rows contiguous; Q8_0_R8 is repacked on upload).
+ * Device pointers, no sync. 0 if O is not a multiple of G. */
 /* S tokens of the same: token rows of x every x_stride floats (group g at
  * g*I within the row), of y every y_stride (group g at g*Og). */
 extern "C" int
 picolm_gpu_matmul_dev_grouped_s(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev, int G, int S,
                                 int x_stride, int y_stride, int device) {
-    if (!t || G < 1 || S < 1 || t->O % G || !moe_plain_type((int)t->qtype)) return 0;
+    if (!t || G < 1 || S < 1 || t->O % G) return 0;
     const int I = t->I, Og = t->O / G;
     picolm_gpu_tensor_t v = *t;
     v.O = Og;
@@ -4246,7 +4273,7 @@ picolm_gpu_matmul_dev_grouped_s(picolm_gpu_tensor_t *t, float *y_dev, const floa
 
 extern "C" int
 picolm_gpu_matmul_dev_grouped(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev, int G, int device) {
-    if (!t || G < 1 || t->O % G || !moe_plain_type((int)t->qtype)) return 0;
+    if (!t || G < 1 || t->O % G) return 0;
     const int I = t->I, Og = t->O / G;
     gpu_device_ctx_t *ctx = find_ctx(device);
     if (!ctx || !select_ctx(ctx)) return 0;
