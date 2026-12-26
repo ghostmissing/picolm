@@ -83,6 +83,7 @@ typedef struct {
     int is_gemma4;      /* 1 if model architecture is gemma4 (own load/forward path, model_gemma4.c) */
     int is_ergo;        /* 1 if model architecture is ergo (Amazon Ergo) */
     int is_deepseek41;  /* 1 if model architecture is deepseek41 (DeepSeek V4.1) */
+    int is_muse_glimmer;  /* 1 if model architecture is muse-glimmer (Muse Glimmer 1.5) */
     /* general.architecture exactly as spelled in the GGUF ("" if unknown).
      * Only used for reporting: --list-kv already shows it, and the qprobe
      * dumps must name the same arch as the llama.cpp reference or the
@@ -196,6 +197,7 @@ typedef struct {
                                           * GGUF array, if one was present */
     int has_swa_pattern;                /* 1 if the array above was populated */
     int n_swa_pattern_len;              /* how many entries of swa_layer_bool are valid */
+    int rope_freq_base_swa_set;         /* parse-time: rope.freq_base_swa key was present */
 
     /* ---- GLM-5.3-Flash (glm5next / glm5-next) ----
      * Hybrid: KDA linear attention (34 layers) + absorbed NoPE MLA with DSA
@@ -350,6 +352,7 @@ typedef struct {
     void *ffn_up;
     void *attn_qkv;            /* fused QKV: GPT-2/GPTNeoX and Spark-X2.5 */
     void *attn_gate;           /* Spark-X2.5: head-wise attention gate */
+    void *attn_gate_w;         /* Muse-Glimmer: [n_embd x q_dim] attention gate (wqkv_gate) */
     void *attn_gate_ssm;       /* SSM */
     void *ssm_out;             /* SSM */
     void *ssm_conv1d;          /* SSM: [d_conv x conv_dim] f32 */
@@ -385,6 +388,8 @@ typedef struct {
     void *attn_norm_dev[MAX_LAYERS];      /* device copy of attn_norm_w[l] [dim] */
     void *attn_norm_bias_dev[MAX_LAYERS]; /* device copy of attn_norm_b[l] [dim] (GPT-2) */
     void *post_attn_norm_dev[MAX_LAYERS]; /* device copy of post_attn_norm_w[l] [dim] */
+    void *attn_post_norm_dev[MAX_LAYERS]; /* device copy of attn_post_norm_w[l] [dim] (Muse-Glimmer) */
+    void *post_ffw_norm_dev[MAX_LAYERS];  /* device copy of post_ffw_norm_w[l] [dim] (Muse-Glimmer) */
     void *post_attn_norm_bias_dev[MAX_LAYERS]; /* device copy (GPT-2) */
     void *attn_qk_norm_q_dev[MAX_LAYERS]; /* device copy of attn_q_norm_w[l] [head_dim] */
     void *attn_qk_norm_k_dev[MAX_LAYERS]; /* device copy of attn_k_norm_w[l] [head_dim] */
@@ -458,6 +463,8 @@ typedef struct {
     const void *attn_gate_ssm;  /* SSM: [n_embd, value_dim] */
     const void *attn_gate;      /* Spark-X2.5: [n_embd, n_head] head-wise gate */
     gguf_type_t type_attn_gate; /* Spark-X2.5 attn_gate quant type */
+    const void *attn_gate_w;    /* Muse-Glimmer: [n_embd, n_heads*head_dim] attn gate (wqkv_gate) */
+    gguf_type_t type_attn_gate_w; /* Muse-Glimmer attn_gate_w quant type */
     /* MoE tensors (3D expert weights) */
     const void *ffn_gate_exps;      /* [n_embd, n_ff_exp, n_expert] */
     const void *ffn_up_exps;        /* [n_embd, n_ff_exp, n_expert] */
@@ -1404,6 +1411,9 @@ void picolm_ssm_state_sync_to_host(model_t *m, int device);
 float *model_forward_qwen4(model_t *m, int token, int pos);
 int    qwen4_validate_config(const model_config_t *c, char *err, size_t errlen);
 void   qwen4_state_free(model_t *m);
+/* Muse Glimmer 1.5: dense SwiGLU + SWA/GQA + QK-norm + attention gate,
+ * per-token decode and batched prefill (see model_muse_glimmer.c). */
+float *model_forward_muse_glimmer(model_t *m, int token, int pos);
 /* Positional token log used by PLE hashing (rewind-safe). Call after loading a
  * KV cache that carries tokens so predecessors of the next token are known. */
 void   qwen4_set_token_log(model_t *m, const int *tokens, int n);

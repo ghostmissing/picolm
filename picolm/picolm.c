@@ -296,6 +296,9 @@ static const char *tmpl_spark_suffix =
 static const char *tmpl_ergo_prefix = "User<ctrl0>";
 static const char *tmpl_ergo_suffix = "<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>";
 
+/* Muse Glimmer 1.5 ("muse-glimmer") chat template, single user turn. */
+static const char *tmpl_glimmer_prefix = "<|start|>user<|message|>";
+static const char *tmpl_glimmer_suffix = "<|eot|><|start|>assistant to=user<|message|>";
 /* Apply model-appropriate chat template to a prompt string.
  * Returns a newly malloc'd string on success, NULL on failure. */
 static char *apply_chat_template(const char *model_path, const model_t *model, const char *raw_prompt) {
@@ -319,6 +322,9 @@ static char *apply_chat_template(const char *model_path, const model_t *model, c
     if (model && model->config.is_ergo) {
         prefix = tmpl_ergo_prefix;
         suffix = tmpl_ergo_suffix;
+    } else if ((model && model->config.is_muse_glimmer) || strstr(lower, "glimmer")) {
+        prefix = tmpl_glimmer_prefix;
+        suffix = tmpl_glimmer_suffix;
     } else if (model && model->config.is_glm5) {
         prefix = tmpl_glm_prefix;
         suffix = tmpl_glm_suffix;
