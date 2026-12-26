@@ -749,8 +749,8 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
 
     /* RoPE tables: cos and sin for each (position, dim_pair) */
     size_t sz_rope = (size_t)c->max_seq_len * half_dim * sizeof(float) * 2;
-    /* SWA RoPE tables (Gemma-3n, Spark-X2.5) */
-    if (c->is_gemma3n || c->is_spark25) {
+    /* SWA RoPE tables (Gemma-3n, Spark-X2.5, Muse-Glimmer) */
+    if (c->is_gemma3n || c->is_spark25 || c->is_muse_glimmer) {
         int swa_half_dim = half_dim;
         if (c->is_spark25 && c->rope_dim_swa > 0) {
             int swa_hd = c->rope_dim_swa / 2;
@@ -837,6 +837,13 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
         sz_gemma3n += (size_t)c->n_layers * n_altup * n_altup * n_altup * sizeof(float); /* predict_coef [n_altup x n_altup*n_altup] */
         sz_gemma3n += (size_t)c->n_layers * (n_embd * laurel_rank + laurel_rank * n_embd) * sizeof(float); /* laurel_l + laurel_r */
         sz_gemma3n += (size_t)c->n_layers * n_embd * n_altup * sizeof(float); /* altup_router dequantized */
+    }
+
+    /* Muse-Glimmer: two extra norm weights per layer (attn_post_norm,
+     * post_ffw_norm), carved separately like Gemma-3n's extra norms. */
+    size_t sz_muse_glimmer = 0;
+    if (c->is_muse_glimmer) {
+        sz_muse_glimmer += (size_t)c->n_layers * c->n_embd * 2 * sizeof(float);
     }
 
     /* GLM-5 state: KDA recurrent state, MLA latent cache, hc scratch */
@@ -1069,7 +1076,7 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
                    sz_hb + sz_hb2 + sz_logits +
                    sz_scratch + sz_rope + sz_norm +
                    sz_ssm_conv + sz_ssm_state + sz_ssm_small + sz_ssm_tmp +
-                   sz_gemma3n + sz_moe + sz_glm5 + sz_dsv41;
+                   sz_gemma3n + sz_moe + sz_glm5 + sz_dsv41 + sz_muse_glimmer;
 
     /* Quantized KV cache: separate allocation (only for attention layers)
      * Full-row GQA layout: [layer][pos] -> GQA row of n_kv_heads*head_dim */
@@ -1354,8 +1361,9 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
     /* RoPE tables */
     s->rope_cos = p; p += (size_t)c->max_seq_len * half_dim;
     s->rope_sin = p; p += (size_t)c->max_seq_len * half_dim;
-    /* SWA RoPE tables (Gemma-3n: freq_base=10000, Spark-X2.5: different rope_dim_swa) */
-    if (c->is_gemma3n || c->is_spark25) {
+    /* SWA RoPE tables (Gemma-3n: freq_base=10000, Spark-X2.5: different rope_dim_swa,
+     * Muse-Glimmer: rope_freq_base_swa) */
+    if (c->is_gemma3n || c->is_spark25 || c->is_muse_glimmer) {
         /* For Spark-X2.5, SWA table may need a wider half_dim (rope_dim_swa vs rope_dim).
          * Allocate at max(half_dim, half_dim_swa) width for simplicity. */
         int swa_half_dim = half_dim;
@@ -1492,6 +1500,16 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
         { size_t carved = (size_t)((char *)p - (char *)s->mem_block) / sizeof(float);
           (void)carved;
         }
+    }
+
+    /* Muse-Glimmer buffer carving: attn_post_norm_w / post_ffw_norm_w. */
+    if (c->is_muse_glimmer) {
+        float *gp = p;
+        for (int l = 0; l < c->n_layers; l++) {
+            s->attn_post_norm_w[l] = gp; gp += c->n_embd;
+            s->post_ffw_norm_w[l] = gp; gp += c->n_embd;
+        }
+        p = gp;
     }
 
     /* GLM-5 state carving: KDA recurrent/conv state, MLA latent cache, hc scratch */
@@ -1990,6 +2008,21 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
         }
     }
 
+    /* Muse-Glimmer: dequantize attn_post_norm / post_ffw_norm. No +1
+     * shift: the GGUF conversion already folded weight+1 into the norms
+     * (the safetensors-only +1 in the Gemma-3n block does not apply). */
+    if (c->is_muse_glimmer) {
+        for (int l = 0; l < c->n_layers; l++) {
+            layer_weights_t *lw = &m->weights.layers[l];
+            if (lw->attn_post_norm) {
+                dequantize_row(lw->attn_post_norm, s->attn_post_norm_w[l], c->n_embd, lw->type_attn_post_norm);
+            } else { float *w = s->attn_post_norm_w[l]; for (int i = 0; i < c->n_embd; i++) w[i] = 1.0f; }
+            if (lw->post_ffw_norm) {
+                dequantize_row(lw->post_ffw_norm, s->post_ffw_norm_w[l], c->n_embd, lw->type_post_ffw_norm);
+            } else { float *w = s->post_ffw_norm_w[l]; for (int i = 0; i < c->n_embd; i++) w[i] = 1.0f; }
+        }
+    }
+
     /* Gemma-3n dequantization complete */
 
     if (getenv("PICOLM_DSV41_DUMP_MEM")) {
@@ -2067,7 +2100,7 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
      * LongRoPE freq_factors (s->rope_freq_factors), so it must run before
      * init_swa_rope_tables(), which reuses those resolved values. */
     init_rope_tables(m, s, c);
-    if (c->is_gemma3n || c->is_spark25) {
+    if (c->is_gemma3n || c->is_spark25 || c->is_muse_glimmer) {
         init_swa_rope_tables(s, c);
     }
 
@@ -2252,6 +2285,14 @@ void model_gpu_upload_layer(model_t *m, int l, gpu_layer_weights_t *gl, int devi
         attempted++;
         if (gpu_up_or_measure(&gl->attn_output,
                 lw->attn_output, lw->type_attn_output, q_dim, c->n_embd, device)) uploaded++;
+    }
+    /* Muse-Glimmer attention gate: [n_embd, q_dim], applied to the
+     * attn-normed input before attn_output. Counted so a missing
+     * upload trips the partial-upload guard instead of running ungated. */
+    if (c->is_muse_glimmer && lw->attn_gate_w) {
+        attempted++;
+        if (gpu_up_or_measure(&gl->attn_gate_w,
+                lw->attn_gate_w, lw->type_attn_gate_w, c->n_embd, q_dim, device)) uploaded++;
     }
     /* Fused QKV: GPT-2/GPTNeoX ([3*dim, dim]) and Spark-X2.5
      * ([qkv_out, dim], qkv_out = q_dim + 2*kv_dim, which is 6144 for
@@ -2544,6 +2585,11 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                 fprintf(stderr, "WARN: Falling back to CPU inference\n");
                 goto gpu_skip;
             }
+            /* Muse-Glimmer: supported by the generic GPU path in
+             * model_ssm.c (attention gate + post-norms, see
+             * model_gpu_upload_layer / model_forward_gpu), full offload
+             * only -- the -ngl hybrid tail is generic and has neither,
+             * so partial offload is vetoed at el_reason 18 below. */
             /* GLM-5 has no GPU pipeline (el_reason 12 below). Its batched
              * projections go to the GPU through the matmul_batch weight
              * registry instead: allow every non-expert weight (uploaded on
@@ -2714,6 +2760,12 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                     /* DeepSeek V4.1-Flash: plain MQA KV with compression, indexer,
                      * engram/PLE, mHC 4-stream with single-pass lag. No GPU kernels. */
                     if (c->is_deepseek41) { eligible = 0; el_reason = 16; }
+                    /* Muse-Glimmer: full offload only. The -ngl hybrid
+                     * tail (model_forward_range / model_forward_prefill_range)
+                     * is the generic Llama layer body -- no attention gate,
+                     * no post-norms -- so a partial offload would compute a
+                     * different network on the CPU half. */
+                    if (c->is_muse_glimmer && ngl < c->n_layers) { eligible = 0; el_reason = 18; }
                     /* -ngl N < n_layers: GPU runs layers [0, N) resident for both prefill
                      * and decode; layers [N, n_layers) run on the CPU for decode. Their
                      * PREFILL is either streamed through the GPU (stream_active, decided
@@ -3202,6 +3254,15 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                 }
                                 m->gpu.post_attn_norm_dev[l] =
                                     picolm_gpu_upload_f32(s->post_attn_norm_w[l], c->n_embd, device);
+                                /* Muse-Glimmer post-norms (eps 1e-8, applied after
+                                 * attn_output / ffn_down). The host buffers are
+                                 * dequantized (or 1.0 fallback) by allocate_run_state. */
+                                if (c->is_muse_glimmer) {
+                                    m->gpu.attn_post_norm_dev[l] =
+                                        picolm_gpu_upload_f32(s->attn_post_norm_w[l], c->n_embd, device);
+                                    m->gpu.post_ffw_norm_dev[l] =
+                                        picolm_gpu_upload_f32(s->post_ffw_norm_w[l], c->n_embd, device);
+                                }
                                 if (s->post_attn_norm_b[l]) {
                                     m->gpu.post_attn_norm_bias_dev[l] =
                                         picolm_gpu_upload_f32(s->post_attn_norm_b[l], c->n_embd, device);
@@ -3319,6 +3380,8 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                                            "(no mHC routing / looped weight-reuse / sensenova_layer kernels)";
                         else if (el_reason == 15) reason = "Qwen4 not implemented by the GPU decode pipeline "
                                                            "(no hyper-connection / QSA indexer / PLE kernels, sigmoid GDN gate)";
+                        else if (el_reason == 18) reason = "Muse-Glimmer requires full GPU offload (-ngl < n_layers) "
+                                                           "-- the hybrid CPU tail has no attention gate / post-norms";
                         else if (el_reason == 16) reason = "DeepSeek V4.1 not implemented by the GPU decode pipeline "
                                                            "(no MQA+compressed-KV / lightning-indexer / engram / "
                                                            "mHC 4-stream-with-lag kernels)";
@@ -4396,6 +4459,10 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
     /* Gemma-3n has a fundamentally different architecture */
     if (m->config.is_gemma3n) {
         return model_forward_gemma3n(m, token, pos);
+    }
+    /* Muse Glimmer 1.5: dense SwiGLU + SWA/GQA + QK-norm + attention gate */
+    if (m->config.is_muse_glimmer) {
+        return model_forward_muse_glimmer(m, token, pos);
     }
     /* GLM-5.3-Flash: mHC + KDA/MLA hybrid */
     if (m->config.is_glm5) {
@@ -6853,6 +6920,11 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
         }
         g_is_prefill = 0;
         return m->state.logits;
+    }
+    /* Muse Glimmer 1.5: batched prefill (see model_muse_glimmer.c).
+     * PICOLM_MG_NO_BATCH=1 forces the per-token decode loop. */
+    if (m->config.is_muse_glimmer) {
+        return model_forward_prefill_muse_glimmer(m, tokens, n_tokens, start_pos, interrupt);
     }
     /* DeepSeek V3 (MLA): batched prefill (projections batched; attention
      * scoring and MoE per-token). PICOLM_DS2_NO_BATCH=1 forces the per-token
