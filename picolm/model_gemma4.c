@@ -476,16 +476,52 @@ void gemma4_free(model_t *m) {
 /* ------------------------------------------------------------- CPU kernels */
 
 static inline void g4_rms(float *out, const float *x, const float *w, int n, float eps) {
+    /* Arithmetic must mirror ggml's ggml_compute_forward_rms_norm_f32 term for
+     * term: the squares are formed in FLOAT and widened to a double sum; the
+     * mean is a float; and the scale is 1.0f/sqrtf(mean + eps) -- NOT the double
+     * 1/sqrt(ss/n+eps) this used to compute. The two differ by ~1e-7 relative,
+     * which is enough to flip a Q8_0 activation quantisation boundary in a
+     * downstream projection: one int8 unit in one block moves the whole output
+     * vector by ~0.1%, and a stiff model (Gemma-4 12B) amplifies that over its
+     * 48 layers until the logits diverge. Measured: matching ggml's float
+     * scale brings attn_norm-0 from 6.1e-05 to 1.4e-06 of the reference. */
     double ss = 0;
-    for (int i = 0; i < n; i++) ss += (double)x[i] * x[i];
-    float sc = (float)(1.0 / sqrt(ss / n + eps));
+    for (int i = 0; i < n; i++) ss += (double)(x[i] * x[i]);
+    float mean = (float)(ss / n);
+    float sc = 1.0f / sqrtf(mean + eps);
     if (w) for (int i = 0; i < n; i++) out[i] = x[i] * sc * w[i];
     else   for (int i = 0; i < n; i++) out[i] = x[i] * sc;
 }
 
 static inline float g4_gelu(float x) {
+    /* Must mirror llama.cpp's CPU gelu, which is what the q4probe oracle computes:
+     * ggml_vec_gelu_f32 with GGML_GELU_FP16 (vec.h defines it unconditionally) is a
+     * 65536-entry fp16 lookup table (picolm_gelu_table in quant.c is the same
+     * table) applied as
+     *   x <= -10 -> 0 ;  x >= 10 -> x ;  else f16(gelu_f32(f16(x)))
+     * i.e. the input is first rounded to fp16, the tanh gelu evaluated on that,
+     * and the result rounded to fp16 again.
+     *
+     * This is NOT the shared gelu() in tensor.c: that one is the f32 tanh formula
+     * since 5f0b676 (chosen so the CPU agrees with PicoLM's GPU gelu kernels, and
+     * llama.cpp's CUDA op_gelu is f32 too), but llama.cpp's CPU - the reference -
+     * uses the fp16 table.  The two differ by up to ~5e-4 relative: qprobe shows
+     * ffn_out-0 max 0.034 / rms 18 on the 12B before, 0 after.  On the 31B the
+     * same f32-vs-table difference is ~2e-4 relative of ffn_out as well, and only
+     * looks harmless because its per-layer error gain is 1.068 vs the 12B's 1.120
+     * (qprobe: rel err 3.6e-2 at l59 vs 0.49 at l47).  Do not "simplify" this to
+     * gelu() without also deciding to diverge from llama.cpp's CPU numerics.
+     *
+     * g4_gelu is not taken from the picolm_gelu_table array: that is initialised
+     * only by picolm.c's main(), not by the server.  The device g4_gelu in
+     * backend_gpu_gemma4.cu does the same fp16 round-trip, so both PicoLM paths
+     * agree with each other. */
+    if (x <= -10.0f) return 0.0f;
+    if (x >=  10.0f) return x;
+    float xf = fp16_to_fp32(fp32_to_fp16(x));
     const float c = 0.7978845608028654f; /* sqrt(2/pi) */
-    return 0.5f * x * (1.0f + tanhf(c * (x + 0.044715f * x * x * x)));
+    float g = 0.5f * xf * (1.0f + tanhf(c * (xf + 0.044715f * xf * xf * xf)));
+    return fp16_to_fp32(fp32_to_fp16(g));
 }
 
 static inline void g4_rope_neox(float *v, int n_rot, const float *cs, const float *sn) {
