@@ -37,6 +37,7 @@ test_sgemm_bf16_tail
 tests/test_glm5_ops
 tests/test_glm5_ops.exe
 tests/test_sampler_dry
+tests/test_server_http
 test_glm5_snapshot
 test_glm5_dsa
 test_glm5_kda_par
