@@ -2870,7 +2870,8 @@ static int moe_batch_gpu(model_t *m, const layer_weights_t *lw, const float *x, 
      * glm4moe: the host runs its IQ experts one token at a time, so streamed layers
      * also go to the GPU from 4 tokens on (20-token chat turn on GLM-4.5-Air,
      * 18 of 45 layers streamed: 1.34 -> 0.98 s). */
-    const int vram_ = gl->exp_gate && gl->exp_up && gl->exp_down;
+    /* PICOLM_MOE_CACHE layers count as resident: their mapped file pages are gone */
+    const int vram_ = (gl->exp_gate && gl->exp_up && gl->exp_down) || m->gpu.moe_cache_dev[lw - m->weights.layers];
     const int min_eff = c->is_glm4moe && !min_set ? 4 : min_n;
     if (!on || (n < min_eff && !(vram_ && c->is_glm4moe)) || K < 1 || K > NE || !lw->ffn_gate_exps || !lw->ffn_up_exps ||
         !lw->ffn_down_exps || !lw->ffn_gate_inp) return 0;
@@ -3180,6 +3181,85 @@ static int gpu_moe_decode(model_t *m, const layer_weights_t *lw, const gpu_layer
     static int split = -1;
     if (split < 0) { const char *e = getenv("PICOLM_MOE_SPLIT"); split = e ? atoi(e) : 3; }
     const int L = (int)(lw - m->weights.layers);
+    if (c->is_glm4moe && L >= 0 && L < MAX_LAYERS && m->gpu.moe_cache_dev[L]) {
+        /* PICOLM_MOE_CACHE: the token's experts in this layer's VRAM slots run
+         * there. A missed expert that now outscores the least used slot this
+         * token does not use (decayed use counts) swaps with it, at most split
+         * per token: the slot's expert goes down into the free host slot, the
+         * missed one goes up into the VRAM slot and runs there, and its host
+         * slot becomes the free one. The other misses run on the host. */
+        gpu_weights_t *g = &m->gpu;
+        int ids[16]; float wt[16];
+        float *lg = he;
+        const int K = c->n_expert_used, S = g->moe_cache_slots;
+        int16_t *loc = g->moe_cache_loc[L], *vexp = g->moe_cache_vexp[L], *hexp = g->moe_cache_hexp[L];
+        float *score = g->moe_cache_score[L];
+        const void **src = g->moe_cache_src[L];
+        uint8_t *vb = (uint8_t *)g->moe_cache_dev[L], *hb = g->moe_cache_host[L];
+        const size_t ws = g->moe_cache_wslot[L], gs = g->moe_cache_gs[L];
+        const size_t ds = (size_t)D * gguf_type_row_size(lw->type_ffn_down_exps, c->n_ff_exp);
+        memcpy(lg, hl, (size_t)NE * sizeof(float));
+        moe_route_token(c, lw, lg, ids, wt, 0);
+        for (int e = 0; e < NE; e++) score[e] *= 0.95f;
+        for (int k = 0; k < K; k++) score[ids[k]] += 1.0f;
+        void *sd[8], *sv[8]; const void *gh[8], *uh[8], *dh[8];
+        int gid[8], hid[8], ng = 0, nh = 0, nsw = 0;
+        float gw[8], hw[8];
+        int taken[8], sw_e[8], sw_h[8], sw_sp[8];
+        for (int k = 0; k < K; k++) {
+            const int e = ids[k];
+            if (loc[e] < 0) continue;
+            sd[ng] = vb + (size_t)loc[e] * ws; sv[ng] = NULL; gh[ng] = uh[ng] = dh[ng] = NULL;
+            gid[ng] = e; gw[ng++] = wt[k];
+        }
+        const int hits = ng;
+        for (int k = 0; k < K; k++) {
+            const int e = ids[k];
+            if (loc[e] >= 0) continue;
+            int v = -1;
+            if (nsw < split) {
+                float vs = 0.0f;
+                for (int sl = 0; sl < S; sl++) {
+                    const int o = vexp[sl];
+                    int busy = 0;
+                    for (int j = 0; j < ng; j++) busy |= gid[j] == o;
+                    for (int j = 0; j < nsw; j++) busy |= taken[j] == sl;
+                    if (!busy && (v < 0 || score[o] < vs)) { v = sl; vs = score[o]; }
+                }
+                /* hysteresis: a swap costs two expert copies over PCIe (GLM-4.5-Air-class
+                 * IQ2_M, 400-token greedy runs: margin 0 swaps ~30 experts per token and
+                 * decodes slower than no cache; 3 was fastest, at ~4 swaps per token) */
+                if (v >= 0 && !(score[e] > vs + 3.0f)) v = -1;
+            }
+            if (v < 0) { hid[nh] = e; hw[nh++] = wt[k]; continue; }
+            /* the free host slot chains: this swap's source slot is the next one's free slot */
+            const int h = -1 - loc[e], sp = nsw ? sw_h[nsw - 1] : g->moe_cache_spare[L];
+            uint8_t *vs_ = vb + (size_t)v * ws, *hs_ = hb + (size_t)h * ws, *sps = hb + (size_t)sp * ws;
+            sd[ng] = vs_; sv[ng] = sps; gh[ng] = hs_; uh[ng] = hs_ + gs; dh[ng] = hs_ + 2 * gs; gid[ng] = e; gw[ng++] = wt[k];
+            sw_e[nsw] = e; sw_h[nsw] = h; sw_sp[nsw] = sp; taken[nsw++] = v;
+        }
+        if (ng && !picolm_gpu_moe_slots_dev(dev, ng, sd, sv, gh, uh, dh, (int)lw->type_ffn_gate_exps,
+                                            (int)lw->type_ffn_up_exps, (int)lw->type_ffn_down_exps, gs, ds, gw,
+                                            in_dev, out_dev, D, c->n_ff_exp)) {
+            /* some of the swaps' copies may already be queued: no way back */
+            fprintf(stderr, "FATAL: MoE cache: GPU expert decode failed (layer %d)\n", L);
+            abort();
+        }
+        /* host misses: moe_forward_impl reads them from their host slots */
+        moe_forward_experts(m, &m->state, hx, he, lw, hid, hw, nh);
+        for (int j = 0; j < nsw; j++) {   /* the swaps' new places (their copies are queued before any later use) */
+            const int v = taken[j], e = sw_e[j], o = vexp[v], h = sw_h[j], sp = sw_sp[j];
+            uint8_t *vs_ = vb + (size_t)v * ws, *sps = hb + (size_t)sp * ws;
+            loc[o] = (int16_t)(-1 - sp); hexp[sp] = (int16_t)o;
+            src[3 * o] = sps; src[3 * o + 1] = sps + gs; src[3 * o + 2] = sps + 2 * gs;
+            loc[e] = (int16_t)v; vexp[v] = (int16_t)e;
+            src[3 * e] = vs_; src[3 * e + 1] = vs_ + gs; src[3 * e + 2] = vs_ + 2 * gs;
+            hexp[h] = -1; g->moe_cache_spare[L] = h;
+        }
+        g->moe_cache_hits += (unsigned long long)hits;
+        g->moe_cache_misses += (unsigned long long)(K - hits);
+        g->moe_cache_swaps += (unsigned long long)nsw;
+    } else
     if (c->is_glm4moe && split > 0 && split < c->n_expert_used && L >= 0 && L < MAX_LAYERS && m->gpu.moe_pinned[L]) {
         int ids[16]; float wt[16];
         float *lg = he;   /* scratch: he is written by the host experts below */
