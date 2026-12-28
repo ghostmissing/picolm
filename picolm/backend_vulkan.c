@@ -2480,6 +2480,12 @@ int picolm_gpu_batch_begin(int device) {
     return 1;
 }
 
+/* Decode CUDA graph: CUDA only, Vulkan never captures. */
+int  picolm_gpu_decode_graph_begin(int device) { (void)device; return 0; }
+int  picolm_gpu_decode_graph_end(int device) { (void)device; return 0; }
+void picolm_gpu_decode_graph_drop(int device) { (void)device; }
+void picolm_gpu_decode_graph_abort(int device) { (void)device; }
+
 int picolm_gpu_batch_end(int device) {
     if (!G.ready || device != 0 || !G.in_batch) return 0;
     picolm_gpu_ts_write("BATCH_END");

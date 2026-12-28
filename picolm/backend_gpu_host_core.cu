@@ -33,6 +33,7 @@ extern "C" int  picolm_gpu_prof_slot(const char *name);
 extern "C" void picolm_gpu_prof_begin(int device);
 extern "C" void picolm_gpu_prof_end(int slot);
 extern "C" void picolm_gpu_launch_tmr_report(void);
+extern "C" void picolm_gpu_decode_graph_drop(int device);   /* backend_gpu_host_misc.cu */
 
 
 /* Win32 API forward declarations for CUDA_DEVICE_MAX_CONNECTIONS env var
@@ -574,6 +575,7 @@ void picolm_gpu_shutdown(void) {
         if (ctx->q8_xd) gpuFree(ctx->q8_xd);
         if (ctx->host_x) gpuFreeHost(ctx->host_x);
         if (ctx->host_y) gpuFreeHost(ctx->host_y);
+        picolm_gpu_decode_graph_drop(ctx->device);
         if (ctx->stream) gpuStreamDestroy(ctx->stream);
         ctx->x = ctx->y = ctx->gate = ctx->up = NULL;
         ctx->q8_xq = NULL;

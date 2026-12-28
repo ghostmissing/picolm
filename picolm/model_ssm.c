@@ -5705,6 +5705,21 @@ static void mg_apply_logits_scale_softcap(const model_config_t *c, float *logits
 
 float *model_forward_gpu(model_t *m, int token, int pos) {
     if (m->config.is_gemma4) return gemma4_forward_gpu(m, token, pos);
+    /* PICOLM_DECODE_GRAPH=1: capture the layer loop as one CUDA graph (see
+     * picolm_gpu_decode_graph_begin). dg_retry is set while a token whose
+     * capture failed runs again without a graph; three failures in a row turn
+     * graphs off for the process. The first two decode tokens always run
+     * plain, so lazy scratch allocations happen outside a capture. Not for
+     * SSM models: the CPU SSM step changes host state inside the loop, which
+     * a failed capture would then repeat on the retry. MoE layers are
+     * captured only on the all-device path (experts resident in VRAM). */
+    static int dg_mode = -1, dg_retry = 0, dg_fail_run = 0;
+    static long dg_calls = 0;
+    if (dg_mode < 0) {
+        const char *e = getenv("PICOLM_DECODE_GRAPH");
+        dg_mode = (e && atoi(e) > 0 && !getenv("PICOLM_DBG_LAYER") && !getenv("PICOLM_GPU_PROF")) ? 1 : 0;
+    }
+    int dg_on = 0;
     static int gpu_dbg_n = -2;
     if (gpu_dbg_n == -2) {
         const char *en = getenv("PICOLM_DBG_LAYER_N");
@@ -5857,6 +5872,19 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
     int batch_flush_interval = picolm_gpu_has_push_descriptors() ? c->n_layers : 1;
     picolm_gpu_batch_begin(gpu_dev);
 
+    if (dg_mode > 0 && !dg_retry && dg_calls >= 2 && !c->has_ssm
+#ifdef PICOLM_VIZ
+        && !viz_active()
+#endif
+        )
+        dg_on = picolm_gpu_decode_graph_begin(gpu_dev);
+    dg_calls++;
+    /* Inside the loop, every fallback branch starts with DG_BAIL(): while
+     * capturing, a failed launch means the capture broke, not the GPU, so
+     * drop the capture and run the token again plainly instead of handing
+     * the model to the CPU. */
+#define DG_BAIL() do { if (dg_on) { picolm_gpu_decode_graph_abort(gpu_dev); goto dg_rerun; } } while (0)
+
     int this_attn_ordinal = 0;
 
     /* Residual adds are deferred: J, P and the GPU SSM block set res_pending
@@ -5959,7 +5987,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                       !picolm_gpu_memcpy_async(pipe_k, pipe_gate + dim, row_bytes, 0, gpu_dev) ||
                       !picolm_gpu_memcpy_async(pipe_v, pipe_gate + 2*dim, row_bytes, 0, gpu_dev)) {
                       fprintf(stderr, "ERROR: GPT-2 decode fused QKV split failed\n");
-                      return (float *)-1;
+                      DG_BAIL(); return (float *)-1;
                   }
                 }
 
@@ -6044,7 +6072,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                     /* Refuse rather than index a NULL table: a missing SWA table for
                      * an SWA layer is a bug in the upload, and silently doing
                      * NULL+offset is how the original garble happened. */
-                    if (!rope_tbl_cos || !rope_tbl_sin) return model_forward(m, token, pos);
+                    if (!rope_tbl_cos || !rope_tbl_sin) { DG_BAIL(); return model_forward(m, token, pos); }
                     float *rope_cos_pos = rope_tbl_cos + (size_t)pos * rope_half_i;
                     float *rope_sin_pos = rope_tbl_sin + (size_t)pos * rope_half_i;
                     picolm_gpu_rope_apply(pipe_q, n_heads, head_dim,
@@ -6084,12 +6112,12 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
             if (s->kv_hadamard_k) {
                 if (!picolm_gpu_hadamard(pipe_k, n_kv_heads, head_dim,
                                          s->kv_hadamard_size, gpu_dev))
-                    return model_forward(m, token, pos);   /* CPU path, nothing stored yet */
+                    { DG_BAIL(); return model_forward(m, token, pos); }   /* CPU path, nothing stored yet */
             }
             if (s->kv_hadamard_v) {
                 if (!picolm_gpu_hadamard(pipe_v, n_kv_heads, head_dim,
                                          s->kv_hadamard_size, gpu_dev))
-                    return model_forward(m, token, pos);
+                    { DG_BAIL(); return model_forward(m, token, pos); }
             }
             picolm_gpu_kv_store_dev(1, this_attn_ordinal, pos, pipe_k,
                                      n_kv_heads, head_dim, seq_len, gpu_dev);
@@ -6118,7 +6146,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
             if (s->kv_hadamard_k) {
                 if (!picolm_gpu_hadamard(pipe_q, n_heads, head_dim,
                                          s->kv_hadamard_size, gpu_dev))
-                    return model_forward(m, token, pos);
+                    { DG_BAIL(); return model_forward(m, token, pos); }
             }
 
             /* H. Attention decode: pipe_attn_out = attn(pipe_q)
@@ -6128,6 +6156,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                                                   this_attn_ordinal - 1, pos,
                                                   n_heads, n_kv_heads, head_dim,
                                                   seq_len, gpu_dev, c->n_swa_layer[l])) {
+                DG_BAIL();   /* capturing: nothing ran yet, so no flush/hand-over */
                 /* Mid-pipeline escape to the CPU path.
                  *
                  * This used to be a bare `return model_forward(m, token, pos)`,
@@ -6184,7 +6213,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                 m->gpu.kv_active = 0;
                 m->gpu.active = 0;
                 tensor_set_gpu_tensor(NULL, 0);
-                return model_forward(m, token, pos);
+                { DG_BAIL(); return model_forward(m, token, pos); }
             }
 
             /* DEBUG: dump attention output for layer 0 */
@@ -6209,7 +6238,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
             if (s->kv_hadamard_v) {
                 if (!picolm_gpu_hadamard(pipe_attn_out, n_heads, head_dim,
                                          s->kv_hadamard_size, gpu_dev))
-                    return model_forward(m, token, pos);
+                    { DG_BAIL(); return model_forward(m, token, pos); }
             }
 
             /* I1. For SSM models: apply gate sigmoid to attention output.
@@ -6368,7 +6397,10 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
             int moe_l = c->has_moe && lw->ffn_gate_exps;
             int swiglu_down = 0;   /* SiLU-mul left for the down projection's quantiser */
             if (moe_l) {
-                if (!gpu_moe_decode(m, lw, gl, pipe_xb, pipe_ffn_norm, gpu_dev) &&
+                /* Capturing: only the all-device MoE can be captured; anything
+                 * else needs the router logits on the host, so re-run plainly. */
+                if (dg_on && !gpu_moe_decode(m, lw, gl, pipe_xb, pipe_ffn_norm, gpu_dev)) DG_BAIL();
+                else if (!dg_on && !gpu_moe_decode(m, lw, gl, pipe_xb, pipe_ffn_norm, gpu_dev) &&
                     !gpu_pipeline_moe_ffn(m, lw, pipe_xb, pipe_ffn_norm, 1, 0, gpu_dev)) {
                     fprintf(stderr, "FATAL: MoE FFN failed for layer %d, pos %d.\n", l, pos);
                     abort();
@@ -6494,6 +6526,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
          * batch_begin() is a no-op); on CUDA/HIP it is the stream sync that
          * orders the kernels before the default-stream D2H below. */
         RES_FLUSH();
+        if (dg_on && !picolm_gpu_decode_graph_end(gpu_dev)) goto dg_rerun;
         picolm_gpu_batch_end(gpu_dev);
         picolm_gpu_memcpy(s->x, pipe_x, (size_t)dim * sizeof(float), -1, gpu_dev);
         model_forward_range(m, token, pos, n_gpu_layers,
@@ -6533,6 +6566,8 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
 #undef RES_FLUSH
 
     /* End batched recording for layer dispatches + RMSNorm */
+    if (dg_on && !picolm_gpu_decode_graph_end(gpu_dev)) goto dg_rerun;
+    dg_fail_run = 0;
     picolm_gpu_batch_end(gpu_dev);
 
     /* Logits matmul OUTSIDE batch: ensures D2H visibility on KAVERI */
@@ -6570,6 +6605,22 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
     }
 
     goto decode_done;
+
+dg_rerun:
+    /* The capture broke (see DG_BAIL). Nothing captured has run, so the token
+     * is simply run again without a graph. */
+    if (++dg_fail_run >= 3 && dg_mode > 0) {
+        dg_mode = 0;
+        fprintf(stderr, "INFO: decode CUDA graph capture failed 3 times in a row; "
+                        "running decode without graphs\n");
+    }
+    {
+        dg_retry = 1;
+        float *r = model_forward_gpu(m, token, pos);
+        dg_retry = 0;
+        return r;
+    }
+#undef DG_BAIL
 
 hybrid_tail_output:
     /* CPU tail: final norm + output projection on the host, using the same

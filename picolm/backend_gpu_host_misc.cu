@@ -969,6 +969,23 @@ attn_decode_dispatch(float *xb_dev, const float *q_dev,
     if (n_splits < 2 && !(kv_type == kv_type_v)) n_splits = 2;   /* mixed K/V never takes the single-pass kernel */
     int chunk_size = (total_kv + n_splits - 1) / n_splits;
     size_t need = (size_t)n_heads * n_splits * (head_dim + 2) * sizeof(float);
+    /* Reserve for the largest split count this layer can reach (at the end of
+     * the context), not for this token's: the split count grows with pos, and
+     * regrowing the buffer every few tokens costs a device sync and a
+     * cudaMalloc each time -- which also breaks a decode graph capture. */
+    {
+        const int kv_max = (n_swa > 0 && n_swa < max_seq_len) ? n_swa : max_seq_len;
+        int s_max = (kv_max + ATTN_DECODE_TARGET_CHUNK - 1) / ATTN_DECODE_TARGET_CHUNK;
+        if (s_max > ATTN_DECODE_MAX_SPLITS) s_max = ATTN_DECODE_MAX_SPLITS;
+        if (warp_kernel) {
+            int eff_kv = n_kv_heads * (kv_mul > 12 ? 2 : 1);
+            s_max = (384 + eff_kv - 1) / eff_kv;
+            if (s_max > (kv_max + 15) / 16) s_max = (kv_max + 15) / 16;
+        }
+        if (s_max < 2) s_max = 2;
+        size_t need_max = (size_t)n_heads * s_max * (head_dim + 2) * sizeof(float);
+        if (need_max > need) need = need_max;
+    }
     if (!reserve(&ctx->attn_partial, &ctx->attn_partial_cap, need)) return 0;
     float *partial_max = ctx->attn_partial;
     float *partial_sum = partial_max + (size_t)n_heads * n_splits;
@@ -2486,6 +2503,127 @@ extern "C" int picolm_gpu_batch_end(int device) {
     if (ctx) gpuDeviceSynchronize();
     return 1;
 }
+
+/* ---- Decode CUDA graph (PICOLM_DECODE_GRAPH) -------------------------------
+ * model_forward_gpu() brackets its layer loop with graph_begin/graph_end: the
+ * ~900 launches of one decode token are captured on ctx->stream and replayed
+ * as one graph, which removes the per-kernel launch gaps on the device.
+ *
+ * The graph is captured again for every token (pos, KV ordinals and split
+ * counts change), then folded into the previous executable with
+ * cudaGraphExecUpdate; only a topology change (a different split count, a
+ * different kernel) instantiates a new one.
+ *
+ * Capture uses cudaStreamCaptureModeThreadLocal, so a synchronising call made
+ * by this thread inside the loop (a D2H, a cudaMalloc, a device sync)
+ * invalidates the capture instead of running; other threads are unaffected. Nothing captured has executed at that point, so
+ * graph_end returns 0 and the caller simply runs the token again without a
+ * graph. CUDA only: HIP builds get the stubs and never capture. */
+#if !defined(__HIP__)
+static cudaGraphExec_t g_dg_exec[PICOLM_GPU_MAX_DEVICES];
+static int g_dg_capturing = -1;
+static long g_dg_tokens, g_dg_inst, g_dg_fail;
+
+extern "C" int
+picolm_gpu_decode_graph_begin(int device) {
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx) || !ctx->stream || g_dg_capturing >= 0) return 0;
+    if (cudaStreamBeginCapture(ctx->stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    g_dg_capturing = device;
+    return 1;
+}
+
+/* 1: the captured work was launched. 0: nothing ran; run the token without a graph. */
+extern "C" int
+picolm_gpu_decode_graph_end(int device) {
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || g_dg_capturing != device) return 0;
+    g_dg_capturing = -1;
+    select_ctx(ctx);
+    cudaGraph_t graph = NULL;
+    cudaError_t e = cudaStreamEndCapture(ctx->stream, &graph);
+    if (e != cudaSuccess || !graph) {
+        (void)cudaGetLastError();
+        if (graph) cudaGraphDestroy(graph);
+        g_dg_fail++;
+        return 0;
+    }
+    cudaGraphExec_t *ex = &g_dg_exec[ctx - g_gpu_ctx];
+    if (*ex) {
+#if CUDART_VERSION >= 12000
+        cudaGraphExecUpdateResultInfo info;
+        e = cudaGraphExecUpdate(*ex, graph, &info);
+#else
+        cudaGraphNode_t err_node; cudaGraphExecUpdateResult res;
+        e = cudaGraphExecUpdate(*ex, graph, &err_node, &res);
+#endif
+        if (e != cudaSuccess) {
+            (void)cudaGetLastError();
+            cudaGraphExecDestroy(*ex);
+            *ex = NULL;
+        }
+    }
+    if (!*ex) {
+#if CUDART_VERSION >= 12000
+        e = cudaGraphInstantiate(ex, graph, 0);
+#else
+        e = cudaGraphInstantiate(ex, graph, NULL, NULL, 0);
+#endif
+        if (e != cudaSuccess) {
+            (void)cudaGetLastError();
+            *ex = NULL;
+            cudaGraphDestroy(graph);
+            g_dg_fail++;
+            return 0;
+        }
+        g_dg_inst++;
+    }
+    cudaGraphDestroy(graph);
+    if (cudaGraphLaunch(*ex, ctx->stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        cudaGraphExecDestroy(*ex);
+        *ex = NULL;
+        g_dg_fail++;
+        return 0;
+    }
+    g_dg_tokens++;
+    if (getenv("PICOLM_DECODE_GRAPH_STATS") && (g_dg_tokens % 64) == 0)
+        fprintf(stderr, "[GPU] decode graph: %ld tokens, %ld instantiations, %ld failed captures\n",
+                g_dg_tokens, g_dg_inst, g_dg_fail);
+    return 1;
+}
+
+/* Drop a capture in progress (a fallback branch fired while capturing). */
+extern "C" void
+picolm_gpu_decode_graph_abort(int device) {
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || g_dg_capturing != device) return;
+    g_dg_capturing = -1;
+    select_ctx(ctx);
+    cudaGraph_t graph = NULL;
+    (void)cudaStreamEndCapture(ctx->stream, &graph);
+    (void)cudaGetLastError();
+    if (graph) cudaGraphDestroy(graph);
+    g_dg_fail++;
+}
+
+/* Called before a device context's stream is destroyed (model unload). */
+extern "C" void
+picolm_gpu_decode_graph_drop(int device) {
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx) return;
+    cudaGraphExec_t *ex = &g_dg_exec[ctx - g_gpu_ctx];
+    if (*ex) { cudaGraphExecDestroy(*ex); *ex = NULL; }
+}
+#else
+extern "C" int  picolm_gpu_decode_graph_begin(int device) { (void)device; return 0; }
+extern "C" int  picolm_gpu_decode_graph_end(int device) { (void)device; return 0; }
+extern "C" void picolm_gpu_decode_graph_drop(int device) { (void)device; }
+extern "C" void picolm_gpu_decode_graph_abort(int device) { (void)device; }
+#endif
 
 /* D2H via mapped memory -- on CUDA/HIP, just use regular D2H memcpy. */
 extern "C" int

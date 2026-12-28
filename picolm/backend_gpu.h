@@ -831,6 +831,14 @@ int picolm_gpu_sync(int device);
  * host<->GPU round-trips. Must be balanced (begin==end). */
 int picolm_gpu_batch_begin(int device);
 int picolm_gpu_batch_end(int device);
+/* Decode CUDA graph around model_forward_gpu()'s layer loop (CUDA only; the
+ * other backends return 0 and never capture). graph_end returns 1 when the
+ * captured work was launched, 0 when nothing ran and the token must be run
+ * again without a graph. */
+int picolm_gpu_decode_graph_begin(int device);
+int picolm_gpu_decode_graph_end(int device);
+void picolm_gpu_decode_graph_abort(int device);
+void picolm_gpu_decode_graph_drop(int device);
 
 /* Free a GPU tensor (device memory + host handle). */
 void picolm_gpu_tensor_free(picolm_gpu_tensor_t *tensor);
