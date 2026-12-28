@@ -419,6 +419,24 @@ typedef struct {
      * n_gpu_layers covers everything. */
     int gpu_kv_layers;
     uint8_t moe_pinned[MAX_LAYERS];       /* routed experts of layer l page-locked in host RAM */
+    /* PICOLM_MOE_CACHE (glm4moe): an exclusive per-layer expert cache. Each
+     * routed expert of layer l lives in one place: one of moe_cache_slots VRAM
+     * slots (moe_cache_dev[l]) or one of moe_cache_hslots page-locked host slots
+     * (moe_cache_host[l]), moe_cache_wslot[l] bytes each (gate|up|down at 0,
+     * moe_cache_gs[l], 2*moe_cache_gs[l]). moe_cache_loc[l][e]: VRAM slot s >= 0
+     * or host slot -1-h. moe_cache_vexp[l][s], moe_cache_hexp[l][h]: the slot's
+     * expert (-1: the free host slot, moe_cache_spare[l]). moe_cache_src[l]
+     * [3*e+0..2]: where expert e's gate/up/down are now (prefill copies them
+     * from there). moe_cache_score[l][e]: decayed use count. */
+    void *moe_cache_dev[MAX_LAYERS];
+    uint8_t *moe_cache_host[MAX_LAYERS];
+    size_t moe_cache_wslot[MAX_LAYERS], moe_cache_gs[MAX_LAYERS];
+    int16_t *moe_cache_loc[MAX_LAYERS], *moe_cache_vexp[MAX_LAYERS], *moe_cache_hexp[MAX_LAYERS];
+    int moe_cache_spare[MAX_LAYERS];
+    float *moe_cache_score[MAX_LAYERS];
+    const void **moe_cache_src[MAX_LAYERS];
+    int moe_cache_slots, moe_cache_hslots;
+    unsigned long long moe_cache_hits, moe_cache_misses, moe_cache_swaps;
     /* Weight streaming (-ngl < n_layers): layers [n_gpu_layers, n_layers) are not
      * resident; during GPU prefill their tensors are copied into stream_slots
      * rotating slots just before each layer runs (see backend_gpu.h). Decode

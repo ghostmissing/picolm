@@ -378,6 +378,13 @@ int picolm_gpu_expert_mlp_dev(picolm_gpu_tensor_t *gate, picolm_gpu_tensor_t *up
 
 
 void *picolm_gpu_alloc_device(size_t bytes, int device);
+void picolm_gpu_free_device(void *ptr, int device);
+void *picolm_gpu_pinned_alloc(size_t bytes, int device);
+void picolm_gpu_pinned_free(void *p);
+/* PICOLM_MOE_CACHE: prefill copies the experts of the layer whose gate tensor
+ * starts at gate_base from src[3*e + 0/1/2] (device or pinned host pointers,
+ * kept current by the caller); src NULL drops the entry. */
+void picolm_gpu_moe_set_src(const void *gate_base, const void *const *src);
 /* Device memory set to value (zero-fill). Returns 1 on success. */
 int picolm_gpu_device_memset(void *dev_ptr, int value, size_t bytes, int device);
 /* Upload a host int32 array to device. Returns device pointer or NULL. */
@@ -801,6 +808,12 @@ int picolm_gpu_moe_decode_iq_dev(int device, void *gate_t, void *up_t, void *dow
 int picolm_gpu_moe_part_dev(int device, int n, const void *const *gate_h, const void *const *up_h,
                             const void *const *down_h, int qt_g, int qt_u, int qt_d, size_t gstride, size_t dstride,
                             const float *w_host, const float *x_dev, float *out_dev, int D, int FF);
+/* The same from per-expert VRAM slots (gate|up|down each): a non-NULL save_h[k]
+ * first saves slot_d[k] to pinned host RAM, a non-NULL gate_h[k] then uploads
+ * expert k from pinned host RAM into it (in k order, on the compute stream). */
+int picolm_gpu_moe_slots_dev(int device, int n, void *const *slot_d, void *const *save_h, const void *const *gate_h,
+                             const void *const *up_h, const void *const *down_h, int qt_g, int qt_u, int qt_d, size_t gstride, size_t dstride,
+                             const float *w_host, const float *x_dev, float *out_dev, int D, int FF);
 
 /* Row bias on device: x[r*stride + i] += bias[i], r < n, i < dim (stride 0 = dim). */
 int picolm_gpu_bias_add_rows(float *x, const float *bias, int n, int dim, int stride, int device);

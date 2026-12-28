@@ -331,6 +331,11 @@ static void moe_forward_impl(model_t *m, run_state_t *s, const float *x, float *
     float *weights = s->expert_weights;
     float *moe_out = s->moe_out;
     float *expert_out = NULL;
+#ifdef PICOLM_GPU
+    /* PICOLM_MOE_CACHE: experts not in VRAM sit in the layer's host slots, not in the file */
+    const int cl = (int)(lw - m->weights.layers);
+    const int16_t *cache_loc = (cl >= 0 && cl < MAX_LAYERS) ? m->gpu.moe_cache_loc[cl] : NULL;
+#endif
 
 
     /* 2-3. Route: top-K experts and their weights (or the caller's subset) */
@@ -392,6 +397,12 @@ static void moe_forward_impl(model_t *m, run_state_t *s, const float *x, float *
             rc.gate[e] = get_expert_slice(lw->ffn_gate_exps, ids[e], dim, n_ff, type_gate);
             rc.up[e]   = get_expert_slice(lw->ffn_up_exps, ids[e], dim, n_ff, type_up);
             rc.down[e] = get_expert_slice(lw->ffn_down_exps, ids[e], n_ff, dim, type_down);
+#ifdef PICOLM_GPU
+            if (cache_loc && cache_loc[ids[e]] < 0) {   /* PICOLM_MOE_CACHE: the expert's host slot */
+                const uint8_t *hs = m->gpu.moe_cache_host[cl] + (size_t)(-1 - cache_loc[ids[e]]) * m->gpu.moe_cache_wslot[cl];
+                rc.gate[e] = hs; rc.up[e] = hs + m->gpu.moe_cache_gs[cl]; rc.down[e] = hs + 2 * m->gpu.moe_cache_gs[cl];
+            }
+#endif
             rc.tg[e] = type_gate; rc.tu[e] = type_up; rc.td[e] = type_down;
         }
         if (has_sh) {

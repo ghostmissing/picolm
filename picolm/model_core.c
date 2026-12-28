@@ -704,6 +704,166 @@ static int   g_kv_stream_auto = 0;     /* the streaming budget came from PICOLM_
 static int   g_kv_mirror_pin_device = -1;
 static void *g_kv_mirror_pinned = NULL;
 #endif
+#ifdef PICOLM_GPU
+/* PICOLM_MOE_CACHE: frees layer l's expert cache (VRAM slots, host slots, tables). */
+static void moe_cache_free_layer(model_t *m, int l) {
+    gpu_weights_t *g = &m->gpu;
+    if (g->moe_cache_src[l]) picolm_gpu_moe_set_src(m->weights.layers[l].ffn_gate_exps, NULL);
+    if (g->moe_cache_dev[l]) picolm_gpu_free_device(g->moe_cache_dev[l], g->device);
+    picolm_gpu_pinned_free(g->moe_cache_host[l]);
+    free(g->moe_cache_loc[l]); free(g->moe_cache_vexp[l]); free(g->moe_cache_hexp[l]);
+    free(g->moe_cache_score[l]); free((void *)g->moe_cache_src[l]);
+    g->moe_cache_dev[l] = NULL; g->moe_cache_host[l] = NULL;
+    g->moe_cache_loc[l] = g->moe_cache_vexp[l] = g->moe_cache_hexp[l] = NULL;
+    g->moe_cache_score[l] = NULL; g->moe_cache_src[l] = NULL;
+}
+
+#if defined(MADV_DONTNEED) && !defined(_WIN32)
+/* 1 when [p, p+n) lies inside one of the model's read-only file mappings, where
+ * MADV_DONTNEED only drops page cache (anonymous memory would read back as zeros). */
+static int moe_cache_in_file(const model_t *m, const void *p, size_t n) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    (void)m; (void)p; (void)n; return 0;   /* byte-swapped in place: private copies */
+#else
+    for (int i = 0; i < m->n_splits || (i == 0 && m->n_splits == 0); i++) {
+        const uint8_t *b = (const uint8_t *)(m->n_splits ? m->splits[i].mmap_addr : m->mmap_addr);
+        const size_t sz = m->n_splits ? m->splits[i].mmap_size : m->mmap_size;
+        if (b && (const uint8_t *)p >= b && (const uint8_t *)p + n <= b + sz) return 1;
+    }
+    return 0;
+#endif
+}
+#endif
+
+/* PICOLM_MOE_CACHE (glm4moe, IQ experts as the slot decode takes them): every
+ * MoE layer gets the same number of VRAM expert slots, as many as fit after
+ * reserve (at most cap when cap > 1), and page-locked host slots for its other
+ * experts plus one free slot to swap through. Experts start in id order (the
+ * decode moves the used ones to VRAM); the mapped file pages are released, so
+ * host RAM holds only the host slots. Returns 0 (nothing set up) when a layer
+ * does not qualify or VRAM or RAM is short. */
+static int moe_cache_setup(model_t *m, int device, size_t reserve, int cap) {
+    const model_config_t *c = &m->config;
+    gpu_weights_t *g = &m->gpu;
+    const int NE = c->n_expert, K = c->n_expert_used, D = c->n_embd, FF = c->n_ff_exp;
+    const int NL = c->n_layers - c->n_mtp_layers;
+    if (NE < 1 || NE > 32767 || K < 1 || K > 8 || D % 256 || FF % 32) return 0;
+    size_t per = 0; int nl = 0;
+    for (int l = 0; l < NL; l++) {
+        const layer_weights_t *lw = &m->weights.layers[l];
+        const gpu_layer_weights_t *gl = &g->layers[l];
+        if (!lw->ffn_gate_exps) continue;
+        const int tg = (int)lw->type_ffn_gate_exps;
+        if (!lw->ffn_up_exps || !lw->ffn_down_exps || !gl->moe_router || !gl->shexp_gate || gl->exp_gate ||
+            lw->type_ffn_up_exps != lw->type_ffn_gate_exps || !(tg == 17 || tg == 18 || tg == 22) ||
+            lw->type_ffn_down_exps != GGUF_TYPE_IQ4_NL) {
+            fprintf(stderr, "INFO: MoE cache: layer %d does not qualify (types %d/%d/%d), off\n", l, tg,
+                    (int)lw->type_ffn_up_exps, (int)lw->type_ffn_down_exps);
+            return 0;
+        }
+        const size_t gs = (size_t)FF * gguf_type_row_size(lw->type_ffn_gate_exps, D);
+        const size_t ds = (size_t)D * gguf_type_row_size(lw->type_ffn_down_exps, FF);
+        g->moe_cache_gs[l] = gs;
+        g->moe_cache_wslot[l] = (2 * gs + ds + 255) & ~(size_t)255;
+        per += g->moe_cache_wslot[l]; nl++;
+    }
+    if (!nl) return 0;
+    size_t fb = 0, tb = 0;
+    long ns = 0;
+    if (picolm_gpu_mem_info(device, &fb, &tb) && fb > reserve) ns = (long)((fb - reserve) / per);
+    if (ns > NE) ns = NE;
+    if (cap > 1 && ns > cap) ns = cap;
+    if (ns < K) {
+        fprintf(stderr, "INFO: MoE cache: VRAM for %ld slots per layer, under top-%d, off\n", ns, K);
+        return 0;
+    }
+    const int hs = NE - (int)ns + 1;
+    /* the host slots are page-locked: leave PICOLM_GPU_MOE_PIN_RESERVE_MB (default 6144) */
+    size_t avail = 0;
+    {
+        const char *rs = getenv("PICOLM_GPU_MOE_PIN_RESERVE_MB");
+        const size_t res = (size_t)(rs ? atol(rs) : 6144) << 20;
+        FILE *mi = fopen("/proc/meminfo", "r");
+        if (mi) {
+            char ln[256]; unsigned long long kb = 0;
+            while (fgets(ln, sizeof ln, mi))
+                if (sscanf(ln, "MemAvailable: %llu kB", &kb) == 1) break;
+            fclose(mi);
+            if ((size_t)kb * 1024 > res) avail = (size_t)kb * 1024 - res;
+        }
+    }
+    if ((size_t)hs * per > avail) {
+        fprintf(stderr, "INFO: MoE cache: host slots need %.1f GB, %.1f GB available, off\n", (double)hs * per / 1e9, avail / 1e9);
+        return 0;
+    }
+    struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int l = 0; l < NL; l++) {
+        layer_weights_t *lw = &m->weights.layers[l];
+        if (!lw->ffn_gate_exps) continue;
+        const size_t ws = g->moe_cache_wslot[l], gs = g->moe_cache_gs[l];
+        const size_t ds = (size_t)D * gguf_type_row_size(lw->type_ffn_down_exps, FF);
+        g->moe_cache_dev[l] = picolm_gpu_alloc_device((size_t)ns * ws, device);
+        g->moe_cache_host[l] = (uint8_t *)picolm_gpu_pinned_alloc((size_t)hs * ws, device);
+        g->moe_cache_loc[l] = (int16_t *)malloc((size_t)NE * sizeof(int16_t));
+        g->moe_cache_vexp[l] = (int16_t *)malloc((size_t)ns * sizeof(int16_t));
+        g->moe_cache_hexp[l] = (int16_t *)malloc((size_t)hs * sizeof(int16_t));
+        g->moe_cache_score[l] = (float *)calloc((size_t)NE, sizeof(float));
+        g->moe_cache_src[l] = (const void **)malloc((size_t)3 * NE * sizeof(void *));
+        int ok = g->moe_cache_dev[l] && g->moe_cache_host[l] && g->moe_cache_loc[l] && g->moe_cache_vexp[l] &&
+                 g->moe_cache_hexp[l] && g->moe_cache_score[l] && g->moe_cache_src[l];
+        for (int e = 0; ok && e < NE; e++) {
+            const uint8_t *sg = (const uint8_t *)lw->ffn_gate_exps + (size_t)e * gs;
+            const uint8_t *su = (const uint8_t *)lw->ffn_up_exps + (size_t)e * gs;
+            const uint8_t *sd = (const uint8_t *)lw->ffn_down_exps + (size_t)e * ds;
+            uint8_t *dst;
+            if (e < ns) {
+                dst = (uint8_t *)g->moe_cache_dev[l] + (size_t)e * ws;
+                ok = picolm_gpu_memcpy(dst, sg, gs, 1, device) && picolm_gpu_memcpy(dst + gs, su, gs, 1, device) &&
+                     picolm_gpu_memcpy(dst + 2 * gs, sd, ds, 1, device);
+                g->moe_cache_loc[l][e] = (int16_t)e; g->moe_cache_vexp[l][e] = (int16_t)e;
+            } else {
+                const int h = e - (int)ns;
+                dst = g->moe_cache_host[l] + (size_t)h * ws;
+                memcpy(dst, sg, gs); memcpy(dst + gs, su, gs); memcpy(dst + 2 * gs, sd, ds);
+                g->moe_cache_loc[l][e] = (int16_t)(-1 - h); g->moe_cache_hexp[l][h] = (int16_t)e;
+            }
+            g->moe_cache_src[l][3 * e] = dst; g->moe_cache_src[l][3 * e + 1] = dst + gs;
+            g->moe_cache_src[l][3 * e + 2] = dst + 2 * gs;
+        }
+        if (!ok) {
+            fprintf(stderr, "WARN: MoE cache: setup failed at layer %d, off\n", l);
+            for (int j = 0; j <= l; j++) moe_cache_free_layer(m, j);
+            return 0;
+        }
+        g->moe_cache_hexp[l][hs - 1] = -1;
+        g->moe_cache_spare[l] = hs - 1;
+    }
+    /* only now (nothing to undo past this point): route prefill to the copies and drop the file pages */
+    for (int l = 0; l < NL; l++) {
+        layer_weights_t *lw = &m->weights.layers[l];
+        if (!g->moe_cache_src[l]) continue;
+        picolm_gpu_moe_set_src(lw->ffn_gate_exps, (const void *const *)g->moe_cache_src[l]);
+#if defined(MADV_DONTNEED) && !defined(_WIN32)
+        const size_t gs = g->moe_cache_gs[l], ds = (size_t)D * gguf_type_row_size(lw->type_ffn_down_exps, FF);
+        const void *ptr[3] = { lw->ffn_gate_exps, lw->ffn_up_exps, lw->ffn_down_exps };
+        const size_t len[3] = { (size_t)NE * gs, (size_t)NE * gs, (size_t)NE * ds };
+        const uintptr_t pg = 4096;
+        for (int i = 0; i < 3; i++) {   /* whole pages inside the tensor only: a stray read just faults the file back in */
+            if (!moe_cache_in_file(m, ptr[i], len[i])) continue;   /* not file-backed (copied/swapped): keep */
+            const uintptr_t a = ((uintptr_t)ptr[i] + pg - 1) & ~(pg - 1), b = ((uintptr_t)ptr[i] + len[i]) & ~(pg - 1);
+            if (b > a) (void)madvise((void *)a, b - a, MADV_DONTNEED);
+        }
+#endif
+    }
+    g->moe_cache_slots = (int)ns; g->moe_cache_hslots = hs;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    fprintf(stderr, "INFO: MoE cache: %ld of %d experts per layer in VRAM (%.1f GB), %d host slots (%.1f GB pinned), %d layers, %.1f s\n",
+            ns, NE, (double)ns * per / 1e9, hs, (double)hs * per / 1e9, nl,
+            (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9);
+    return 1;
+}
+#endif
+
 int kv_mirror_ensure(model_t *m);
 
 int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv_type_v,
@@ -3036,6 +3196,15 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                              * layers' experts on the GPU from VRAM. A 35B-A3B Q4_K_M
                              * fits a 32 GB card whole. PICOLM_MOE_VRAM=0 keeps them
                              * all in host RAM. */
+                            /* PICOLM_MOE_CACHE=1 (glm4moe): instead of whole layers, VRAM holds
+                             * the most used experts of every layer (moe_cache_setup); N > 1 caps
+                             * the VRAM slots per layer at N. */
+                            int moe_cache_cap = 0;
+                            if (c->is_glm4moe) {
+                                const char *e = getenv("PICOLM_MOE_CACHE");
+                                moe_cache_cap = e ? atoi(e) : 0;
+                                if (moe_cache_cap < 0) moe_cache_cap = 0;
+                            }
                             if (c->has_moe && c->n_expert > 0 && (c->n_ff_exp % 256 == 0 || c->is_glm4moe) && c->n_embd % 256 == 0 &&
                                 !c->is_glm5 && !c->is_deepseek2) {
                                 const char *e = getenv("PICOLM_MOE_VRAM");
@@ -3063,7 +3232,8 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                                        pairs * mx * 2 + (size_t)4 * c->n_embd * c->n_ff_exp + ((size_t)384 << 20);
                                     if (est > reserve) reserve = est;
                                 }
-                                if (!(e && atoi(e) == 0)) {
+                                const int cached_ = moe_cache_cap && moe_cache_setup(m, device, reserve, moe_cache_cap);
+                                if (!(e && atoi(e) == 0) && !cached_) {
                                     struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
                                     size_t up = 0; int nl = 0, all = 0, full = 0;
                                     for (int l = 0; l < c->n_layers - c->n_mtp_layers; l++) {
@@ -3138,7 +3308,7 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                     for (int l = 0; l < c->n_layers - c->n_mtp_layers; l++) {
                                         const layer_weights_t *lw = &m->weights.layers[l];
                                         if (!lw->ffn_gate_exps || !lw->ffn_up_exps || !lw->ffn_down_exps) continue;
-                                        if (m->gpu.layers[l].exp_gate) continue;   /* in VRAM */
+                                        if (m->gpu.layers[l].exp_gate || m->gpu.moe_cache_dev[l]) continue;   /* in VRAM / own copies */
                                         size_t gs = (size_t)c->n_expert * c->n_ff_exp * gguf_type_row_size(lw->type_ffn_gate_exps, c->n_embd);
                                         size_t us = (size_t)c->n_expert * c->n_ff_exp * gguf_type_row_size(lw->type_ffn_up_exps, c->n_embd);
                                         size_t ds = (size_t)c->n_expert * c->n_embd * gguf_type_row_size(lw->type_ffn_down_exps, c->n_ff_exp);
@@ -5246,6 +5416,12 @@ void model_free(model_t *m) {
 #ifdef PICOLM_GPU
     /* Free GPU weight tensors */
     if (m->gpu.output) { picolm_gpu_tensor_free(m->gpu.output); m->gpu.output = NULL; }
+    if (m->gpu.moe_cache_slots && getenv("PICOLM_MOE_VRAM_DBG")) {
+        const unsigned long long n_ = m->gpu.moe_cache_hits + m->gpu.moe_cache_misses;
+        fprintf(stderr, "INFO: MoE cache: %llu hits, %llu misses (%.1f%% hit), %llu swaps\n",
+                m->gpu.moe_cache_hits, m->gpu.moe_cache_misses, n_ ? 100.0 * m->gpu.moe_cache_hits / n_ : 0.0,
+                m->gpu.moe_cache_swaps);
+    }
     for (int l = 0; l < m->config.n_layers; l++) {
         gpu_layer_weights_t *gl = &m->gpu.layers[l];
         if (gl->attn_q) { picolm_gpu_tensor_free(gl->attn_q); gl->attn_q = NULL; }
@@ -5261,6 +5437,7 @@ void model_free(model_t *m) {
         if (gl->exp_gate) { picolm_gpu_tensor_free(gl->exp_gate); gl->exp_gate = NULL; }
         if (gl->exp_up) { picolm_gpu_tensor_free(gl->exp_up); gl->exp_up = NULL; }
         if (gl->exp_down) { picolm_gpu_tensor_free(gl->exp_down); gl->exp_down = NULL; }
+        moe_cache_free_layer(m, l);
         if (gl->ffn_up) { picolm_gpu_tensor_free(gl->ffn_up); gl->ffn_up = NULL; }
         if (gl->ffn_down) { picolm_gpu_tensor_free(gl->ffn_down); gl->ffn_down = NULL; }
     }
