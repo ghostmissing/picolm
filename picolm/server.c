@@ -19,6 +19,7 @@
 #include "gbnf.h"
 #include "cJSON.h"
 #include "qwen_tokenize.h"
+#include "http_body.h"
 #ifdef PICOLM_VIZ
 #include "viz.h"
 #endif
@@ -758,45 +759,30 @@ static int http_parse_request(char *method, int mlen, char *path, int plen) {
     return have;
 }
 
+static int srv_http_ensure_cb(void *ctx, int need, char **out_buf) {
+    (void)ctx;
+    if (recv_buf_ensure(need) != 0) return -1;
+    *out_buf = srv.recv_buf;
+    return 0;
+}
+
+static int srv_http_recv_cb(void *ctx, char *dst, int cap) {
+    (void)ctx;
+    for (;;) {
+        int n = (int)recv(srv.sock_in_buf, dst, cap, 0);
+#ifndef _WIN32
+        if (n < 0 && errno == EINTR) continue;
+#endif
+        return n;
+    }
+}
+
 /* Read the full request body after headers. The body starts right after \r\n\r\n
- * in srv.recv_buf. Grows the buffer as needed. Returns the body length. */
+ * in srv.recv_buf. Grows the buffer as needed. Returns body length, -1 on I/O
+ * or OOM error, -2 on malformed/oversized Content-Length. */
 static int http_read_body(int header_len) {
-    char *buf = srv.recv_buf;
-    if (!buf) return -1;
-
-    /* Find Content-Length header */
-    char *cl = strstr(buf, "Content-Length:");
-    int content_length = -1;
-    if (cl) {
-        content_length = atoi(cl + 15);
-    }
-
-    /* Find end of headers (\r\n\r\n) */
-    char *hdr_end = strstr(buf, "\r\n\r\n");
-    if (!hdr_end) return 0;
-    int body_off = (int)(hdr_end - buf) + 4; /* offset where body starts */
-    int have = header_len - body_off;         /* body bytes already in buffer */
-
-    if (content_length > 0) {
-        if (have >= content_length) {
-            /* Body fully in buffer already - common case (curl, small POSTs) */
-            return content_length;
-        }
-        /* Grow buffer to fit headers + full body + NUL terminator */
-        if (recv_buf_ensure(body_off + content_length + 1) != 0) return -1;
-        buf = srv.recv_buf;
-        int remaining = content_length - have;
-        while (remaining > 0) {
-            int n = (int)recv(srv.sock_in_buf, buf + body_off + have, remaining, 0);
-            if (n <= 0) return -1;
-            have += n;
-            remaining -= n;
-        }
-        buf[body_off + have] = '\0';
-        return have;
-    }
-    /* No Content-Length: whatever is already in buffer */
-    return have;
+    return picolm_http_read_body(&srv.recv_buf, header_len,
+                                 srv_http_ensure_cb, srv_http_recv_cb, NULL);
 }
 
 /* ---- Global server state ---- */
@@ -5385,7 +5371,14 @@ static void handle_request(SOCKET sock) {
 
     /* Read body if this is a POST */
     if (strcmp(method, "POST") == 0) {
-        http_read_body(header_len);
+        int body_rc = http_read_body(header_len);
+        if (body_rc == -2) {
+            http_send(sock, 400, "application/json", "{\"error\":{\"message\":\"Invalid Content-Length\"}}");
+            return;
+        }
+        if (body_rc < 0) {
+            return;
+        }
     }
 
     char *body_start = strstr(srv.recv_buf, "\r\n\r\n");

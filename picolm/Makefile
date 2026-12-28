@@ -585,6 +585,11 @@ test-sampler-dry: tests/test_sampler_dry.c sampler.c sampler.h
 	$(CC) -O2 -Wall -o tests/test_sampler_dry tests/test_sampler_dry.c sampler.c -lm
 	./tests/test_sampler_dry
 
+.PHONY: test-server-http
+test-server-http: tests/test_server_http.c http_body.h
+	$(CC) -O2 -Wall -Wextra -I. -o tests/test_server_http tests/test_server_http.c
+	./tests/test_server_http
+
 .PHONY: test-kv-stream
 # KV streaming planner/spans/fence schedule (backend_kv_stream.h), pure C, no GPU. `./test_kv_stream --mutate`
 # drops the ring-slot FREE fence and must be DETECTED (exit 1), proving the test sees the race it guards.
