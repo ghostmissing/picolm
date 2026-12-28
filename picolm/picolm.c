@@ -196,6 +196,10 @@ static void dump_logits_to_file(const float *logits, int vocab_size, int pos) {
 /* Hardcoded chat templates, indexed by model type */
 static const char *tmpl_gemma_prefix = "<start_of_turn>user\n";
 static const char *tmpl_gemma_suffix = "<end_of_turn>\n<start_of_turn>model\n";
+/* Gemma 4: its own turn markers; the empty thought channel is what the GGUF
+ * template emits with thinking off. Chosen by architecture, not file name. */
+static const char *tmpl_gemma4_prefix = "<|turn>user\n";
+static const char *tmpl_gemma4_suffix = "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
 
 static const char *tmpl_chatml_prefix =
     "<|im_start|>system\n"
@@ -319,7 +323,10 @@ static char *apply_chat_template(const char *model_path, const model_t *model, c
     }
     lower[blen] = '\0';
 
-    if (model && model->config.is_ergo) {
+    if (model && model->config.is_gemma4) {
+        prefix = tmpl_gemma4_prefix;
+        suffix = tmpl_gemma4_suffix;
+    } else if (model && model->config.is_ergo) {
         prefix = tmpl_ergo_prefix;
         suffix = tmpl_ergo_suffix;
     } else if ((model && model->config.is_muse_glimmer) || strstr(lower, "glimmer")) {
