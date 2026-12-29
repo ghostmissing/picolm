@@ -35,11 +35,15 @@ typedef struct gemma4_s {
     size_t kv_bytes;
     float *rc_full, *rs_full, *rc_swa, *rs_swa;   /* [n_pos][n_rot/2] */
     int cpu_kv_ready;
+    int kv_hi;            /* one past the highest position written to the KV cache since the last
+                           * start at position 0 (G4_KV_LOST: a forward failed part-way) */
     float *x, *xn, *ao, *mo, *xn2, *q, *att, *k, *v, *ga, *up;
     float *rl, *selw, *ein, *eout, *ew; int *sel, *etok;
     /* GPU state (backend_gpu_gemma4.cu), NULL when not on the GPU */
     void *gpu;
 } gemma4_t;
+
+#define G4_KV_LOST 0x7fffffff
 
 int gemma4_cpu_kv_alloc(model_t *m);
 #ifdef PICOLM_GPU

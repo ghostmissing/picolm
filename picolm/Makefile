@@ -572,6 +572,10 @@ test-q8-gemm-gpu: tests/test_q8_gemm_gpu.cu backend_gpu_kernels-cuda.o
 test-glm5-kda-gpu: tests/test_glm5_kda_gpu.cu $(CUDA_OBJS)
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -DPICOLM_CUDA=1 -o test_glm5_kda_gpu $^ -I. -lcudart $(CUDA_CUBLAS_LIBS)
 
+# GPU check: Gemma 4 GEMM prefill attention against a double CPU softmax.
+test-g4-attn-gemm-gpu: tests/test_g4_attn_gemm_gpu.cu $(CUDA_OBJS)
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -DPICOLM_CUDA=1 -o test_g4_attn_gemm_gpu $^ -I. -lcudart $(CUDA_CUBLAS_LIBS)
+
 # GPU check: Volta tensor-core attention agrees with the scalar kernel.
 test-attn-hmma-gpu: tests/test_attn_hmma_gpu.cu backend_gpu_kernels-cuda.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_attn_hmma_gpu $^ -I. $(CUDA_CUBLAS_LIBS)

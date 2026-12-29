@@ -868,18 +868,65 @@ static void g4_run(model_t *m, const int *tok, int n, int p0, int want_logits) {
     }
 }
 
+/* Rewinding the KV cache. Position q of a sliding-window layer lives in ring
+ * slot q % slots (slots = n_swa + ua), so writing q overwrote position
+ * q - slots. A forward from `pos` attends over pos - n_swa + 1 .. pos, and
+ * those keys are still in the ring only while nothing at or past
+ * pos + (slots - n_swa) has been written since. A swipe or an edited last
+ * message after a reply longer than that rewinds too far: the keys are gone
+ * and only a run from position 0 rebuilds them. Global layers keep every
+ * position and rewind freely. */
+int gemma4_kv_can_resume(const model_t *m, int pos) {
+    const gemma4_t *g = m->gemma4;
+    if (!g || pos <= 0) return 1;
+    if (g->kv_hi == G4_KV_LOST) return 0;
+    if (pos >= g->kv_hi) return 1;
+    for (int l = 0; l < g->n_layer; l++) {
+        const g4_layer_t *L = &g->L[l];
+        if (L->swa && g->n_swa > 0 && L->slots < g->n_pos && g->kv_hi - pos > L->slots - g->n_swa) return 0;
+    }
+    return 1;
+}
+
+/* Book-keeping before a forward writes positions p0 .. p0+n-1. 0: refuse. */
+static int g4_kv_begin(gemma4_t *g, const model_t *m, int p0, int n) {
+    if (p0 == 0) g->kv_hi = 0;
+    else if (!gemma4_kv_can_resume(m, p0)) {
+        fprintf(stderr, "gemma4: the KV cache no longer holds the keys before position %d "
+                        "(sliding-window ring rewound too far, or an earlier forward failed); "
+                        "the prompt must be processed from position 0\n", p0);
+        return 0;
+    }
+    if (p0 + n > g->kv_hi) g->kv_hi = p0 + n;
+    return 1;
+}
+
+/* Once the GPU path is active the KV cache lives in VRAM only: the CPU cache
+ * is empty, and a CPU forward would answer from a blank context. A GPU
+ * failure therefore ends the request instead of falling back here. */
+static int g4_cpu_allowed(const gemma4_t *g) {
+    if (!g->gpu) return 1;
+    static int warned = 0;
+    if (!warned) { warned = 1; fprintf(stderr, "gemma4: the GPU forward failed; the CPU has no KV cache to continue from\n"); }
+    return 0;
+}
+
 float *gemma4_forward(model_t *m, int token, int pos) {
     gemma4_t *g = m->gemma4;
+    if (!g4_cpu_allowed(g)) return NULL;
     if (pos >= g->n_pos) { fprintf(stderr, "gemma4: pos %d >= context %d\n", pos, g->n_pos); return NULL; }
     if (gemma4_cpu_kv_alloc(m) != 0) return NULL;
+    if (!g4_kv_begin(g, m, pos, 1)) return NULL;
     g4_run(m, &token, 1, pos, 1);
     return m->state.logits;
 }
 
 float *gemma4_forward_prefill(model_t *m, const int *tokens, int n_tokens, int start_pos) {
     gemma4_t *g = m->gemma4;
+    if (!g4_cpu_allowed(g)) return NULL;
     if (start_pos + n_tokens > g->n_pos) { fprintf(stderr, "gemma4: prompt exceeds the context (%d)\n", g->n_pos); return NULL; }
     if (gemma4_cpu_kv_alloc(m) != 0) return NULL;
+    if (!g4_kv_begin(g, m, start_pos, n_tokens)) return NULL;
     for (int off = 0; off < n_tokens; off += g->ub) {
         int cnt = n_tokens - off; if (cnt > g->ub) cnt = g->ub;
         g4_run(m, tokens + off, cnt, start_pos + off, off + cnt == n_tokens);
@@ -1303,7 +1350,10 @@ float *gemma4_forward_gpu(model_t *m, int token, int pos) {
     gemma4_t *g = m->gemma4;
     if (!g || !g->gpu) return NULL;
     if (pos >= g->n_pos) { fprintf(stderr, "gemma4: pos %d >= context %d\n", pos, g->n_pos); return NULL; }
-    return g4_run_gpu(m, &token, 1, pos, 1) ? m->state.logits : NULL;
+    if (!g4_kv_begin(g, m, pos, 1)) return NULL;
+    if (g4_run_gpu(m, &token, 1, pos, 1)) return m->state.logits;
+    g->kv_hi = G4_KV_LOST;
+    return NULL;
 }
 
 float *gemma4_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, int start_pos) {
@@ -1311,9 +1361,10 @@ float *gemma4_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, i
     if (!g || !g->gpu) return NULL;
     if (start_pos + n_tokens > g->n_pos) { fprintf(stderr, "gemma4: prompt exceeds the context (%d)\n", g->n_pos); return NULL; }
     g4gpu_t *G = (g4gpu_t *)g->gpu;
+    if (!g4_kv_begin(g, m, start_pos, n_tokens)) return NULL;
     for (int off = 0; off < n_tokens; off += G->ub) {
         int cnt = n_tokens - off; if (cnt > G->ub) cnt = G->ub;
-        if (!g4_run_gpu(m, tokens + off, cnt, start_pos + off, off + cnt == n_tokens)) return NULL;
+        if (!g4_run_gpu(m, tokens + off, cnt, start_pos + off, off + cnt == n_tokens)) { g->kv_hi = G4_KV_LOST; return NULL; }
     }
     return m->state.logits;
 }

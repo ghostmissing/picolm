@@ -3445,6 +3445,17 @@ static int kv_cache_match(const int *ptokens, int n_prompt, int cache_prompt) {
             if (ptokens[cache_start] != srv.last_prompt_tokens[cache_start]) break;
         }
     }
+    /* Some caches cannot rewind this far (Gemma 4's sliding-window ring after
+     * a long reply, or a cache lost to a failed forward). Check the position
+     * the prefill will really start at: a fully cached prompt steps back one
+     * (cache_adjust_stepback), a partial match starts at cache_start. A match
+     * of only <bos> (cache_start == 1) must be checked at 1, not 0. */
+    int resume_pos = (cache_start == n_prompt) ? cache_start - 1 : cache_start;
+    if (resume_pos > 0 && !model_kv_can_resume(&srv.model, resume_pos)) {
+        fprintf(stderr, "[server] KV cache cannot rewind to %d (sliding-window ring overwritten), "
+                        "re-evaluating the whole prompt\n", cache_start);
+        cache_start = 0;
+    }
     /* A cache hit that covers the ENTIRE prompt cannot produce logits for the
      * next token without a stepback, and callers handle that separately (see
      * cache_adjust_stepback). Leaving the value here keeps behaviour identical

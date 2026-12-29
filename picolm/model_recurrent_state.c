@@ -34,6 +34,11 @@ int model_has_recurrent_state(const model_t *m) {
     return 0;
 }
 
+int model_kv_can_resume(const model_t *m, int pos) {
+    if (m->config.is_gemma4) return gemma4_kv_can_resume(m, pos);
+    return 1;
+}
+
 size_t model_recurrent_state_size(const model_t *m) {
     const model_config_t *c = &m->config;
     if (c->has_ssm) return model_ssm_snapshot_size(m) + (c->is_qwen4 ? qwen4_extra_state_size(m) : 0);

@@ -3370,6 +3370,7 @@ int main(int argc, char **argv) {
     }
 
     for (; pos < total_steps; pos++) {
+        if (!logits) { fprintf(stderr, "ERROR: forward failed at position %d\n", pos); break; }
         /* Generation: apply grammar constraints, then sample */
         if (t_first_token == 0) {
             t_first_token = get_time_ms();
