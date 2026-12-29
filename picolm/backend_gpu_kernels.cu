@@ -1363,6 +1363,13 @@ int picolm_kquant_gemv_moe_launch(int which, gpuStream_t stream, float *y, const
  * [shared up]}, tab_d = {down of the K, [shared down]} (shared: shg != NULL).
  * One block of 256 threads: all of them for the dot product, then warp 0 does
  * the top-K in registers (NV logits per lane, NE <= 32 * NV). */
+/* Router top-K floor: a NaN or -inf router score becomes this (-FLT_MAX). It
+ * stays selectable, so the K ids are always valid and distinct (NE >= K), and
+ * an expert picked at the floor gets weight 0. A non-finite score used to leave
+ * the id at its 0x7fffffff start value: out-of-range pointers in the weight
+ * tables and a dead CUDA context. */
+#define MOE_TOPK_FLOOR (-3.402823466e+38f)
+
 template <int NV>
 __global__ void __launch_bounds__(256)
 picolm_moe_topk_kernel(const float *logits, int NE, int K, const float *x, const float *gi, int D,
@@ -1385,7 +1392,10 @@ picolm_moe_topk_kernel(const float *logits, int NE, int K, const float *x, const
     if (warp) return;
     float lv[NV];
 #pragma unroll
-    for (int j = 0; j < NV; j++) lv[j] = 32 * j + lane < NE ? logits[32 * j + lane] : -INFINITY;
+    for (int j = 0; j < NV; j++) {
+        const int e = 32 * j + lane;
+        lv[j] = e < NE ? (logits[e] > MOE_TOPK_FLOOR ? logits[e] : MOE_TOPK_FLOOR) : -INFINITY;
+    }
     float gmax = -INFINITY, sum = 0.0f, sel = 0.0f;
     int myid = 0;
     for (int k = 0; k < K; k++) {
@@ -1402,7 +1412,7 @@ picolm_moe_topk_kernel(const float *logits, int NE, int K, const float *x, const
             for (int j = 0; j < NV; j++) if (32 * j + lane == bi) lv[j] = -INFINITY;
         }
         if (k == 0) gmax = bv;
-        const float p = expf(bv - gmax);
+        const float p = bv > MOE_TOPK_FLOOR ? expf(bv - gmax) : 0.0f;
         sum += p;
         if (lane == k) { myid = bi; sel = p; }
     }
@@ -10414,7 +10424,8 @@ picolm_moe_topk_sig_kernel(const float *logits, const float *bias, int NE, int K
 #pragma unroll
     for (int j = 0; j < NV; j++) {
         const int e = 32 * j + lane;
-        lv[j] = e < NE ? 1.0f / (1.0f + expf(-logits[e])) + (bias ? bias[e] : 0.0f) : -INFINITY;
+        const float v = e < NE ? 1.0f / (1.0f + expf(-logits[e])) + (bias ? bias[e] : 0.0f) : -INFINITY;
+        lv[j] = e < NE && !(v > MOE_TOPK_FLOOR) ? MOE_TOPK_FLOOR : v;   /* NaN: see MOE_TOPK_FLOOR */
     }
     float sum = 0.0f, sel = 0.0f;
     int myid = 0;
@@ -10431,7 +10442,7 @@ picolm_moe_topk_sig_kernel(const float *logits, const float *bias, int NE, int K
 #pragma unroll
             for (int j = 0; j < NV; j++) if (32 * j + lane == bi) lv[j] = -INFINITY;
         }
-        const float p = 1.0f / (1.0f + expf(-logits[bi]));
+        const float p = bv > MOE_TOPK_FLOOR ? 1.0f / (1.0f + expf(-logits[bi])) : 0.0f;
         sum += p;
         if (lane == k) { myid = bi; sel = p; }
     }

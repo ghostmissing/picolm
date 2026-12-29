@@ -585,7 +585,9 @@ __global__ void g4k_router(float *logits, const float *xr, const float *Wr, int 
     } }
 }
 
-/* softmax over E, top-K, renormalise, times the per-expert scale. grid S, block 32. */
+/* softmax over E, top-K, renormalise, times the per-expert scale. grid S, block 32.
+ * A NaN or -inf logit counts as -FLT_MAX: it is left out of the softmax sum and
+ * gets weight 0, but stays selectable, so every id is valid and distinct. */
 __global__ void g4k_topk(int *ids, float *wts, const float *logits, const float *escale, int E, int K) {
     const int t = blockIdx.x, lane = threadIdx.x;
     const float *lg = logits + (size_t)t * E;
@@ -593,7 +595,7 @@ __global__ void g4k_topk(int *ids, float *wts, const float *logits, const float 
     for (int e = lane; e < E; e += 32) mx = fmaxf(mx, lg[e]);
     mx = g4_warp_max(mx);
     float s = 0.0f;
-    for (int e = lane; e < E; e += 32) s += __expf(lg[e] - mx);
+    for (int e = lane; e < E; e += 32) if (lg[e] > -FLT_MAX) s += __expf(lg[e] - mx);
     s = g4_warp_sum(s);
     __shared__ int chosen[64];
     __shared__ float cw[64];
@@ -603,7 +605,7 @@ __global__ void g4k_topk(int *ids, float *wts, const float *logits, const float 
         for (int e = lane; e < E; e += 32) {
             bool used = false;
             for (int j = 0; j < k; j++) if (chosen[j] == e) used = true;
-            float v = lg[e];
+            float v = lg[e] > -FLT_MAX ? lg[e] : -FLT_MAX;
             if (!used && (v > bv || (v == bv && e < bi))) { bv = v; bi = e; }
         }
         for (int o = 16; o > 0; o >>= 1) {
@@ -611,7 +613,7 @@ __global__ void g4k_topk(int *ids, float *wts, const float *logits, const float 
             int oi = __shfl_xor_sync(0xffffffffu, bi, o);
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
-        if (lane == 0) { chosen[k] = bi; cw[k] = __expf(bv - mx) / s; }
+        if (lane == 0) { chosen[k] = bi; cw[k] = bv > -FLT_MAX ? __expf(bv - mx) / s : 0.0f; }
         __syncwarp();
         tot += cw[k];
     }
