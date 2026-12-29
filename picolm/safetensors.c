@@ -308,6 +308,8 @@ static int load_tokenizer_safetensors(const char *model_dir, model_t *m) {
     char path[512];
     m->tok_bos_id = 1;
     m->tok_eos_id = 2;
+    m->tok_eot_id = -1;
+    m->tok_eom_id = -1;
     m->tok_space_marker = 1;
 
     snprintf(path, sizeof(path), "%s/config.json", model_dir);

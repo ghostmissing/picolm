@@ -73,6 +73,7 @@ int tokenizer_load(tokenizer_t *t, const model_t *m) {
     t->vocab_size = vs;
     t->bos_id = m->tok_bos_id;
     t->eos_id = m->tok_eos_id;
+    tokenizer_set_eog(t, m);
     t->space_marker = m->tok_space_marker;
     t->add_space_prefix = m->tok_add_space_prefix;
     t->token_type = NULL;
@@ -748,12 +749,19 @@ int tokenizer_encode(const tokenizer_t *t, const char *text, int *tokens, int ma
     return out_pos;
 }
 
+void tokenizer_set_eog(tokenizer_t *t, const model_t *m) {
+    int vs = m->config.vocab_size;
+    t->eot_id = (m->tok_eot_id >= 0 && m->tok_eot_id < vs) ? m->tok_eot_id : -1;
+    t->eom_id = (m->tok_eom_id >= 0 && m->tok_eom_id < vs) ? m->tok_eom_id : -1;
+}
+
 const char *tokenizer_decode(const tokenizer_t *t, int prev_token, int token) {
     if (token < 0 || token >= t->vocab_size) return "";
 
-    /* Only hide BOS/EOS; other special tokens (tool_call tags, etc.)
-     * must still be printed so stop-word matching can see them. */
-    if ((uint32_t)token == t->bos_id || (uint32_t)token == t->eos_id) return "";
+    /* Only hide BOS and the end-of-generation tokens; other special tokens
+     * (tool_call tags, etc.) must still be printed so stop-word matching can
+     * see them. */
+    if ((uint32_t)token == t->bos_id || tokenizer_is_eog(t, token)) return "";
 
     const char *str = t->vocab[token];
 

@@ -1521,6 +1521,8 @@ int parse_gguf(model_t *m, int max_seq_len) {
     cfg->q4_ple_layer = -1;
     m->tok_bos_id = 1;
     m->tok_eos_id = 2;
+    m->tok_eot_id = -1;
+    m->tok_eom_id = -1;
     m->tok_add_bos = 1;
     m->tok_add_space_prefix = 1;
 
@@ -2199,6 +2201,10 @@ int parse_gguf(model_t *m, int max_seq_len) {
             }
         } else if (str_eq(key, "tokenizer.ggml.eos_token_id")) {
             int dummy; m->tok_eos_id = (uint32_t)skip_meta_value(&r, vtype, &dummy);
+        } else if (str_eq(key, "tokenizer.ggml.eot_token_id")) {
+            int dummy; m->tok_eot_id = (int32_t)skip_meta_value(&r, vtype, &dummy);
+        } else if (str_eq(key, "tokenizer.ggml.eom_token_id")) {
+            int dummy; m->tok_eom_id = (int32_t)skip_meta_value(&r, vtype, &dummy);
         /* ---- DeepSeek V3 (GGUF arch "deepseek2") ----
          * MLA attention (partial RoPE on a compressed latent) + MoE FFN.
          * The generic keys (embedding_length, head_count, block_count,
