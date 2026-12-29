@@ -3,14 +3,20 @@
 // is included by multiple host .cu files.
 #include "backend_gpu_kernels.cuh"
 
-/* Model-specified attention-logit scale (e.g. granite.attention.scale = 1/128,
- * mistral3.attention.temperature_scale). Set once at model load via
+/* Model-specified attention-logit scale (e.g. granite.attention.scale = 1/128).
+ * Set once at model load via
  * picolm_gpu_set_attn_scale(). 0.0f = use the default 1/sqrt(head_dim).
  *
  * Device code is linked per-translation-unit (no relocatable device code),
  * so this variable MUST be defined in the same TU as the kernels that read
  * it, and picolm_gpu_set_attn_scale() (below) writes to this very copy. */
 __device__ float picolm_gpu_d_attn_scale = 0.0f;
+
+/* The attention-logit scale every attention kernel uses: the model's own
+ * when it sets one, else 1/sqrt(head_dim). */
+__device__ __forceinline__ float picolm_gpu_attn_scale(int head_dim) {
+    return (picolm_gpu_d_attn_scale > 0.0f) ? picolm_gpu_d_attn_scale : 1.0f / sqrtf((float)head_dim);
+}
 
 /* lines 7-184 from backend_gpu_kernels.cuh */
 __global__ void
@@ -7314,7 +7320,7 @@ picolm_gpu_attention_decode_kernel(
     }
     gpuSyncthreads();
 
-    float attn_scale = (picolm_gpu_d_attn_scale > 0.0f) ? picolm_gpu_d_attn_scale : 1.0f / sqrtf((float)head_dim);
+    float attn_scale = picolm_gpu_attn_scale(head_dim);
 
     /* Sliding window: restrict the scan to [max(0,pos-n_swa+1), pos] when
      * this layer is SWA (n_swa > 0). n_swa == 0 is the pre-SWA, full
@@ -7459,7 +7465,7 @@ picolm_gpu_attention_decode_split_kernel(
     if (t0 < t1) {
         size_t layer_base = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes;
         size_t layer_base_v = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_v_bytes;
-        float attn_scale = (picolm_gpu_d_attn_scale > 0.0f) ? picolm_gpu_d_attn_scale : 1.0f / sqrtf((float)head_dim);
+        float attn_scale = picolm_gpu_attn_scale(head_dim);
 
         for (int t = t0; t < t1; t++) {
             size_t row_off = layer_base + (size_t)t * kv_pos_stride_bytes + (size_t)kv_h * kv_head_stride_bytes;
@@ -7636,7 +7642,7 @@ picolm_gpu_attention_decode_warp_kernel(
     size_t kbo = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes + (size_t)kv_h * kv_head_stride_bytes;
     size_t vbo = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_v_bytes + (size_t)kv_h * kv_head_stride_v_bytes;
 
-    float scale = 1.0f / sqrtf((float)head_dim);
+    float scale = picolm_gpu_attn_scale(head_dim);
     float q[G][DPL], acc[G][DPL], m[G], l[G];
 #pragma unroll
     for (int g = 0; g < G; g++) {
@@ -7768,7 +7774,7 @@ picolm_gpu_attention_decode_tile_kernel(
     const uint8_t *kb8 = (const uint8_t *)kv_k + (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes + (size_t)kv_h * kv_head_stride_bytes;
     const uint8_t *vb8 = (const uint8_t *)kv_v + (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes + (size_t)kv_h * kv_head_stride_v_bytes;
 
-    const float scale = 1.0f / sqrtf((float)head_dim);
+    const float scale = picolm_gpu_attn_scale(head_dim);
     for (int e = tid; e < G * head_dim; e += 128) {
         const int g = e / head_dim, d = e % head_dim;
         qs[g][d] = g < g_cnt ? q_dev[(size_t)(first_qh + g) * head_dim + d] * scale : 0.0f;
@@ -8021,7 +8027,7 @@ picolm_gpu_attention_prefill_f32kv_kernel(
     int n_threads = gpuBlockDim_x;
 
     int kv_h = h / (n_heads / n_kv_heads);
-    float attn_scale = (picolm_gpu_d_attn_scale > 0.0f) ? picolm_gpu_d_attn_scale : 1.0f / sqrtf((float)head_dim);
+    float attn_scale = picolm_gpu_attn_scale(head_dim);
 
     int q_start = tile_q_idx * tile_q;
     int q_end = min(q_start + tile_q, n_tokens);
@@ -8171,7 +8177,7 @@ picolm_gpu_attention_prefill_kernel(
     int n_threads = gpuBlockDim_x;
 
     int kv_h = h / (n_heads / n_kv_heads);
-    float attn_scale = (picolm_gpu_d_attn_scale > 0.0f) ? picolm_gpu_d_attn_scale : 1.0f / sqrtf((float)head_dim);
+    float attn_scale = picolm_gpu_attn_scale(head_dim);
     /* Layer base offset in uint16_t */
     size_t layer_base = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes;
 
@@ -8363,7 +8369,7 @@ picolm_gpu_attention_prefill_hmma_kernel(
     int h = gpuBlockIdx_x, q0 = gpuBlockIdx_y * FAV_TQ;
     int tid = gpuThreadIdx_x, lane = tid & 31, warp = tid >> 5;
     int kv_h = h / (n_heads / n_kv_heads);
-    float scale = 1.0f / sqrtf((float)FAV_D);
+    float scale = picolm_gpu_attn_scale(FAV_D);
     size_t layer_base = (size_t)layer_ordinal * max_seq_len * (kv_pos_stride_bytes / 2);
     const uint16_t *kbase = kv_k + layer_base + (size_t)kv_h * (kv_head_stride_bytes / 2);
     const uint16_t *vbase = kv_v + layer_base + (size_t)kv_h * (kv_head_stride_v_bytes / 2);
@@ -8518,7 +8524,7 @@ picolm_gpu_attention_prefill_hmma_kernel_t(
     int h = gpuBlockIdx_x, q0 = gpuBlockIdx_y * FAV_TQ;
     int tid = gpuThreadIdx_x, lane = tid & 31, warp = tid >> 5;
     int kv_h = h / (n_heads / n_kv_heads);
-    float scale = 1.0f / sqrtf((float)D);
+    float scale = picolm_gpu_attn_scale(D);
     size_t layer_base = (size_t)layer_ordinal * max_seq_len * (kv_pos_stride_bytes / 2);
     const uint16_t *kbase = kv_k + layer_base + (size_t)kv_h * (kv_head_stride_bytes / 2);
     const uint16_t *vbase = kv_v + layer_base + (size_t)kv_h * (kv_head_stride_v_bytes / 2);
@@ -8745,7 +8751,7 @@ picolm_gpu_attention_prefill_warpgrp_kernel(
     int lane = tid % GRP;  /* lane within the subgroup, 0..GRP-1 */
 
     int kv_h = h / (n_heads / n_kv_heads);
-    float attn_scale = (picolm_gpu_d_attn_scale > 0.0f) ? picolm_gpu_d_attn_scale : 1.0f / sqrtf((float)head_dim);
+    float attn_scale = picolm_gpu_attn_scale(head_dim);
     size_t layer_base = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes;
 
     int q_start = tile_q_idx * tile_q;
@@ -8963,7 +8969,7 @@ picolm_gpu_attention_prefill_warpgrp_dot2_kernel(
     int lane = tid % GRP;
 
     int kv_h = h / (n_heads / n_kv_heads);
-    float attn_scale = (picolm_gpu_d_attn_scale > 0.0f) ? picolm_gpu_d_attn_scale : 1.0f / sqrtf((float)head_dim);
+    float attn_scale = picolm_gpu_attn_scale(head_dim);
     size_t layer_base = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes;
 
     int q_start = tile_q_idx * tile_q;
@@ -10199,7 +10205,7 @@ picolm_gpu_attention_prefill_fa2_kernel(
     int kv_mul = n_heads / n_kv_heads;
     int kv_h = q_h / kv_mul;
 
-    float attn_scale = (picolm_gpu_d_attn_scale > 0.0f) ? picolm_gpu_d_attn_scale : 1.0f / sqrtf((float)head_dim);
+    float attn_scale = picolm_gpu_attn_scale(head_dim);
     size_t layer_base = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes;
     int n_total_kv = start_pos + n_tokens;
     int n_k16 = head_dim / 16;
