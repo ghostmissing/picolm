@@ -986,15 +986,20 @@ static float *g4g_up_f32(g4gpu_t *G, const float *h, size_t n) {
     return d;
 }
 
-static int g4g_up_w(g4gpu_t *G, void **dst, const g4w_t *w, int I, int O) {
+/* exact: never the opt-in BF16 -> Q8_0 upload (the output head). */
+static int g4g_up(g4gpu_t *G, void **dst, const g4w_t *w, int I, int O, int exact) {
     if (!w->p) { *dst = NULL; return 1; }
-    if (!picolm_gpu_tensor_upload(dst, w->p, w->t, I, O, G->dev) || !*dst) {
+    const int up = exact ? picolm_gpu_tensor_upload_exact(dst, w->p, w->t, I, O, G->dev)
+                         : picolm_gpu_tensor_upload(dst, w->p, w->t, I, O, G->dev);
+    if (!up || !*dst) {
         fprintf(stderr, "gemma4: GPU upload failed (type %d, %d x %d)\n", (int)w->t, O, I);
         return 0;
     }
     G->bytes += (size_t)O * gguf_type_row_size(w->t, I);
     return 1;
 }
+
+static int g4g_up_w(g4gpu_t *G, void **dst, const g4w_t *w, int I, int O) { return g4g_up(G, dst, w, I, O, 0); }
 
 void gemma4_gpu_free(model_t *m) {
     gemma4_t *g = m->gemma4;
@@ -1070,7 +1075,7 @@ int gemma4_gpu_init(model_t *m) {
             }
         }
     }
-    ok = ok && g4g_up_w(G, &G->out, &g->out, D, g->vocab);
+    ok = ok && g4g_up(G, &G->out, &g->out, D, g->vocab, 1);
     if (ok) {
         G->out_norm = g4g_up_f32(G, g->out_norm, D);
         size_t hf = (size_t)g->n_pos * (g->n_rot_full / 2), hs = (size_t)g->n_pos * (g->n_rot_swa / 2);

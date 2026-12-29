@@ -51,8 +51,9 @@ int picolm_gpu_tensor_upload(void **tensor,
                               gguf_type_t qtype, int I, int O, int device);
 
 /* Like picolm_gpu_tensor_upload(), but never converts BF16 weights to Q8_0
- * even when PICOLM_BF16_Q8=1. Use for precision-sensitive weights such as
- * SSM decay/gate projections (ssm_alpha, ssm_beta). */
+ * even when PICOLM_BF16_Q8=1. Use for precision-sensitive weights: MoE
+ * routers and gates, SSM/KDA decay and beta projections (ssm_alpha, ssm_beta,
+ * kda_f_*, kda_beta), residual-mixing projections and the output head. */
 int picolm_gpu_tensor_upload_exact(void **tensor,
                                     const void *weights,
                                     gguf_type_t qtype, int I, int O, int device);
@@ -716,9 +717,8 @@ int picolm_gpu_glm5_mla_prefill(int device, int NH, int KVL, int n_tokens, int s
  * y[g*Og..] = rows [g*Og, (g+1)*Og) @ x[g*I..]. 0 if O is not a multiple of G. */
 int picolm_gpu_matmul_dev_grouped(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev, int G, int device);
 /* Upload a 3-D per-head weight (O = G*Og rows of I) for the two grouped
- * products. The backend picks the device format: it may store the weight in
- * another type than qtype when its grouped kernels run that one faster. Same
- * contract as picolm_gpu_tensor_upload otherwise (0 if the type is unsupported). */
+ * products. Same contract as picolm_gpu_tensor_upload: BF16 stays BF16 unless
+ * PICOLM_BF16_Q8=1 (0 if the type is unsupported). */
 int picolm_gpu_tensor_upload_grouped(void **tensor, const void *weights, gguf_type_t qtype, int I, int O, int device);
 /* Page-lock a host range (model mapping) read-only for direct DMA; 1 on success. */
 int picolm_gpu_pin_host(const void *p, size_t n);

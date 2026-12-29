@@ -107,7 +107,7 @@ void tensor_set_gpu_tensor(picolm_gpu_tensor_t *t, int device) {
  * upload (failed) or batched matmul (no_batch) marks the entry so it is not
  * retried. tensor_gpu_weight() still hands out a no_batch tensor. */
 #define GPU_REG_SIZE 8192   /* power of two; a 45-layer GLM-5 allows ~1000 */
-typedef struct { const void *w; picolm_gpu_tensor_t *t; int dev, failed, no_batch, n, d; } gpu_reg_t;
+typedef struct { const void *w; picolm_gpu_tensor_t *t; int dev, failed, no_batch, exact, n, d; } gpu_reg_t;
 static gpu_reg_t gpu_reg[GPU_REG_SIZE];
 static int gpu_reg_n = 0;
 
@@ -133,7 +133,14 @@ static int gpu_is_orchestrator(void) {
 #endif
 }
 
-void tensor_gpu_allow(const void *W, int device) {
+/* First-use upload of an allowed weight: exact entries never take the
+ * opt-in BF16 -> Q8_0 conversion (picolm_gpu_tensor_upload_exact). */
+static int gpu_reg_upload(gpu_reg_t *e, const void *W, gguf_type_t qtype, int n, int d) {
+    return e->exact ? picolm_gpu_tensor_upload_exact((void **)&e->t, W, qtype, n, d, e->dev)
+                    : picolm_gpu_tensor_upload((void **)&e->t, W, qtype, n, d, e->dev);
+}
+
+static void gpu_reg_allow(const void *W, int device, int exact) {
     if (!W) return;
     if (!gpu_orchestrator_set) {
 #ifdef _WIN32
@@ -144,8 +151,11 @@ void tensor_gpu_allow(const void *W, int device) {
         gpu_orchestrator_set = 1;
     }
     gpu_reg_t *e = gpu_reg_find(W, 1);
-    if (e) e->dev = device;
+    if (e) { e->dev = device; e->exact |= exact; }   /* a later plain allow keeps it exact */
 }
+
+void tensor_gpu_allow(const void *W, int device) { gpu_reg_allow(W, device, 0); }
+void tensor_gpu_allow_exact(const void *W, int device) { gpu_reg_allow(W, device, 1); }
 
 /* Device handle of an allowed weight for n -> d, uploaded on first use (the
  * same upload matmul_batch uses). NULL if W was not allowed, its upload failed
@@ -154,7 +164,7 @@ picolm_gpu_tensor_t *tensor_gpu_weight(const void *W, gguf_type_t qtype, int n, 
     gpu_reg_t *e = W ? gpu_reg_find(W, 0) : NULL;
     if (!e || e->failed) return NULL;
     if (!e->t) {
-        if (!picolm_gpu_tensor_upload((void **)&e->t, W, qtype, n, d, e->dev)) {
+        if (!gpu_reg_upload(e, W, qtype, n, d)) {
             e->t = NULL; e->failed = 1;
             return NULL;
         }
@@ -3757,7 +3767,7 @@ void matmul_batch(float *out, const float *x, int n_batch,
         gpu_reg_t *e = gpu_reg_find(W, 0);
         if (e && !e->failed && !e->no_batch) {
             if (!e->t) {
-                if (picolm_gpu_tensor_upload((void **)&e->t, W, qtype, n, d, e->dev)) { e->n = n; e->d = d; }
+                if (gpu_reg_upload(e, W, qtype, n, d)) { e->n = n; e->d = d; }
                 else { e->t = NULL; e->failed = 1; }
             }
             if (e->t && e->n == n && e->d == d) {

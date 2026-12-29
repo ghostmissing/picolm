@@ -72,6 +72,7 @@ picolm/test_glm5_kda_gpu
 picolm/test_attn_hmma_gpu
 picolm/test_attn_decode_gpu
 picolm/test_f32_gemv_gpu
+picolm/test_bf16_grouped_gpu
 picolm/test_g4_attn_gemm_gpu
 picolm/test_iq6k_gemm_gpu
 picolm/test_kq_gemm_gpu
