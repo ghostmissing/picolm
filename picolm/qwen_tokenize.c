@@ -918,6 +918,8 @@ int qwen_tokenize_init(qwen_enc_t *enc, const model_t *m) {
     }
     enc->bos_id = (int)m->tok_bos_id;
     enc->eos_id = m->tok_eos_id; /* fallback: same as bos if GGUF missing it */
+    enc->eot_id = m->tok_eot_id;
+    enc->eom_id = m->tok_eom_id;
 
     /* Build token lookup hash table */
     {
@@ -1125,9 +1127,9 @@ int qwen_tokenize_decode2(const qwen_enc_t *enc, int id, char *buf, int cap, int
     const char *s = enc->vocab[id];
     int sl = enc->vocab_len[id];
 
-    /* For BOS/EOS: hide unless add_special is set */
+    /* For BOS/EOS/EOT/EOM: hide unless add_special is set */
     if (is_special && id == enc->bos_id && !add_special) { buf[0] = '\0'; return 0; }
-    if (is_special && id == enc->eos_id && !add_special) { buf[0] = '\0'; return 0; }
+    if (is_special && (id == enc->eos_id || id == enc->eot_id || id == enc->eom_id) && !add_special) { buf[0] = '\0'; return 0; }
 
     /* For all other special tokens (tool_call, etc.), emit the raw vocab bytes */
     int w = 0;

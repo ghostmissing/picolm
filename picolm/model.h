@@ -1276,6 +1276,8 @@ typedef struct {
     uint64_t    tok_n_token_type;
     uint32_t    tok_bos_id;
     uint32_t    tok_eos_id;
+    int32_t     tok_eot_id;   /* tokenizer.ggml.eot_token_id, -1 if absent */
+    int32_t     tok_eom_id;   /* tokenizer.ggml.eom_token_id, -1 if absent */
     /* Pre-tokenizer type: 0=U+2581 (default), 1=U+0100 (smollm), 2=literal space, 3=qwen35 */
     int         tok_space_marker;
     int         tok_unknown_model; /* non-zero if tokenizer.ggml.model is unsupported (e.g. gpt2) */

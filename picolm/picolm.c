@@ -242,10 +242,21 @@ static const char *tmpl_tekken_suffix = "[/INST]";
  *
  * <|user|> and <|assistant|> are GGUF special tokens. GLM-5.3 thinks by
  * default; emitting an immediately-closed </think> requests a direct answer.
- * NOTE: only EOS is implemented as a stop condition (no EOG set), so
- * generation stops solely on <|endoftext|>. */
+ * Generation stops on EOS (<|endoftext|>) and on the GGUF's eot/eom tokens
+ * when it sets them (see tokenizer_is_eog()). */
 static const char *tmpl_glm_prefix = "[gMASK]<sop><|user|>\n";
 static const char *tmpl_glm_suffix = "<|assistant|>\n</think>\n";
+
+/* GLM-4.7-Flash (GGUF arch deepseek2 with the glm4 tokenizer), single user
+ * turn without thinking, as llama.cpp renders the GGUF's jinja with
+ * enable_thinking=false (no newlines):
+ *
+ *     [gMASK]<sop><|user|><PROMPT><|assistant|></think>
+ *
+ * The model ends its turn with <|user|>, the GGUF eot token, which stops
+ * generation through tokenizer_is_eog(). */
+static const char *tmpl_glm47_prefix = "[gMASK]<sop><|user|>";
+static const char *tmpl_glm47_suffix = "<|assistant|></think>";
 
 /* DeepSeek V3 (deepseek2) chat template, single user turn.
  *
@@ -335,6 +346,9 @@ static char *apply_chat_template(const char *model_path, const model_t *model, c
     } else if (model && model->config.is_glm5) {
         prefix = tmpl_glm_prefix;
         suffix = tmpl_glm_suffix;
+    } else if (model && model->config.is_deepseek2 && model->config.is_glm4_tok) {
+        prefix = tmpl_glm47_prefix;
+        suffix = tmpl_glm47_suffix;
     } else if (model && model->config.is_deepseek2) {
         prefix = tmpl_deepseek_prefix;
         suffix = tmpl_deepseek_suffix;
@@ -933,6 +947,7 @@ static void benchmark_context_scaling(const char *model_path, const char *base_p
         qwen_tokenize_init(&qwen_enc, &model);
         tokenizer.bos_id = qwen_enc.bos_id;
         tokenizer.eos_id = qwen_enc.eos_id;
+        tokenizer_set_eog(&tokenizer, &model);
         tokenizer.vocab_size = qwen_enc.vocab_size;
     } else {
         tokenizer_load(&tokenizer, &model);
@@ -2407,6 +2422,7 @@ int main(int argc, char **argv) {
         }
         tokenizer.bos_id = qwen_enc.bos_id;
         tokenizer.eos_id = qwen_enc.eos_id;
+        tokenizer_set_eog(&tokenizer, &model);
         tokenizer.vocab_size = qwen_enc.vocab_size;
         fprintf(stderr, "Using native Qwen GPT-2 BPE tokenizer\n");
     } else {
@@ -3476,7 +3492,8 @@ int main(int argc, char **argv) {
         /* Rolling checkpoint: time-based, independent of token interval */
         cli_checkpoint_rolling_update(&model, start_pos + n_prompt + total_gen - 1, checkpoint_rolling_interval);
 
-        /* Stop on EOS or grammar completion.
+        /* Stop on end of generation (EOS, or the GGUF eot/eom token) or
+         * grammar completion.
          * PICOLM_IGNORE_EOS=1 keeps going past EOS, which the HTTP server
          * already allows per request (`ignore_eos`). Useful for benchmarking:
          * a short prompt on a chat-tuned model otherwise stops after a few
@@ -3484,7 +3501,7 @@ int main(int argc, char **argv) {
          * Like the server, grammar completion still stops generation. */
         static int ignore_eos = -1;
         if (ignore_eos < 0) ignore_eos = getenv("PICOLM_IGNORE_EOS") ? 1 : 0;
-        if (!ignore_eos && next == (int)tokenizer.eos_id) break;
+        if (!ignore_eos && tokenizer_is_eog(&tokenizer, next)) break;
         if (gbnf_active ? gbnf_is_complete(&gbnf) : grammar_is_complete(&grammar)) break;
 
         token = next;

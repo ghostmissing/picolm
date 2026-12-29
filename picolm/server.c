@@ -1673,6 +1673,7 @@ static int server_init(const char *model_path, int num_threads, int do_prefault,
         }
         srv.tokenizer.bos_id = srv.qwen_enc.bos_id;
         srv.tokenizer.eos_id = srv.qwen_enc.eos_id;
+        tokenizer_set_eog(&srv.tokenizer, &srv.model);
         srv.tokenizer.vocab_size = srv.qwen_enc.vocab_size;
         fprintf(stderr, "[server] Using native Qwen GPT-2 BPE tokenizer\n");
     } else {
@@ -3257,9 +3258,18 @@ static char *deepseek2_chat_build(cJSON *messages, const char *system_template) 
  * Past assistant turns get an empty think block. The generation prompt ends in
  * an empty think block too (no thinking) unless enable_thinking is set, as the
  * template does with chat_template_kwargs.enable_thinking=false; GLM-5-next
- * otherwise thinks at length before every reply. Tool calls are not rendered. */
+ * otherwise thinks at length before every reply. Tool calls are not rendered.
+ *
+ * GLM-4.7-Flash (GGUF arch deepseek2 with the glm4 tokenizer, glm47 = 1) uses
+ * the same roles but marks "no thinking" with a lone </think> (verified with
+ * llama.cpp /apply-template on the GGUF's own jinja):
+ *   [gMASK]<sop><|system|>S<|user|>U<|assistant|></think>A<|user|>U<|assistant|></think>
+ * and the thinking generation prompt is <|assistant|><think>. Tool results
+ * are wrapped as <|observation|><tool_response>R</tool_response>, one
+ * <|observation|> per run of tool messages, as in that template. */
 static char *glm5_chat_build(cJSON *messages, const char *system_template,
-                             int enable_thinking, size_t *out_len) {
+                             int enable_thinking, int glm47, size_t *out_len) {
+    const char *no_think = glm47 ? "</think>" : "<think></think>";
     int n = cJSON_GetArraySize(messages);
     chat_buf_t b; cb_init(&b);
     if (!b.buf) return NULL;
@@ -3272,15 +3282,24 @@ static char *glm5_chat_build(cJSON *messages, const char *system_template,
         cJSON *content = cJSON_GetObjectItem(msg, "content");
         const char *rs = role ? cJSON_GetStringValue(role) : NULL;
         if (!rs) continue;
+        int tool = strcmp(rs, "tool") == 0;
+        int prev_tool = last_role && strcmp(last_role, "tool") == 0;
         last_role = rs;
         if (strcmp(rs, "system") == 0) cb_append(&b, "<|system|>");
-        else if (strcmp(rs, "assistant") == 0) cb_append(&b, "<|assistant|><think></think>");
-        else if (strcmp(rs, "tool") == 0) cb_append(&b, "<|observation|>");
+        else if (strcmp(rs, "assistant") == 0) { cb_append(&b, "<|assistant|>"); cb_append(&b, no_think); }
+        else if (tool) {
+            if (!(glm47 && prev_tool)) cb_append(&b, "<|observation|>");
+            if (glm47) cb_append(&b, "<tool_response>");
+        }
         else cb_append(&b, "<|user|>");
         if (content) cb_append_json(&b, content);
+        if (tool && glm47) cb_append(&b, "</tool_response>");
     }
-    if (!(last_role && strcmp(last_role, "assistant") == 0))
-        cb_append(&b, enable_thinking ? "<|assistant|>" : "<|assistant|><think></think>");
+    if (!(last_role && strcmp(last_role, "assistant") == 0)) {
+        cb_append(&b, "<|assistant|>");
+        if (enable_thinking) { if (glm47) cb_append(&b, "<think>"); }
+        else cb_append(&b, no_think);
+    }
     return cb_release(&b, out_len);
 }
 
@@ -3335,7 +3354,7 @@ static char *glimmer_chat_build(cJSON *messages, const char *system_template) {
  * Returns a malloc'd string. */
 static char *chat_to_prompt(cJSON *messages, const char *system_template,
                             int is_qwen, int is_granite, int is_mistral3,
-                            int is_deepseek2, int is_glm5, int enable_thinking,
+                            int is_deepseek2, int is_glm5, int is_glm47, int enable_thinking,
                             int is_glimmer, size_t *out_len) {
     if (out_len) *out_len = 0;
     /* Builders without an out_len report their length by strlen (their output
@@ -3343,8 +3362,8 @@ static char *chat_to_prompt(cJSON *messages, const char *system_template,
     char *r = NULL;
     if (is_qwen)
         return qwen_chatml_build(messages, system_template, out_len);
-    if (is_glm5)
-        return glm5_chat_build(messages, system_template, enable_thinking, out_len);
+    if (is_glm5 || is_glm47)
+        return glm5_chat_build(messages, system_template, enable_thinking, is_glm47, out_len);
     if (is_granite) r = granite_chatml_build(messages, system_template);
     else if (is_mistral3) r = mistral3_chat_build(messages, system_template);
     else if (is_deepseek2) r = deepseek2_chat_build(messages, system_template);
@@ -3688,7 +3707,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
         cJSON *sti = cJSON_GetObjectItem(req, "system_template");
         if (sti) sys_template = cJSON_GetStringValue(sti);
 
-        /* chat_template_kwargs.enable_thinking (llama.cpp/vLLM style); GLM-5 only */
+        /* chat_template_kwargs.enable_thinking (llama.cpp/vLLM style); GLM only */
         int enable_thinking = 0;
         cJSON *ctk = cJSON_GetObjectItem(req, "chat_template_kwargs");
         cJSON *et = ctk ? cJSON_GetObjectItem(ctk, "enable_thinking") : NULL;
@@ -3697,6 +3716,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
                                      model->config.is_qwen, model->config.is_granite,
                                      model->config.is_mistral3,
                                      model->config.is_deepseek2, model->config.is_glm5,
+                                     model->config.is_deepseek2 && model->config.is_glm4_tok,
                                      enable_thinking, model->config.is_muse_glimmer, &prompt_len);
         if (!chat_prompt) {
             http_send(sock, 400, "application/json", "{\"error\":{\"message\":\"Failed to build prompt\"}}");
@@ -4094,7 +4114,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
             /* Rolling checkpoint: time-based, independent of token interval */
             checkpoint_rolling_update(n_prompt + gen_count - 1);
 
-            if (stopped || next == (int)tokenizer->eos_id || server_gbnf_done(&sg)) break;
+            if (stopped || tokenizer_is_eog(tokenizer, next) || server_gbnf_done(&sg)) break;
             token = next;
             logits = server_model_forward(model, token, pos);
             gen_written++;                      /* see KV_WRITTEN above */
@@ -4321,7 +4341,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
                 }
                 if (strcmp(finish_reason, "stop") == 0) break;
 
-                if (next == (int)tokenizer->eos_id) { finish_reason = "stop"; break; }
+                if (tokenizer_is_eog(tokenizer, next)) { finish_reason = "stop"; break; }
                 if (server_gbnf_done(&sg)) { finish_reason = "stop"; break; }
                 if (gen_count >= max_tokens) { finish_reason = "length"; break; }
                 token = next;
@@ -4861,7 +4881,7 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
 
             /* On EOS without a full stop match, release the withheld tail in
              * this same (final, stop:true) chunk: clients stop reading after it. */
-            if (!stopped && next == (int)tokenizer->eos_id) {
+            if (!stopped && tokenizer_is_eog(tokenizer, next)) {
                 const char *tail = stop_matcher_flush(&sm);
                 if (tail[0]) send_piece = tail;
             }
@@ -4876,7 +4896,7 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
                 cJSON_AddItemToObject(resp, "tokens", tok_arr);
             }
 
-            if (stopped || next == (int)tokenizer->eos_id || server_gbnf_done(&sg_llama)) {
+            if (stopped || tokenizer_is_eog(tokenizer, next) || server_gbnf_done(&sg_llama)) {
                 if (!stopped) stop_type = "eos";
                 cJSON_AddBoolToObject(resp, "stop", 1);
                 { char *rj = cJSON_PrintUnformatted(resp); sse_send(sock, rj, NULL); free(rj); }
@@ -4905,7 +4925,7 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
             /* Rolling checkpoint: time-based, independent of token interval */
             checkpoint_rolling_update(n_prompt + gen_count - 1);
 
-            if (!ignore_eos && next == (int)tokenizer->eos_id) {
+            if (!ignore_eos && tokenizer_is_eog(tokenizer, next)) {
                 stop_type = "eos";
                 break;
             }
@@ -5103,7 +5123,7 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
             }
             if (strcmp(stop_type, "word") == 0) break;
 
-            if (!ignore_eos && next == (int)tokenizer->eos_id) {
+            if (!ignore_eos && tokenizer_is_eog(tokenizer, next)) {
                 stop_type = "eos";
                 break;
             }

@@ -11,6 +11,8 @@ typedef struct {
     int    *sorted_idx;  /* indices sorted by vocab string for binary search */
     uint32_t bos_id;
     uint32_t eos_id;
+    int32_t  eot_id;     /* end of turn (GGUF eot_token_id), -1 if none */
+    int32_t  eom_id;     /* end of message (GGUF eom_token_id), -1 if none */
     int space_marker; /* 0=U+2581 (default), 1=U+0100 (smollm), 2=literal space (qwen35/gpt2), 3=qwen35 */
     const int32_t *token_type;  /* token_type[i] = type of token i (3=control, 4=user_defined) */
     int n_token_type;           /* number of entries in token_type array */
@@ -31,6 +33,17 @@ typedef struct {
     int    *merge_len;
     int     n_merges;
 } tokenizer_t;
+
+/* End of generation: EOS, or the GGUF end-of-turn / end-of-message token
+ * (llama.cpp adds both to its EOG set). GLM-4.x, for example, keeps
+ * <|endoftext|> as EOS but ends a chat turn with <|user|> (eot). */
+static inline int tokenizer_is_eog(const tokenizer_t *t, int id) {
+    return id >= 0 && ((uint32_t)id == t->eos_id || id == t->eot_id || id == t->eom_id);
+}
+
+/* Copy the eot/eom ids from the model. tokenizer_load() calls this; the
+ * native-BPE paths, which fill only bos/eos/vocab_size, must call it too. */
+void tokenizer_set_eog(tokenizer_t *t, const model_t *m);
 
 /* Load tokenizer data from GGUF metadata pointers in model.
  * Returns 0 on success. */
