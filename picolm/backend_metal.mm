@@ -841,6 +841,11 @@ int picolm_gpu_tensor_upload(void **tensor,
     return 1;
 }
 
+int picolm_gpu_tensor_upload_exact(void **tensor, const void *weights,
+                                   gguf_type_t qtype, int I, int O, int device) {
+    return picolm_gpu_tensor_upload(tensor, weights, qtype, I, O, device);
+}
+
 void picolm_gpu_tensor_free(picolm_gpu_tensor_t *t) {
     if (!t) return;
     if (t->weights) {

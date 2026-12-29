@@ -1827,6 +1827,11 @@ int picolm_gpu_tensor_upload(void **tensor, const void *weights,
     return 1;
 }
 
+int picolm_gpu_tensor_upload_exact(void **slot, const void *weights,
+                                   gguf_type_t qtype, int I, int O, int device) {
+    return picolm_gpu_tensor_upload(slot, weights, qtype, I, O, device);
+}
+
 void picolm_gpu_tensor_free(picolm_gpu_tensor_t *tensor) {
     if (!tensor) return;
     if (tensor->stream_view) return;   // owned by its stream slot
