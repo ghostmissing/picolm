@@ -306,8 +306,34 @@ static void bpe_word(const tokenizer_t *t, const char *w, int n, int *tokens, in
     free(st);
 }
 
+/* bpe_word is O(n^2) in the characters of a run, and a run is a whole line
+ * (spaces are U+2581, not separators), so one long line could stall the server
+ * for minutes. A run longer than BPE_RUN_SOFT bytes is cut before the last
+ * U+2581 that starts a word within the first BPE_RUN_SOFT bytes (else the first
+ * one after it); merges never cross that point in practice, since tokens start
+ * with the space. With no such point within BPE_RUN_HARD bytes, the cut falls
+ * at a character boundary there, which can change the tokens next to it. */
+#define BPE_RUN_SOFT 1024
+#define BPE_RUN_HARD 4096
+
+static int bpe_is_sp(const char *s) {
+    return (uint8_t)s[0] == 0xE2 && (uint8_t)s[1] == 0x96 && (uint8_t)s[2] == 0x81;
+}
+
+/* End of the next piece of the run s[a..b), b - a > BPE_RUN_SOFT. */
+static int bpe_run_cut(const char *s, int a, int b) {
+    for (int p = a + BPE_RUN_SOFT; p >= a + 3; p--)
+        if (p + 3 <= b && bpe_is_sp(s + p) && !bpe_is_sp(s + p - 3)) return p;
+    int lim = a + BPE_RUN_HARD < b ? a + BPE_RUN_HARD : b;
+    for (int p = a + BPE_RUN_SOFT + 1; p + 3 <= lim; p++)
+        if (bpe_is_sp(s + p) && !bpe_is_sp(s + p - 3)) return p;
+    if (lim == b) return b;
+    while (lim > a + 1 && ((uint8_t)s[lim] & 0xC0) == 0x80) lim--;   /* not inside a UTF-8 character */
+    return lim;
+}
+
 /* Raw text fragment: spaces -> U+2581, split into runs of non-newlines and
- * runs of newlines, BPE each run. */
+ * runs of newlines, BPE each run (long runs in pieces, see BPE_RUN_SOFT). */
 static void bpe_tokenize_fragment(const tokenizer_t *t, const char *frag, int frag_len,
                                   int *tokens, int max_tokens, int *out_pos) {
     char *esc = (char *)malloc((size_t)frag_len * 3 + 1);
@@ -320,7 +346,11 @@ static void bpe_tokenize_fragment(const tokenizer_t *t, const char *frag, int fr
     for (int i = 0; i < n; ) {
         int nl = esc[i] == '\n', j = i;
         while (j < n && ((esc[j] == '\n') == nl)) j++;
-        bpe_word(t, esc + i, j - i, tokens, max_tokens, out_pos);
+        for (int a = i; a < j; ) {
+            int b = j - a > BPE_RUN_SOFT ? bpe_run_cut(esc, a, j) : j;
+            bpe_word(t, esc + a, b - a, tokens, max_tokens, out_pos);
+            a = b;
+        }
         i = j;
     }
     free(esc);

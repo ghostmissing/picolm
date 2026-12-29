@@ -764,7 +764,7 @@ picolm_gpu_ssm_gated_norm(float *final_output,  /* out, host [head_v_dim * n_v_h
                            const int *head_map, /* in, host [n_v_heads] or NULL */
                            int head_v_dim, int n_v_heads, float eps,
                            int device) {
-    if (head_v_dim < 1 || n_v_heads < 1) return 0;
+    if (head_v_dim < 1 || n_v_heads < 1 || head_v_dim > 256) return 0;   /* kernel: __shared__ col[256] */
     if (!gpu_ok(gpuSetDevice(device), "ssm gn")) return 0;
     g_gpu_selected_device = device;
     gpu_device_ctx_t *ctx = NULL;
@@ -828,7 +828,7 @@ picolm_gpu_ssm_gated_norm_batch(float *final_output,  /* out, host [n_tokens][n_
                                  const int *head_map,  /* in, host [n_v_heads] or NULL */
                                  int head_v_dim, int n_v_heads, int n_tokens, float eps,
                                  int device) {
-    if (head_v_dim < 1 || n_v_heads < 1 || n_tokens < 1) return 0;
+    if (head_v_dim < 1 || n_v_heads < 1 || n_tokens < 1 || head_v_dim > 256) return 0;   /* __shared__ col[256] */
     gpu_device_ctx_t *ctx = find_ctx(device);
     if (!ctx || !select_ctx(ctx)) return 0;
 

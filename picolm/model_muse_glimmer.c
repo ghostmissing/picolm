@@ -130,7 +130,7 @@ float *model_forward_muse_glimmer(model_t *m, int token, int pos) {
     float rms_norm_eps = c->rms_norm_eps;
     const float post_norm_eps = 1e-8f; /* graph literal, not a config key */
 
-    /* Buffer plan (all sized >= dim/q_dim/n_ffn by allocate_run_state):
+    /* Buffer plan (allocate_run_state sizes s->hb for max(n_ffn, q_dim, dim)):
      *   s->x   residual stream (inpL)
      *   s->xb  attn_normed input -- saved for the gate; survives QKV/attn
      *   s->q   Q [q_dim]

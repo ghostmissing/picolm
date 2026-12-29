@@ -4617,3 +4617,167 @@ int picolm_gpu_matmul_dev_swiglu(picolm_gpu_tensor_t *t, float *y_dev, float *ga
     return picolm_gpu_silu_mul_dev(gate_dev, up_dev, (size_t)S * t->I, device) &&
            picolm_gpu_matmul_dev(t, y_dev, gate_dev, S, device, 0, 0);
 }
+
+/* ------------------------------------------------------------------------
+ * CUDA/HIP-only API. These have no Vulkan kernels; the stubs let the shared
+ * model code link and make each caller take its CPU (or plain-memory) path:
+ * every int returns 0 ("not done"), every pointer NULL, size 0, and the
+ * void ones do nothing. GLM-5's device decode/prefill paths fail their first
+ * call and fall back to the host; GLM-5 on Vulkan is otherwise untested.
+ * ------------------------------------------------------------------------ */
+int picolm_gpu_bias_add_rows(float *x, const float *bias, int n, int dim, int stride, int device) {
+    (void)x; (void)bias; (void)n; (void)dim; (void)stride; (void)device; return 0;
+}
+int picolm_gpu_device_has_hmma(int device) { (void)device; return 0; }
+void picolm_gpu_free_device(void *ptr, int device) { (void)ptr; (void)device; }
+void *picolm_gpu_host_alloc(size_t bytes, int device) { (void)bytes; (void)device; return NULL; }
+void picolm_gpu_host_free(void *p) { (void)p; }
+void *picolm_gpu_pinned_alloc(size_t bytes, int device) { (void)bytes; (void)device; return NULL; }
+void picolm_gpu_pinned_free(void *p) { (void)p; }
+int picolm_gpu_pin_host(const void *p, size_t n) { (void)p; (void)n; return 0; }
+void picolm_gpu_upload_native(int on) { (void)on; }
+void *picolm_gpu_tensor_data(void *t) { (void)t; return NULL; }
+int picolm_gpu_tensor_upload_grouped(void **tensor, const void *weights, gguf_type_t qtype, int I, int O, int device) {
+    (void)tensor; (void)weights; (void)qtype; (void)I; (void)O; (void)device; return 0;
+}
+int picolm_gpu_matmul_dev_grouped(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev, int G, int device) {
+    (void)t; (void)y_dev; (void)x_dev; (void)G; (void)device; return 0;
+}
+int picolm_gpu_matmul_dev_grouped_s(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev, int G, int S,
+                                    int x_stride, int y_stride, int device) {
+    (void)t; (void)y_dev; (void)x_dev; (void)G; (void)S; (void)x_stride; (void)y_stride; (void)device; return 0;
+}
+int picolm_gpu_memcpy_2d(void *dst, size_t dpitch, const void *src, size_t spitch, size_t width, size_t rows,
+                         int dir, int device) {
+    (void)dst; (void)dpitch; (void)src; (void)spitch; (void)width; (void)rows; (void)dir; (void)device; return 0;
+}
+int picolm_gpu_scale_add_dev(float *y, const float *x, float a, int n, int device) {
+    (void)y; (void)x; (void)a; (void)n; (void)device; return 0;
+}
+
+/* MoE expert paths */
+void picolm_gpu_moe_set_src(const void *gate_base, const void *const *src) { (void)gate_base; (void)src; }
+int picolm_gpu_moe_decode_dev(int device, void *gate_t, void *up_t, void *down_t, void *gi_t, void *sh_gate_t,
+                              void *sh_up_t, void *sh_down_t, const float *logits_dev, const float *x_dev,
+                              float *out_dev, int NE, int K, int D, int FF) {
+    (void)device; (void)gate_t; (void)up_t; (void)down_t; (void)gi_t; (void)sh_gate_t; (void)sh_up_t;
+    (void)sh_down_t; (void)logits_dev; (void)x_dev; (void)out_dev; (void)NE; (void)K; (void)D; (void)FF;
+    return 0;
+}
+int picolm_gpu_moe_decode_iq_dev(int device, void *gate_t, void *up_t, void *down_t, const float *bias_dev,
+                                 float scale, int norm, const float *logits_dev, const float *x_dev,
+                                 float *out_dev, int NE, int K, int D, int FF) {
+    (void)device; (void)gate_t; (void)up_t; (void)down_t; (void)bias_dev; (void)scale; (void)norm;
+    (void)logits_dev; (void)x_dev; (void)out_dev; (void)NE; (void)K; (void)D; (void)FF;
+    return 0;
+}
+int picolm_gpu_moe_experts(int device, int NE, const int *count, const int *cursor, int pairs, int D, int FF,
+                           const float *xg, const void *gate_w, const void *up_w, const void *down_w,
+                           int qt_gate, int qt_up, int qt_down, size_t gate_stride, size_t up_stride,
+                           size_t down_stride, float clamp_v, float *dwn) {
+    (void)device; (void)NE; (void)count; (void)cursor; (void)pairs; (void)D; (void)FF; (void)xg; (void)gate_w;
+    (void)up_w; (void)down_w; (void)qt_gate; (void)qt_up; (void)qt_down; (void)gate_stride; (void)up_stride;
+    (void)down_stride; (void)clamp_v; (void)dwn;
+    return 0;
+}
+int picolm_gpu_moe_ffn_reduce(int device, float *out_dev, int out_stride, const float *sh_host) {
+    (void)device; (void)out_dev; (void)out_stride; (void)sh_host; return 0;
+}
+int picolm_gpu_moe_ffn_reduce_dev(int device, float *out_dev, int out_stride, const float *sh_dev,
+                                  const float *gv_dev) {
+    (void)device; (void)out_dev; (void)out_stride; (void)sh_dev; (void)gv_dev; return 0;
+}
+int picolm_gpu_moe_ffn_routed(int device, int NE, const int *count, const int *cursor, int pairs, int n, int K,
+                              int D, int FF, const float *x_dev, int x_stride, const int *src, const int *slot,
+                              const float *w, const void *gate_w, const void *up_w, const void *down_w,
+                              int qt_gate, int qt_up, int qt_down, size_t gate_stride, size_t down_stride,
+                              const void *next_gate, const void *next_up, const void *next_down,
+                              size_t next_gate_stride, size_t next_down_stride, int on_device) {
+    (void)device; (void)NE; (void)count; (void)cursor; (void)pairs; (void)n; (void)K; (void)D; (void)FF;
+    (void)x_dev; (void)x_stride; (void)src; (void)slot; (void)w; (void)gate_w; (void)up_w; (void)down_w;
+    (void)qt_gate; (void)qt_up; (void)qt_down; (void)gate_stride; (void)down_stride; (void)next_gate;
+    (void)next_up; (void)next_down; (void)next_gate_stride; (void)next_down_stride; (void)on_device;
+    return 0;
+}
+int picolm_gpu_moe_part_dev(int device, int n, const void *const *gate_h, const void *const *up_h,
+                            const void *const *down_h, int qt_g, int qt_u, int qt_d, size_t gstride,
+                            size_t dstride, const float *w_host, const float *x_dev, float *out_dev, int D, int FF) {
+    (void)device; (void)n; (void)gate_h; (void)up_h; (void)down_h; (void)qt_g; (void)qt_u; (void)qt_d;
+    (void)gstride; (void)dstride; (void)w_host; (void)x_dev; (void)out_dev; (void)D; (void)FF;
+    return 0;
+}
+int picolm_gpu_moe_slots_dev(int device, int n, void *const *slot_d, void *const *save_h,
+                             const void *const *gate_h, const void *const *up_h, const void *const *down_h,
+                             int qt_g, int qt_u, int qt_d, size_t gstride, size_t dstride, const float *w_host,
+                             const float *x_dev, float *out_dev, int D, int FF) {
+    (void)device; (void)n; (void)slot_d; (void)save_h; (void)gate_h; (void)up_h; (void)down_h; (void)qt_g;
+    (void)qt_u; (void)qt_d; (void)gstride; (void)dstride; (void)w_host; (void)x_dev; (void)out_dev; (void)D;
+    (void)FF;
+    return 0;
+}
+
+/* GLM-5 kernels */
+int picolm_gpu_glm5_add(int device, float *y, const float *x, int n) {
+    (void)device; (void)y; (void)x; (void)n; return 0;
+}
+int picolm_gpu_glm5_d2h(int device, void *dst, const void *src, size_t bytes) {
+    (void)device; (void)dst; (void)src; (void)bytes; return 0;
+}
+int picolm_gpu_glm5_hc_post(int device, int S, int D, int N, const float *a, const float *res, const float *pc,
+                            float *out) {
+    (void)device; (void)S; (void)D; (void)N; (void)a; (void)res; (void)pc; (void)out; return 0;
+}
+int picolm_gpu_glm5_hc_pre(int device, int S, int D, int N, const float *x, float *flat, float *mm,
+                           picolm_gpu_tensor_t *fn, const float *base, const float *scale, float eps, float hc_eps,
+                           int iters, float *cur, float *pc) {
+    (void)device; (void)S; (void)D; (void)N; (void)x; (void)flat; (void)mm; (void)fn; (void)base; (void)scale;
+    (void)eps; (void)hc_eps; (void)iters; (void)cur; (void)pc;
+    return 0;
+}
+int picolm_gpu_glm5_head_in(int device, int S, int D, const float *x, const float *w, float eps, float *cur) {
+    (void)device; (void)S; (void)D; (void)x; (void)w; (void)eps; (void)cur; return 0;
+}
+int picolm_gpu_glm5_kda_step(int device, int N, int H, int KD, int CK, const float *q, const float *k,
+                             const float *v, const float *z, const float *raw, const float *beta_raw,
+                             const float *wq, const float *wk, const float *wv, const float *dt_bias,
+                             const float *a, const float *norm_w, float lower_bound, float eps,
+                             float *conv_state, float *state, float *out) {
+    (void)device; (void)N; (void)H; (void)KD; (void)CK; (void)q; (void)k; (void)v; (void)z; (void)raw;
+    (void)beta_raw; (void)wq; (void)wk; (void)wv; (void)dt_bias; (void)a; (void)norm_w; (void)lower_bound;
+    (void)eps; (void)conv_state; (void)state; (void)out;
+    return 0;
+}
+int picolm_gpu_glm5_kda_tail(int device, int N, int H, int KD, int CK, const float *q, const float *k,
+                             const float *v, const float *z, const float *raw, const float *beta_raw,
+                             const float *wq, const float *wk, const float *wv, const float *dt_bias,
+                             const float *a, const float *norm_w, float lower_bound, float eps,
+                             float *conv_state, float *state, float *out) {
+    (void)device; (void)N; (void)H; (void)KD; (void)CK; (void)q; (void)k; (void)v; (void)z; (void)raw;
+    (void)beta_raw; (void)wq; (void)wk; (void)wv; (void)dt_bias; (void)a; (void)norm_w; (void)lower_bound;
+    (void)eps; (void)conv_state; (void)state; (void)out;
+    return 0;
+}
+int picolm_gpu_glm5_kv16(int device, const float *kv, uint16_t *row, int n) {
+    (void)device; (void)kv; (void)row; (void)n; return 0;
+}
+int picolm_gpu_glm5_mla_attn(int device, int NH, int KVL, int n_kv, float scale, const uint16_t *cache,
+                             const float *qabs, float *part, float *ctx) {
+    (void)device; (void)NH; (void)KVL; (void)n_kv; (void)scale; (void)cache; (void)qabs; (void)part; (void)ctx;
+    return 0;
+}
+size_t picolm_gpu_glm5_mla_part_size(int NH, int n_kv) { (void)NH; (void)n_kv; return 0; }
+int picolm_gpu_glm5_mla_prefill(int device, int NH, int KVL, int n_tokens, int start, float scale,
+                                const uint16_t *cache, const float *qabs, float *ctx) {
+    (void)device; (void)NH; (void)KVL; (void)n_tokens; (void)start; (void)scale; (void)cache; (void)qabs;
+    (void)ctx;
+    return 0;
+}
+int picolm_gpu_glm5_mla_prefill_dev(int device, int NH, int KVL, int n_tokens, int start, float scale,
+                                    const uint16_t *cache, const float *qabs, float *ctx) {
+    (void)device; (void)NH; (void)KVL; (void)n_tokens; (void)start; (void)scale; (void)cache; (void)qabs;
+    (void)ctx;
+    return 0;
+}
+int picolm_gpu_glm5_swiglu(int device, float *g, const float *u, int n, float clamp_v) {
+    (void)device; (void)g; (void)u; (void)n; (void)clamp_v; return 0;
+}

@@ -46,6 +46,21 @@ static int glm5_gpu_dev = -1;
 #define INFINITY (1.0f/0.0f)
 #endif
 
+/* Router top-K step: the index of the largest v[i] (lowest index on ties),
+ * which is then marked as taken (-INFINITY). A NaN or <= -1e30 score is picked
+ * only when nothing else is left, so the result is always a valid expert id
+ * that was not taken before (n >= K). Before, all-NaN scores left the id at -1
+ * and the caller wrote v[-1] and count[-1]. */
+static inline int glm5_take_max(float *v, int n) {
+    int best = -1; float bv = -1e30f;
+    for (int i = 0; i < n; i++) if (v[i] > bv) { bv = v[i]; best = i; }
+    if (best < 0)
+        for (int i = 0; i < n; i++) if (v[i] != -INFINITY) { best = i; break; }
+    if (best < 0) best = 0;
+    v[best] = -INFINITY;
+    return best;
+}
+
 
 /* Per-layer debugging: PICOLM_DBG_GLM5=1 prints one line per block with the
  * residual-stream RMS and the first few values of cur/post/comb, which is what
@@ -2874,12 +2889,7 @@ static void glm5_moe_ffn_ex(const model_t *m, const glm5_layer_weights_t *gw,
     int sel[16];  /* AK <= 16 */
     float wts[16];
     for (int k = 0; k < AK; k++) {
-        int best = -1; float bv = -1e30f;
-        for (int i = 0; i < NE; i++) {
-            if (logits[i] > bv) { bv = logits[i]; best = i; }
-        }
-        sel[k] = best;
-        logits[best] = -1e30f;  /* remove from further selection */
+        sel[k] = glm5_take_max(logits, NE);
     }
     {
         float sum = 0.f;
@@ -3147,11 +3157,7 @@ static void glm5_moe_ffn_batch_ref(const model_t *m, const glm5_layer_weights_t 
             for (int i = 0; i < NE; i++) logits[i] += bias[i];
         }
         for (int k = 0; k < AK; k++) {
-            int best = -1; float bv = -1e30f;
-            for (int i = 0; i < NE; i++)
-                if (logits[i] > bv) { bv = logits[i]; best = i; }
-            sel_all[t*AK + k] = best;
-            logits[best] = -1e30f;
+            sel_all[t*AK + k] = glm5_take_max(logits, NE);
         }
         float sum = 0.f;
         for (int k = 0; k < AK; k++) { wts_all[t*AK+k] = probs[sel_all[t*AK+k]]; sum += wts_all[t*AK+k]; }
@@ -3341,10 +3347,7 @@ static void ep_route_task(int t, void *vp) {
     if (x->bias) for (int i = 0; i < NE; i++) logits[i] += x->bias[i];
     int *sel = x->sel + (size_t)t * AK; float *wts = x->wts + (size_t)t * AK;
     for (int k = 0; k < AK; k++) {
-        int best = -1; float bv = -1e30f;
-        for (int i = 0; i < NE; i++) if (logits[i] > bv) { bv = logits[i]; best = i; }
-        sel[k] = best;
-        logits[best] = -1e30f;
+        sel[k] = glm5_take_max(logits, NE);
     }
     float sum = 0.f;
     for (int k = 0; k < AK; k++) { wts[k] = probs[sel[k]]; sum += wts[k]; }
@@ -3578,9 +3581,7 @@ static int glm5_moe_ffn_batch_ep_any(const model_t *m, const glm5_layer_weights_
         }
         int *sl = sel + (size_t)t * AK; float *wt = wts + (size_t)t * AK;
         for (int k = 0; k < AK; k++) {
-            int best = -1; float bv = -1e30f;
-            for (int i = 0; i < NE; i++) if (sel_logits[i] > bv) { bv = sel_logits[i]; best = i; }
-            sl[k] = best; sel_logits[best] = -1e30f; sel_count[best]++;
+            sl[k] = glm5_take_max(sel_logits, NE); sel_count[sl[k]]++;
         }
         float sum = 0.f;
         for (int k = 0; k < AK; k++) { wt[k] = probs[sl[k]]; sum += wt[k]; }

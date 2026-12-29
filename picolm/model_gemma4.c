@@ -1188,7 +1188,13 @@ static int g4g_moe(gemma4_t *g, g4gpu_t *G, g4_layer_t *Lc, g4g_layer_t *L, int 
     G4CK(picolm_gpu_sync(dev));
     int *cnt = G->h_cnt;
     memset(cnt, 0, (size_t)(E + 1) * sizeof(int));
-    for (int i = 0; i < P; i++) cnt[G->h_ids[i] + 1]++;
+    for (int i = 0; i < P; i++) {
+        if ((unsigned)G->h_ids[i] >= (unsigned)E) {   /* g4k_topk never returns one; do not index with it */
+            fprintf(stderr, "gemma4: expert id %d out of range (layer %d)\n", G->h_ids[i], l);
+            return 0;
+        }
+        cnt[G->h_ids[i] + 1]++;
+    }
     for (int e = 0; e < E; e++) cnt[e + 1] += cnt[e];          /* cnt[e] = start of expert e */
     {
         int *cur = (int *)malloc((size_t)E * sizeof(int));

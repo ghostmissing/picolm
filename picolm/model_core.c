@@ -898,7 +898,11 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
     /* Spark-X2.5: head-wise gate buffer */
     size_t sz_spark_gate = c->is_spark25 ? (size_t)c->n_heads * sizeof(float) : 0;
     /* att buffer removed (flash attention) */
-    size_t sz_hb     = (size_t)c->n_ffn * sizeof(float);
+    /* Muse-Glimmer also puts the attention gate [q_dim] and the wo output [dim]
+     * in s->hb (model_muse_glimmer.c), so it needs max(n_ffn, q_dim, dim). */
+    int hb_dim = c->n_ffn;
+    if (c->is_muse_glimmer && max_dim > hb_dim) hb_dim = max_dim;
+    size_t sz_hb     = (size_t)hb_dim * sizeof(float);
     size_t sz_hb2    = (size_t)c->n_ffn * sizeof(float);
     size_t sz_logits = (size_t)c->vocab_size * sizeof(float);
 
@@ -1513,7 +1517,7 @@ int allocate_run_state(model_t *m, kv_cache_type_t kv_type_k, kv_cache_type_t kv
     if (c->is_spark25) {
         s->spark_gate = p; p += c->n_heads;
     }
-    s->hb     = p; p += c->n_ffn;
+    s->hb     = p; p += hb_dim;
     s->hb2    = p; p += c->n_ffn;
     s->logits = p; p += c->vocab_size;
     s->dequant_scratch = p; p += scratch_dim;
@@ -2829,8 +2833,13 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                                           c->n_embd, c->n_ff_shexp, device);
                     ok_ = ok_ && picolm_gpu_tensor_upload(&gl->shexp_down, lw->ffn_down_shexp, lw->type_ffn_down_shexp,
                                                           c->n_ff_shexp, c->n_embd, device);
-                    if (ok_ && lw->exp_probs_b && c->is_glm4moe)
+                    if (ok_ && lw->exp_probs_b && c->is_glm4moe) {
                         gl->moe_bias = picolm_gpu_upload_f32((float *)lw->exp_probs_b, c->n_expert, device);
+                        if (!gl->moe_bias) {   /* routing without the bias picks other experts: keep the host MoE path */
+                            fprintf(stderr, "WARN: layer %d: router bias upload failed, MoE decode stays on the host\n", l);
+                            ok_ = 0;
+                        }
+                    }
                     if (ok_ && lw->ffn_gate_inp_shexp)   /* optional: decode computes the gate on the host */
                         picolm_gpu_tensor_upload_exact(&gl->shexp_gate_inp, lw->ffn_gate_inp_shexp, lw->type_ffn_gate_inp_shexp,
                                                        c->n_embd, 1, device);

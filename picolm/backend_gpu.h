@@ -473,14 +473,16 @@ int picolm_gpu_kv_store_dev_batched_strided(int is_k, int layer_ordinal, int sta
                                              const float *src_dev, int n_kv_heads, int head_dim,
                                              int max_seq_len, int device, int src_stride);
 
+/* Page-locked zeroed host memory (KV mirror, GLM-5 expert staging). Free with picolm_gpu_host_free.
+ * reg_bytes == 0 in picolm_gpu_kv_stream_alloc means "already page-locked". NULL when the backend
+ * has none (Vulkan): callers fall back to ordinary memory. */
+void *picolm_gpu_host_alloc(size_t bytes, int device);
+void picolm_gpu_host_free(void *p);
+
 #ifdef PICOLM_CUDA
 /* KV streaming (backend_kv_stream.h): resident prefix + tail in VRAM, the rest streamed from the page-locked host
  * mirror [ord][max_seq][row]. Returns 0 = unsupported (keep the normal KV path), 1 = active, 2 = everything fits
  * in `budget` (use the normal allocation). */
-/* Page-locked zeroed host memory (KV mirror). Free with picolm_gpu_host_free. reg_bytes == 0 in
- * picolm_gpu_kv_stream_alloc means "already page-locked". */
-void *picolm_gpu_host_alloc(size_t bytes, int device);
-void picolm_gpu_host_free(void *p);
 /* After ALL other GPU buffers exist: grow the resident prefix into the VRAM that is still free (minus margin_bytes). */
 int picolm_gpu_kv_stream_grow(int device, size_t margin_bytes);
 int picolm_gpu_kv_stream_alloc(size_t budget, int n_ord, size_t row_k, size_t row_v, int max_seq, int ubatch,
