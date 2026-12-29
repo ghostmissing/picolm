@@ -2379,6 +2379,16 @@ static int gpu_up_or_measure(void **t, const void *w, gguf_type_t qt, int I, int
     }
     return picolm_gpu_tensor_upload(t, w, qt, I, O, dev);
 }
+static int gpu_up_or_measure_exact(void **t, const void *w, gguf_type_t qt, int I, int O, int dev) {
+    if (g_upload_measure) {
+        if (!w) return 0;
+        size_t b = picolm_gpu_tensor_device_bytes(qt, I, O);
+        if (!b) return 0;
+        g_measure_bytes += b;
+        return 1;
+    }
+    return picolm_gpu_tensor_upload_exact(t, w, qt, I, O, dev);
+}
 static size_t gpu_layer_stream_bytes(model_t *m, int l, int device) {
     gpu_layer_weights_t scratch;
     memset(&scratch, 0, sizeof(scratch));
@@ -2528,10 +2538,10 @@ void model_gpu_upload_layer(model_t *m, int l, gpu_layer_weights_t *gl, int devi
             if (gpu_up_or_measure(&gl->ssm_conv1d,
                     lw->ssm_conv1d, lw->type_ssm_conv1d, c->ssm_d_conv, conv_dim, device)) uploaded++;
             attempted++;
-            if (gpu_up_or_measure(&gl->ssm_alpha,
+            if (gpu_up_or_measure_exact(&gl->ssm_alpha,
                     lw->ssm_alpha, lw->type_ssm_alpha, c->n_embd, c->ssm_dt_rank, device)) uploaded++;
             attempted++;
-            if (gpu_up_or_measure(&gl->ssm_beta,
+            if (gpu_up_or_measure_exact(&gl->ssm_beta,
                     lw->ssm_beta, lw->type_ssm_beta, c->n_embd, c->ssm_dt_rank, device)) uploaded++;
             /* ssm_out: [value_dim, n_embd] projects FROM ssm_d_inner (value_dim)
              * TO dim (n_embd), matching matmul()'s (I, O) convention.

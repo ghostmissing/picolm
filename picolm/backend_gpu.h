@@ -37,16 +37,25 @@ int picolm_gpu_mem_info(int device, size_t *free_bytes, size_t *total_bytes);
 
 /* Upload a quantized weight tensor to device memory.
  * `weights` points to GGUF-format quantized data (block_q4_0, block_q8_0, etc.)
- * `fmt` is a GGUF_TYPE enum value
+ * `qtype` is a GGUF_TYPE enum value
  * `I` is the input dimension (column count)
  * `O` is the output dimension (row count, i.e. number of rows)
  * `device` is the GPU ordinal
  * On first call for a given slot, allocates device memory and uploads.
  * Subsequent calls with same params are no-ops (idempotent).
+ * Preserves BF16 verbatim by default; set PICOLM_BF16_Q8=1 to opt into
+ * aligned (I % 32 == 0) BF16 -> Q8_0 upload on CUDA.
  * Returns 1 on success. */
 int picolm_gpu_tensor_upload(void **tensor,
                               const void *weights,
                               gguf_type_t qtype, int I, int O, int device);
+
+/* Like picolm_gpu_tensor_upload(), but never converts BF16 weights to Q8_0
+ * even when PICOLM_BF16_Q8=1. Use for precision-sensitive weights such as
+ * SSM decay/gate projections (ssm_alpha, ssm_beta). */
+int picolm_gpu_tensor_upload_exact(void **tensor,
+                                    const void *weights,
+                                    gguf_type_t qtype, int I, int O, int device);
 
 /* Matrix multiply on GPU: y[S*O] = x[S*I] @ W[O,I]^T
  * Weights are already resident on device via tensor_upload.
