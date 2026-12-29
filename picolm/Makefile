@@ -327,6 +327,7 @@ tokenizer.o: tokenizer.c tokenizer.h
 sampler.o: sampler.c sampler.h
 grammar.o: grammar.c grammar.h
 gbnf.o:   gbnf.c   gbnf.h
+server.o: server.c model.h backend_gpu.h tensor.h tokenizer.h sampler.h gbnf.h cJSON.h qwen_tokenize.h http_body.h picolm_server.h viz.h
 
 # --- Static build for single-binary deployment ---
 # Uses SSE2 (not -march=native) so the binary runs on any x86-64, not just the build machine.
@@ -479,6 +480,7 @@ check-all-san:
 gpu-clean-objs:
 	-$(RM) model.o tensor.o quant.o picolm.o
 	-$(RM) model_core.o model_attention.o model_moe.o model_gemma3n.o model_gemma4.o model_glm5.o model_deepseek2.o model_sensenova.o model_qwen4.o model_ssm.o model_kv_cache.o model_gguf.o
+	-$(RM) model_muse_glimmer.o server.o
 
 # --- ROCm/HIP GPU backend ---
 
