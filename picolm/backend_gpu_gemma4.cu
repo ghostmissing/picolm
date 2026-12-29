@@ -687,8 +687,10 @@ __global__ void g4k_moe_combine(float *y, const float *dn, const int *pidx, cons
 
 /* ------------------------------------- attention prefill as two GEMMs
  *
- * S = Q K^T (f32), P = masked softmax(S) (f16, normalised), O = P V, per
- * query head. The GEMM is picolm's Volta fp16 tile (128 x 128, 8 warps,
+ * S = Q K^T (f32), P = masked exp(S - max) (f16, unnormalised: every
+ * row's largest entry is 1), O = (P V) / sum(P) in f32, per query head.
+ * Storing normalised P would push the weights of a diffuse row over many
+ * thousands of keys into the f16 subnormals. The GEMM is picolm's Volta fp16 tile (128 x 128, 8 warps,
  * mma.m8n8k4, K steps of 32 double-buffered through registers), extended
  * with strides, a batch index (blockIdx.z = head) and a transposed-W loader
  * for V, which is stored [key][dim]. Keys are cache slots: for the sliding-
@@ -705,12 +707,13 @@ __device__ static inline void g4_mma(float *c, uint2 a, uint2 b) {
         : "r"(a.x), "r"(a.y), "r"(b.x), "r"(b.y));
 }
 
-/* y[s][o] = sum_i X[s][i] W(o, i); W(o,i) = W[o*ldw + i] (WT: W[i*ldw + o]).
+/* y[s][o] = sum_i X[s][i] W(o, i) (/ rl[z*S + s] when rl is set);
+ * W(o,i) = W[o*ldw + i] (WT: W[i*ldw + o]).
  * Per z: W += ((z0+z)/gqa)*w_zs, X += z*x_zs, y += z*y_zs. I % 32 == 0. */
 template <bool WT>
 __global__ void __launch_bounds__(256)
 g4k_gemm(float *y, const __half *W, const __half *X, int S, int I, int O, int ldw, int ldx, int ys,
-         size_t w_zs, size_t x_zs, size_t y_zs, int gqa, int z0) {
+         size_t w_zs, size_t x_zs, size_t y_zs, int gqa, int z0, const float *rl) {
     __shared__ __align__(16) __half As[2][G4G_BM][G4G_LD];
     __shared__ __align__(16) __half Bs[2][G4G_BN][G4G_LD];
     const int z = blockIdx.z;
@@ -781,13 +784,13 @@ g4k_gemm(float *y, const __half *W, const __half *X, int S, int I, int O, int ld
             for (int j = 0; j < 8; j++) {
                 const int o = o0 + wm * 64 + 16 * i + drow[(j >> 1) & 1];
                 const int s = s0 + wn * 32 + 16 * n + dcol[(j & 1) | ((j >> 2) << 1)];
-                if (o < O && s < S) y[(size_t)s * ys + o] = acc[i][n][j];
+                if (o < O && s < S) y[(size_t)s * ys + o] = rl ? acc[i][n][j] / rl[(size_t)z * S + s] : acc[i][n][j];
             }
 }
 
-/* P[z][t][j] = softmax over valid keys of S[z][t][j] (f16, normalised; masked 0).
- * grid (Sc, hg), block 256 */
-__global__ void g4k_attn_softmax(__half *P, const float *Sb, int Sc, int ncols, int p0, int slots, int n_swa) {
+/* P[z][t][j] = exp(S[z][t][j] - max) over valid keys (f16, masked 0), and
+ * L[z][t] = the f32 sum of those terms. grid (Sc, hg), block 256 */
+__global__ void g4k_attn_softmax(__half *P, float *L, const float *Sb, int Sc, int ncols, int p0, int slots, int n_swa) {
     __shared__ float red[32];
     const int t = blockIdx.x, z = blockIdx.y;
     const float *row = Sb + ((size_t)z * Sc + t) * ncols;
@@ -815,12 +818,12 @@ __global__ void g4k_attn_softmax(__half *P, const float *Sb, int Sc, int ncols, 
     }
     __syncthreads();
     sum = g4_block_sum(sum, red);
-    const float inv = 1.0f / sum;
+    if (threadIdx.x == 0) L[(size_t)z * Sc + t] = sum;
     for (int j = threadIdx.x; j < ncols; j += blockDim.x) {
         int dj = (last - j) % slots; if (dj < 0) dj += slots;
         int pj = last - dj;
         bool ok = pj >= 0 && pj <= p && (n_swa <= 0 || pj > p - n_swa);
-        prow[j] = __float2half_rn(ok ? __expf(row[j] - mx) * inv : 0.0f);
+        prow[j] = __float2half_rn(ok ? __expf(row[j] - mx) : 0.0f);
     }
 }
 
@@ -992,29 +995,30 @@ int g4gpu_attn_prefill(float *out, const void *qh, const void *kc, const void *v
     return 0;
 }
 
-/* Attention for Sc queries (positions p0..) via GEMMs. scratch: f32 S + f16 P. */
+/* Attention for Sc queries (positions p0..) via GEMMs. scratch: f32 S + f16 P + f32 row sums. */
 int g4gpu_attn_gemm(float *out, const void *qh, const void *kc, const void *vc, int Sc, int p0, int H, int nkv,
                     int HD, int slots, int n_swa, void *scratch, size_t scratch_bytes, int device) {
     gpu_device_ctx_t *ctx = g4_ctx(device); if (!ctx) return 0;
     if (HD % 128 || slots % 32) return 0;
     int ncols = ((p0 + Sc + 31) / 32) * 32;
     if (ncols > slots) ncols = slots;
-    size_t per_head = (size_t)Sc * ncols * 6;
+    size_t per_head = (size_t)Sc * ncols * 6 + (size_t)Sc * 4;
     int hg = (int)(scratch_bytes / per_head);
     if (hg < 1) return 0;
     if (hg > H) hg = H;
     float *Sb = (float *)scratch;
     __half *Pb = (__half *)((char *)scratch + (size_t)hg * Sc * ncols * 4);
+    float *Lb = (float *)((char *)scratch + (size_t)hg * Sc * ncols * 6);   /* ncols % 32 == 0: aligned */
     const int gqa = H / nkv;
     for (int h0 = 0; h0 < H; h0 += hg) {
         int n = H - h0 < hg ? H - h0 : hg;
         dim3 g1((unsigned)((ncols + G4G_BM - 1) / G4G_BM), (unsigned)((Sc + G4G_BN - 1) / G4G_BN), (unsigned)n);
         g4k_gemm<false><<<g1, 256, 0, ctx->stream>>>(Sb, (const __half *)kc, (const __half *)qh + (size_t)h0 * HD,
-            Sc, HD, ncols, nkv * HD, H * HD, ncols, (size_t)HD, (size_t)HD, (size_t)Sc * ncols, gqa, h0);
-        g4k_attn_softmax<<<dim3((unsigned)Sc, (unsigned)n), 256, 0, ctx->stream>>>(Pb, Sb, Sc, ncols, p0, slots, n_swa);
+            Sc, HD, ncols, nkv * HD, H * HD, ncols, (size_t)HD, (size_t)HD, (size_t)Sc * ncols, gqa, h0, nullptr);
+        g4k_attn_softmax<<<dim3((unsigned)Sc, (unsigned)n), 256, 0, ctx->stream>>>(Pb, Lb, Sb, Sc, ncols, p0, slots, n_swa);
         dim3 g2((unsigned)((HD + G4G_BM - 1) / G4G_BM), (unsigned)((Sc + G4G_BN - 1) / G4G_BN), (unsigned)n);
         g4k_gemm<true><<<g2, 256, 0, ctx->stream>>>(out + (size_t)h0 * HD, (const __half *)vc, Pb,
-            Sc, ncols, HD, nkv * HD, ncols, H * HD, (size_t)HD, (size_t)Sc * ncols, (size_t)HD, gqa, h0);
+            Sc, ncols, HD, nkv * HD, ncols, H * HD, (size_t)HD, (size_t)Sc * ncols, (size_t)HD, gqa, h0, Lb);
     }
     return gpu_ok(gpuGetLastError(), "g4 attn gemm");
 }
