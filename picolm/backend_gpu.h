@@ -51,8 +51,9 @@ int picolm_gpu_tensor_upload(void **tensor,
                               gguf_type_t qtype, int I, int O, int device);
 
 /* Like picolm_gpu_tensor_upload(), but never converts BF16 weights to Q8_0
- * even when PICOLM_BF16_Q8=1. Use for precision-sensitive weights such as
- * SSM decay/gate projections (ssm_alpha, ssm_beta). */
+ * even when PICOLM_BF16_Q8=1. Use for precision-sensitive weights: MoE
+ * routers and gates, SSM/KDA decay and beta projections (ssm_alpha, ssm_beta,
+ * kda_f_*, kda_beta), residual-mixing projections and the output head. */
 int picolm_gpu_tensor_upload_exact(void **tensor,
                                     const void *weights,
                                     gguf_type_t qtype, int I, int O, int device);

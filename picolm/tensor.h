@@ -23,6 +23,9 @@ void tensor_set_gpu_tensor(picolm_gpu_tensor_t *t, int device);
  * (16) rows on the GPU when W was allowed here, uploading W on first use
  * with that call's n/d/qtype. Call from the orchestrator thread. */
 void tensor_gpu_allow(const void *W, int device);
+/* The same for a precision-sensitive weight (router, gate, decay or beta
+ * projection, output head): uploaded exact even under PICOLM_BF16_Q8=1. */
+void tensor_gpu_allow_exact(const void *W, int device);
 /* Device handle of an allowed weight for n -> d (uploaded on first use), or
  * NULL. For forwards that run on device pointers (GLM-5 decode). */
 picolm_gpu_tensor_t *tensor_gpu_weight(const void *W, gguf_type_t qtype, int n, int d);

@@ -2805,9 +2805,11 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                     fprintf(stderr, "INFO: GPU layers = %d/%d (all, %s)\n", ngl, c->n_layers, ngl_source);
             }
 
-            /* Output projection: [vocab_size, n_embd] */
+            /* Output projection: [vocab_size, n_embd]. Exact, like the
+             * router and shared-expert gate below: PICOLM_BF16_Q8=1 is for
+             * the large layer projections only. */
             attempted++;
-            if (picolm_gpu_tensor_upload(&m->gpu.output,
+            if (picolm_gpu_tensor_upload_exact(&m->gpu.output,
                     m->weights.output, m->weights.type_output,
                     c->n_embd, c->vocab_size, device)) uploaded++;
 
@@ -2819,8 +2821,8 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                 layer_weights_t *lw = &m->weights.layers[l];
                 gpu_layer_weights_t *gl = &m->gpu.layers[l];
                 if (c->has_moe && lw->ffn_gate_inp && lw->ffn_gate_shexp && lw->ffn_up_shexp && lw->ffn_down_shexp) {
-                    int ok_ = picolm_gpu_tensor_upload(&gl->moe_router, lw->ffn_gate_inp, lw->type_ffn_gate_inp,
-                                                       c->n_embd, c->n_expert, device);
+                    int ok_ = picolm_gpu_tensor_upload_exact(&gl->moe_router, lw->ffn_gate_inp, lw->type_ffn_gate_inp,
+                                                             c->n_embd, c->n_expert, device);
                     ok_ = ok_ && picolm_gpu_tensor_upload(&gl->shexp_gate, lw->ffn_gate_shexp, lw->type_ffn_gate_shexp,
                                                           c->n_embd, c->n_ff_shexp, device);
                     ok_ = ok_ && picolm_gpu_tensor_upload(&gl->shexp_up, lw->ffn_up_shexp, lw->type_ffn_up_shexp,
@@ -2830,8 +2832,8 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                     if (ok_ && lw->exp_probs_b && c->is_glm4moe)
                         gl->moe_bias = picolm_gpu_upload_f32((float *)lw->exp_probs_b, c->n_expert, device);
                     if (ok_ && lw->ffn_gate_inp_shexp)   /* optional: decode computes the gate on the host */
-                        picolm_gpu_tensor_upload(&gl->shexp_gate_inp, lw->ffn_gate_inp_shexp, lw->type_ffn_gate_inp_shexp,
-                                                 c->n_embd, 1, device);
+                        picolm_gpu_tensor_upload_exact(&gl->shexp_gate_inp, lw->ffn_gate_inp_shexp, lw->type_ffn_gate_inp_shexp,
+                                                       c->n_embd, 1, device);
                     if (!ok_) {
                         if (gl->moe_router) { picolm_gpu_tensor_free(gl->moe_router); gl->moe_router = NULL; }
                         if (gl->shexp_gate) { picolm_gpu_tensor_free(gl->shexp_gate); gl->shexp_gate = NULL; }
