@@ -1425,23 +1425,27 @@ template __global__ void picolm_moe_topk_kernel<32>(const float *, int, int, con
 /* y[o] = W[row] . x for F32 W [.][I], row = row_map ? row_map[o] : o; one
  * 128-thread block per output, float4 loads (I % 4 == 0). For the small
  * decode matrices (MoE router 256 x 2048, SSM alpha/beta 32 x 2048), where a
- * warp per row left the GPU mostly idle. */
+ * warp per row left the GPU mostly idle.
+ *
+ * Double accumulation, as picolm_f32_gemm_rows (the same router in prefill)
+ * and picolm_quant_matmul: router logits sit on near-ties, and a float sum
+ * picks different experts at decode than at prefill. */
 __global__ void __launch_bounds__(128)
 picolm_f32_gemv_block(float *y, const float *x, const float *w, int I, int O, const int *row_map) {
-    __shared__ float part[4];
+    __shared__ double part[4];
     const int o = (int)gpuBlockIdx_x, tid = (int)gpuThreadIdx_x;
     if (o >= O) return;
     const int row = row_map ? row_map[o] : o;
     const float4 *wr = (const float4 *)(w + (size_t)row * I), *xr = (const float4 *)x;
-    float a = 0.0f;
+    double a = 0.0;
     for (int i = tid; i < I / 4; i += 128) {
         const float4 w0 = wr[i], x0 = xr[i];
-        a = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, fmaf(w0.z, x0.z, fmaf(w0.w, x0.w, a))));
+        a += (double)(w0.x * x0.x) + (double)(w0.y * x0.y) + (double)(w0.z * x0.z) + (double)(w0.w * x0.w);
     }
     for (int m = 16; m > 0; m >>= 1) a += gpuShflXorSync(0xFFFFFFFFu, a, m);
     if ((tid & 31) == 0) part[tid >> 5] = a;
     gpuSyncthreads();
-    if (tid == 0) y[o] = part[0] + part[1] + part[2] + part[3];
+    if (tid == 0) y[o] = (float)(part[0] + part[1] + part[2] + part[3]);
 }
 
 /* out[d] = sum_k w[k] * dn[k][d] + sg * shared[d], the shared expert's output
