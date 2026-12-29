@@ -1459,6 +1459,8 @@ out:
 int parse_gguf(model_t *m, int max_seq_len) {
     reader_t r = { .data = (const uint8_t *)m->mmap_addr, .pos = 0, .size = m->mmap_size };
     model_config_t *cfg = &m->config;
+    /* deepseek2 attention.key_length_mla / value_length_mla (0: absent) */
+    int ds2_k_mla = 0, ds2_v_mla = 0;
 
     uint32_t magic = read_u32(&r);
     if (magic != GGUF_MAGIC) {
@@ -2204,6 +2206,10 @@ int parse_gguf(model_t *m, int max_seq_len) {
          * matchers above; this block covers the MLA-only ones. */
         } else if (cfg->is_deepseek2 && str_eq(key, "deepseek2.attention.value_length")) {
             int dummy; cfg->ds2_head_v = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek2 && str_eq(key, "deepseek2.attention.key_length_mla")) {
+            int dummy; ds2_k_mla = (int)skip_meta_value(&r, vtype, &dummy);
+        } else if (cfg->is_deepseek2 && str_eq(key, "deepseek2.attention.value_length_mla")) {
+            int dummy; ds2_v_mla = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (cfg->is_deepseek2 && str_eq(key, "deepseek2.attention.q_lora_rank")) {
             int dummy; cfg->glm5_q_lora = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (cfg->is_deepseek2 && str_eq(key, "deepseek2.attention.kv_lora_rank")) {
@@ -3687,7 +3693,12 @@ int parse_gguf(model_t *m, int max_seq_len) {
     /* DeepSeek V3 (deepseek2): derive config and validate. */
     if (cfg->is_deepseek2) {
         /* attention.key_length went into cfg->head_dim above (the generic
-         * matcher), and rope.dimension_count into cfg->rope_dim. */
+         * matcher), and rope.dimension_count into cfg->rope_dim. GGUFs
+         * written for the absorbed MLA layout (split attn_k_b / attn_v_b)
+         * store kv_lora + rope there and kv_lora in value_length; the
+         * per-head widths are then key_length_mla / value_length_mla. */
+        if (ds2_k_mla > 0) cfg->glm5_mla_head_dim = ds2_k_mla;
+        if (ds2_v_mla > 0) cfg->ds2_head_v = ds2_v_mla;
         if (cfg->glm5_mla_head_dim <= 0) cfg->glm5_mla_head_dim = cfg->head_dim;
         if (cfg->glm5_mla_head_dim <= 0) cfg->glm5_mla_head_dim = 192;
         if (cfg->ds2_rope <= 0) cfg->ds2_rope = (cfg->rope_dim > 0) ? cfg->rope_dim : 64;
