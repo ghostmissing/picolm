@@ -264,9 +264,16 @@ static void moe_dn_task(int t, void *v) {
 void moe_route_token(const model_config_t *c, const layer_weights_t *lw, float *logits,
                      int *ids, float *weights, int use_softmax_fn) {
     const int n_expert = c->n_expert, n_used = c->n_expert_used;
-    int idx[256];
+    /* Stack scratch for up to 256 experts (every model so far); larger counts
+     * (only glm4moe refuses them at load) take the heap. */
+    int idx_s[256]; float sel_s[256];
+    int *idx = idx_s; float *sel = sel_s; void *big = NULL;
+    if (n_expert > 256) {
+        big = malloc((size_t)n_expert * (sizeof(int) + sizeof(float)));
+        if (!big) { fprintf(stderr, "FATAL: MoE router: out of memory for %d experts\n", n_expert); abort(); }
+        idx = (int *)big; sel = (float *)(idx + n_expert);
+    }
     if (c->is_glm4moe) {
-        float sel[256];
         const float *b = (const float *)lw->exp_probs_b;
         for (int i = 0; i < n_expert; i++) {
             logits[i] = 1.0f / (1.0f + expf(-logits[i]));
@@ -289,6 +296,7 @@ void moe_route_token(const model_config_t *c, const layer_weights_t *lw, float *
             scale /= wsum;
         }
         for (int i = 0; i < n_used; i++) weights[i] *= scale;
+        free(big);
         return;
     }
     if (use_softmax_fn) softmax(logits, n_expert);   /* the batched path's softmax, kept bit-identical */
@@ -316,6 +324,7 @@ void moe_route_token(const model_config_t *c, const layer_weights_t *lw, float *
     /* Qwen4: routed-expert weight scale (applied after renormalisation) */
     if (c->is_qwen4 && c->q4_moe_scale != 0.0f && c->q4_moe_scale != 1.0f)
         for (int i = 0; i < n_used; i++) weights[i] *= c->q4_moe_scale;
+    free(big);
 }
 
 static void moe_forward_impl(model_t *m, run_state_t *s, const float *x, float *residual,
