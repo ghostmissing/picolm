@@ -1448,6 +1448,23 @@ picolm_f32_gemv_block(float *y, const float *x, const float *w, int I, int O, co
     if (tid == 0) y[o] = (float)(part[0] + part[1] + part[2] + part[3]);
 }
 
+/* G independent BF16 GEMVs on a 3-D per-head weight (picolm_gpu_matmul_dev_grouped):
+ * blockIdx.y = g multiplies rows [g*O, (g+1)*O) by x[g*I..] into y[g*O..].
+ * A warp per row, 4 rows per 128-thread block. Each product is a float, summed
+ * in double, as in picolm_quant_matmul (the per-head path this replaces). */
+__global__ void __launch_bounds__(128)
+picolm_bf16_gemv_grouped(float *y, const float *x, const uint16_t *w, int I, int O, int row_bytes) {
+    const int g = (int)gpuBlockIdx_y, lane = (int)(gpuThreadIdx_x & 31);
+    const int o = (int)gpuBlockIdx_x * 4 + (int)(gpuThreadIdx_x >> 5);
+    if (o >= O) return;
+    const void *wr = (const uint8_t *)w + ((size_t)g * O + o) * (size_t)row_bytes;
+    const float *xg = x + (size_t)g * I;
+    double a = 0.0;
+    for (int i = lane; i < I; i += 32) a += (double)(xg[i] * dequant_bf16(wr, i));
+    for (int m = 16; m > 0; m >>= 1) a += gpuShflDownSync(0xFFFFFFFFu, a, m, 32);   /* lane 0 reads it */
+    if (lane == 0) y[(size_t)g * O + o] = (float)a;
+}
+
 /* out[d] = sum_k w[k] * dn[k][d] + sg * shared[d], the shared expert's output
  * in dn[K] (sh_in_dn) or already in out. */
 __global__ void picolm_moe_combine_kernel(float *out, const float *dn, const float *w, const float *sg, int K, int D,

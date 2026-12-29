@@ -148,6 +148,7 @@ __global__ void picolm_moe_topk_kernel(const float *logits, int NE, int K, const
                        const void *shg, const void *shu, const void *shd, const void **tab_gu, const void **tab_d,
                        float *xd, int8_t *xq, int16_t *xbs);
 __global__ void picolm_f32_gemv_block(float *y, const float *x, const float *w, int I, int O, const int *row_map);
+__global__ void picolm_bf16_gemv_grouped(float *y, const float *x, const uint16_t *w, int I, int O, int row_bytes);
 __global__ void picolm_moe_combine_kernel(float *out, const float *dn, const float *w, const float *sg, int K, int D,
                                           int sh_in_dn);
 int picolm_kquant_gemv_w_launch(int which, gpuStream_t stream, float *y,

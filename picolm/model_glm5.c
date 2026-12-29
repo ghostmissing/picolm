@@ -4187,7 +4187,7 @@ static picolm_gpu_tensor_t *g5d_w(const void *W, gguf_type_t qt, int n, int d, i
 /* A 3-D k_b/v_b as one tensor of NH*d rows, multiplied per head with
  * picolm_gpu_matmul_dev_grouped(). Not in the registry: the prefill multiplies
  * the same heads on the CPU, with the head-0 slice at the same pointer. The
- * backend picks the device format and refuses types it cannot multiply. */
+ * backend refuses types it cannot multiply. */
 static picolm_gpu_tensor_t *g5d_heads(const void *W, gguf_type_t qt, int NH, int n, int d, int *ok) {
     if (!*ok) return NULL;
     if (!W || n < 64) { g5d_bad(W, qt, n, d, ok); return NULL; }

@@ -670,9 +670,9 @@ static int gpu_tensor_upload_impl(void **tensor,
 
     /* Optional BF16 -> Q8_0 upload for rows that are a whole number of Q8_0
      * blocks: enabled only when the caller asks for it (picolm_gpu_tensor_upload
-     * under opt-in PICOLM_BF16_Q8=1, or picolm_gpu_tensor_upload_grouped which
-     * has no per-head BF16 kernel). Never runs on picolm_gpu_tensor_upload_exact
-     * (used by precision-sensitive weights such as ssm_alpha / ssm_beta). If the
+     * and picolm_gpu_tensor_upload_grouped under opt-in PICOLM_BF16_Q8=1). Never
+     * runs on picolm_gpu_tensor_upload_exact (used by precision-sensitive
+     * weights: routers, gates, decay/beta projections, the output head). If the
      * temporary buffers cannot be allocated, the native BF16 upload below runs. */
     if (allow_bf16_q8 && qtype == 30 && (I % 32) == 0) {
         const size_t rb = (size_t)(I / 32) * GPU_BLOCK_Q8_0_SIZE;
@@ -1070,14 +1070,20 @@ extern "C" int picolm_gpu_tensor_upload_exact(void **tensor,
     return gpu_tensor_upload_impl(tensor, weights, qtype, I, O, device, 0, 0);
 }
 
-extern "C" int picolm_gpu_tensor_upload(void **tensor,
-                                        const void *weights,
-                                        gguf_type_t qtype, int I, int O, int device) {
+/* PICOLM_BF16_Q8=1: opt in to the BF16 -> Q8_0 upload (default off). */
+static int gpu_bf16_q8_opt_in(void) {
     static int bf16_q8 = -1;
     if (bf16_q8 < 0) {
         const char *e = getenv("PICOLM_BF16_Q8");
         bf16_q8 = (e && atoi(e) > 0) ? 1 : 0;
     }
+    return bf16_q8;
+}
+
+extern "C" int picolm_gpu_tensor_upload(void **tensor,
+                                        const void *weights,
+                                        gguf_type_t qtype, int I, int O, int device) {
+    const int bf16_q8 = gpu_bf16_q8_opt_in();
     return gpu_tensor_upload_impl(tensor, weights, qtype, I, O, device, bf16_q8, bf16_q8);
 }
 
@@ -4419,11 +4425,12 @@ picolm_gpu_moe_ffn_reduce(int device, float *out_dev, int out_stride, const floa
     return gpu_ok(gpuGetLastError(), "moe reduce");
 }
 
-/* Per-head upload. BF16 with I % 32 == 0 is stored as Q8_0 here because the
- * grouped products have a one-launch Q8_0 GEMV and no per-head BF16 kernel. */
+/* Per-head upload. BF16 stays BF16 (one-launch grouped BF16 GEMV below)
+ * unless PICOLM_BF16_Q8=1 opts in to Q8_0, as for picolm_gpu_tensor_upload. */
 extern "C" int
 picolm_gpu_tensor_upload_grouped(void **tensor, const void *weights, gguf_type_t qtype, int I, int O, int device) {
-    return gpu_tensor_upload_impl(tensor, weights, qtype, I, O, device, 1, 0);
+    const int bf16_q8 = gpu_bf16_q8_opt_in();
+    return gpu_tensor_upload_impl(tensor, weights, qtype, I, O, device, bf16_q8, bf16_q8);
 }
 
 /* G independent decode products back to back: t holds G*Og rows of I (a 3-D
@@ -4498,6 +4505,14 @@ picolm_gpu_matmul_dev_grouped(picolm_gpu_tensor_t *t, float *y_dev, const float 
         default: picolm_kquant_gemv_w_launch_g(kq, ctx->stream, y_dev, ctx->q8_xq, ctx->q8_xd, t->weights, I, Og, rb, G); break;
         }
         return gpu_ok(gpuGetLastError(), "grouped K-quant gemv");
+    }
+    /* BF16 (kept exact on upload): one launch over all heads, a warp per row,
+     * double accumulation like the per-head picolm_quant_matmul it replaces. */
+    if (t->qtype == GGUF_TYPE_BF16) {
+        const dim3 grid((unsigned)((Og + 3) / 4), (unsigned)G);
+        picolm_bf16_gemv_grouped<<<grid, 128, 0, ctx->stream>>>(
+            y_dev, x_dev, (const uint16_t *)t->weights, I, Og, (int)t->row_bytes);
+        return gpu_ok(gpuGetLastError(), "grouped bf16 gemv");
     }
     picolm_gpu_tensor_t v = *t;
     v.O = Og;
