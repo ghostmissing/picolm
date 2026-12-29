@@ -6133,6 +6133,13 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                                            rope_cos_pos, rope_sin_pos, rope_half_i, c->rope_type, gpu_dev);
                 }
             }
+            /* Mistral 3 query temperature (1.0 for every other model). The
+             * GPU KV cache is not written yet, so the CPU can redo this token. */
+            {
+                const float qt = model_attn_temp(c, pos);
+                if (qt != 1.0f && !picolm_gpu_scale_dev(pipe_q, qt, n_heads * head_dim, gpu_dev))
+                    return model_forward(m, token, pos);
+            }
 
             /* G. KV cache store: pack F32 -> F16 and write directly into the
              * device KV cache, entirely device-to-device. The previous
@@ -7201,6 +7208,22 @@ after_qkv:
                 picolm_gpu_rope_apply_batched(bk, n_kv_heads, head_dim,
                     (float *)rope_cos_tbl, (float *)rope_sin_tbl,
                     rope_half_i, start_pos, n_ubatch, c->rope_type, gpu_dev);
+            }
+        }
+        /* Mistral 3 query temperature (1.0 for every other model): constant
+         * over runs of rope_ctx_orig positions, so scale Q run by run. */
+        if (c->attn_temp_scale != 0.0f) {
+            const int qd = n_heads * head_dim;
+            for (int b0 = 0; b0 < n_ubatch; ) {
+                const float qt = model_attn_temp(c, start_pos + b0);
+                int b1 = b0 + 1;
+                while (b1 < n_ubatch && model_attn_temp(c, start_pos + b1) == qt) b1++;
+                if (qt != 1.0f && !picolm_gpu_scale_dev(bq + (size_t)b0 * qd, qt, (b1 - b0) * qd, gpu_dev)) {
+                    fprintf(stderr, "WARN: GPU prefill: query temperature failed, "
+                            "falling back to CPU prefill\n");
+                    return 0;
+                }
+                b0 = b1;
             }
         }
 

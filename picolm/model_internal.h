@@ -11,6 +11,17 @@
 #define fmaf(a, b, c) (((a)*(b))+(c))
 #endif
 
+/* Mistral 3 query temperature for the token at position pos (llama.cpp
+ * llm_graph_input_attn_temp, with offset 0 and floor scale n_ctx_orig_yarn):
+ * 1 + attn_temp_scale * log(floor(pos / rope_ctx_orig) + 1), computed in
+ * double like llama.cpp. Exactly 1.0f below rope_ctx_orig, and when the
+ * model has no temperature. Callers multiply Q by it after RoPE. */
+static inline float model_attn_temp(const model_config_t *c, int pos) {
+    if (c->attn_temp_scale == 0.0f || c->rope_ctx_orig == 0 || pos < 0) return 1.0f;
+    double fl = (double)((uint32_t)pos / c->rope_ctx_orig);
+    return (float)(log(fl + 1.0) * c->attn_temp_scale + 1.0);
+}
+
 /* Internal forward declarations shared between model_*.c files.
  * These are static in model.c but need cross-file visibility after the split. */
 

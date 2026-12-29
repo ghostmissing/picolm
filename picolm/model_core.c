@@ -5009,6 +5009,12 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
         /* Apply RoPE to Q and K */
         int rope_half = rope_dim / 2;
         rope(s->q, k_tmp, head_dim, n_heads, n_kv_heads, cos_pos, sin_pos, c->rope_type, rope_half);
+        /* Mistral 3 query temperature (1.0 for every other model) */
+        {
+            const float qt = model_attn_temp(c, pos);
+            if (qt != 1.0f)
+                for (int i = 0; i < n_heads * head_dim; i++) s->q[i] *= qt;
+        }
 
         /* Store K: GQA row quantization
          * For quantized types, quantize the full GQA row (n_kv_heads*head_dim) at once.
@@ -5178,8 +5184,8 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
         gctx.kv_hadamard_k = s->kv_hadamard_k;
         gctx.kv_hadamard_v = s->kv_hadamard_v;
         gctx.kv_hadamard_size = s->kv_hadamard_size;
-        /* Model-specified attention-logit scale (granite.attention.scale /
-         * mistral3.attention.temperature_scale); 0 = default 1/sqrt(head_dim) */
+        /* Model-specified attention-logit scale (granite.attention.scale);
+         * 0 = default 1/sqrt(head_dim) */
         gctx.attn_scale = (c->attn_score_scale > 0.0f)
             ? c->attn_score_scale : 1.0f / sqrtf((float)head_dim);
         gctx.n_swa = c->n_swa_layer[l];
@@ -7211,7 +7217,7 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
     int kv_dim = n_kv_heads * head_dim;
     int q_dim = n_heads * head_dim, seq_len = c->max_seq_len;
     /* Attention-logit scale: some models override 1/sqrt(head_dim)
-     * (granite.attention.scale = 1/128, mistral3.attention.temperature_scale).
+     * (granite.attention.scale = 1/128).
      * Config value 0.0f => use the default. */
     const float attn_scale = (c->attn_score_scale > 0.0f)
         ? c->attn_score_scale : 1.0f / sqrtf((float)head_dim);
@@ -7877,6 +7883,15 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
             /* Zero init xb_batch for attention accumulation */
             if (n_tokens >= 8) { batch_rowzero_ctx_t zc = { xb_batch, (size_t)max_dim }; tensor_parallel_for(n_tokens, batch_rowzero_task, &zc); }
             else memset(xb_batch, 0, (size_t)n_tokens * max_dim * sizeof(float));
+
+            /* Mistral 3 query temperature (1.0 for every other model) */
+            for (bi = 0; bi < n_tokens; bi++) {
+                const float qt = model_attn_temp(c, start_pos + bi);
+                if (qt != 1.0f) {
+                    float *q_pos = q_batch + bi * q_dim;
+                    for (int i = 0; i < n_heads * head_dim; i++) q_pos[i] *= qt;
+                }
+            }
 
             /* Hadamard rotation of Q before attention (prefill) */
             if (s->kv_hadamard_k) {

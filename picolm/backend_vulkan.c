@@ -4565,6 +4565,12 @@ void picolm_gpu_set_attn_scale(float scale) {
                         "be wrong (use the CPU path for this model)\n", scale);
 }
 
+// Mistral 3 query temperature: no Vulkan kernel; the callers fall back to the CPU.
+int picolm_gpu_scale_dev(float *y, float a, int n, int device) {
+    (void)y; (void)a; (void)n; (void)device;
+    return 0;
+}
+
 // Hadamard rotation is only used with TQ3/TQ4 KV, which kv_set_type() refuses
 // on this backend, so these are unreachable; fail loudly if that ever changes.
 int picolm_gpu_hadamard(float *x, int n_heads, int head_dim, int nrot, int device) {
