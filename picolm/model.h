@@ -1414,6 +1414,7 @@ float *gemma4_forward(model_t *m, int token, int pos);
 float *gemma4_forward_prefill(model_t *m, const int *tokens, int n_tokens, int start_pos);
 float *gemma4_forward_gpu(model_t *m, int token, int pos);              /* NULL = use the CPU */
 float *gemma4_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, int start_pos);
+int    gemma4_kv_can_resume(const model_t *m, int pos);
 void   gemma4_free(model_t *m);
 
 /* GPU-pipelined forward pass (Phase 2).
@@ -1522,6 +1523,13 @@ void   model_recurrent_state_reset(model_t *m);
 
 /* True when the model has state that must be checkpointed to rewind. */
 int model_has_recurrent_state(const model_t *m);
+
+/* True when the KV cache still holds what a forward starting at `pos` needs,
+ * i.e. the cache may be rewound to `pos` and the prompt resumed there. False
+ * means: process the prompt from position 0. Only Gemma 4 can say no: its
+ * sliding-window layers keep a ring of n_swa + ubatch slots, and a rewind
+ * past the ring's headroom finds keys that newer tokens overwrote. */
+int model_kv_can_resume(const model_t *m, int pos);
 
 /* Reset all SSM state to zero (fresh start). No-op for non-SSM models. */
 void model_ssm_state_reset(model_t *m);
