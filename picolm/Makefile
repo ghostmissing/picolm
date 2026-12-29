@@ -682,6 +682,10 @@ test-f32-gemv-gpu: tests/test_f32_gemv_gpu.cu backend_gpu_kernels-cuda.o
 test-bf16-grouped-gpu: tests/test_bf16_grouped_gpu.cu backend_gpu_kernels-cuda.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_bf16_grouped_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
 
+# GPU check: the decode router top-K kernels give valid ids and zero weight for NaN/-inf scores.
+test-moe-topk-nan-gpu: tests/test_moe_topk_nan_gpu.cu backend_gpu_kernels-cuda.o
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_moe_topk_nan_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
+
 # GPU check: warp-per-key decode attention agrees with the split kernel.
 test-attn-decode-gpu: tests/test_attn_decode_gpu.cu backend_gpu_kernels-cuda.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_attn_decode_gpu $^ -I. $(CUDA_CUBLAS_LIBS)

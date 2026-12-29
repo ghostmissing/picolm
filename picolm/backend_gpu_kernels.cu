@@ -1356,6 +1356,13 @@ int picolm_kquant_gemv_moe_launch(int which, gpuStream_t stream, float *y, const
     return 1;
 }
 
+/* Router top-K floor: a NaN or -inf router score becomes this (-FLT_MAX). It
+ * stays selectable, so the K ids are always valid and distinct (NE >= K), and
+ * an expert picked at the floor gets weight 0. A non-finite score used to leave
+ * the id at its 0x7fffffff start value, which became out-of-range pointers in
+ * the expert weight tables. */
+#define MOE_TOPK_FLOOR (-3.402823466e+38f)
+
 /* Softmax over the NE router logits, the top K (ties: lower index), their
  * weights renormalised to sum 1 -- as moe_forward_impl -- and the shared
  * expert's gate sigmoid(x . gi) (gi NULL: 1). It also fills the GEMVs' weight
@@ -1363,13 +1370,6 @@ int picolm_kquant_gemv_moe_launch(int which, gpuStream_t stream, float *y, const
  * [shared up]}, tab_d = {down of the K, [shared down]} (shared: shg != NULL).
  * One block of 256 threads: all of them for the dot product, then warp 0 does
  * the top-K in registers (NV logits per lane, NE <= 32 * NV). */
-/* Router top-K floor: a NaN or -inf router score becomes this (-FLT_MAX). It
- * stays selectable, so the K ids are always valid and distinct (NE >= K), and
- * an expert picked at the floor gets weight 0. A non-finite score used to leave
- * the id at its 0x7fffffff start value: out-of-range pointers in the weight
- * tables and a dead CUDA context. */
-#define MOE_TOPK_FLOOR (-3.402823466e+38f)
-
 template <int NV>
 __global__ void __launch_bounds__(256)
 picolm_moe_topk_kernel(const float *logits, int NE, int K, const float *x, const float *gi, int D,
