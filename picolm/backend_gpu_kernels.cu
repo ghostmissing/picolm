@@ -1442,7 +1442,7 @@ picolm_f32_gemv_block(float *y, const float *x, const float *w, int I, int O, co
         const float4 w0 = wr[i], x0 = xr[i];
         a += (double)(w0.x * x0.x) + (double)(w0.y * x0.y) + (double)(w0.z * x0.z) + (double)(w0.w * x0.w);
     }
-    for (int m = 16; m > 0; m >>= 1) a += gpuShflXorSync(0xFFFFFFFFu, a, m);
+    for (int m = 16; m > 0; m >>= 1) a += gpuShflDownSync(0xFFFFFFFFu, a, m, 32);   /* lane 0 reads it */
     if ((tid & 31) == 0) part[tid >> 5] = a;
     gpuSyncthreads();
     if (tid == 0) y[o] = (float)(part[0] + part[1] + part[2] + part[3]);
