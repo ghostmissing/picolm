@@ -324,7 +324,11 @@ picolm_gpu_attention_prefill_fa3_kernel(
     const bool warp_alive = qb_w < n_tokens;
     const int pos_w0 = start_pos + qb_w;          /* position of this warp's first row */
     const int pos0 = pos_w0 + g, pos1 = pos0 + 8; /* positions of the 2 rows this lane holds */
+#ifdef PICOLM_FA3_EMU
     const float scale2 = (1.0f / sqrtf((float)HD)) * 1.4426950408889634f;   /* log2(e)/sqrt(d) */
+#else
+    const float scale2 = picolm_gpu_attn_scale(HD) * 1.4426950408889634f;   /* log2(e) * model scale */
+#endif
 
     float O[NT_O][4];
 #pragma unroll

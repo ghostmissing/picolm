@@ -3983,6 +3983,21 @@ extern "C" int picolm_gpu_scale_add_dev(float *y, const float *x, float a, int n
     return gpu_ok(gpuGetLastError(), "scale_add");
 }
 
+/* y *= a over n floats (the Mistral 3 query temperature). */
+__global__ void picolm_scale_kernel(float *y, float a, int n) {
+    for (int i = (int)(gpuBlockIdx_x * gpuBlockDim_x + gpuThreadIdx_x); i < n; i += (int)(gpuGridDim_x * gpuBlockDim_x))
+        y[i] *= a;
+}
+
+extern "C" int picolm_gpu_scale_dev(float *y, float a, int n, int device) {
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx) || n < 1) return 0;
+    picolm_scale_kernel<<<(unsigned)((n + 255) / 256), 256, 0, ctx->stream>>>(y, a, n);
+    return gpu_ok(gpuGetLastError(), "scale");
+}
+
+extern "C" int picolm_gpu_has_scale(void) { return 1; }
+
 /* Gather: row p of xg = row src[p] of x (x_stride floats apart). */
 __global__ void picolm_moe_gather_kernel(float *xg, const float *x, const int *src, int D, int x_stride) {
     const int p = (int)gpuBlockIdx_x;

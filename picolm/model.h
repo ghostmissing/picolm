@@ -93,6 +93,11 @@ typedef struct {
     /* Model-specified scaling factors (Granite 4.x stores these explicitly).
      * 0.0 / 1.0f = default (no scaling). Applied in model_forward_range(). */
     float attn_score_scale; /* attention-logit scale; 0 = 1/sqrt(head_dim) */
+    /* Mistral 3 (mistral3.attention.temperature_scale): Llama-4-style query
+     * temperature, Q *= 1 + attn_temp_scale * log(floor(pos / rope_ctx_orig) + 1).
+     * It leaves the logit scale alone and is 1.0 below rope_ctx_orig.
+     * 0 = off. See model_attn_temp(). */
+    float attn_temp_scale;
     float embd_scale;       /* embedding output scale (default 1.0) */
     float logit_scale;      /* final logits scale (default 1.0) */
     int rope_dim_swa;   /* RoPE dim for SWA layers (0=inherit rope_dim) */

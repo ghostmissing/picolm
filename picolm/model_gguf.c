@@ -1498,6 +1498,7 @@ int parse_gguf(model_t *m, int max_seq_len) {
     cfg->n_layer_sparsity = 0;
     /* Model-specified scaling factors (Granite 4.x): defaults = no scaling */
     cfg->attn_score_scale = 0.0f;  /* 0 = use 1/sqrt(head_dim) */
+    cfg->attn_temp_scale = 0.0f;   /* 0 = no query temperature */
     cfg->embd_scale = 1.0f;
     cfg->logit_scale = 1.0f;
     cfg->f_sparsity_std_mul = 0.0f;
@@ -2722,13 +2723,19 @@ int parse_gguf(model_t *m, int max_seq_len) {
             int dummy; m->split_no = (int)skip_meta_value(&r, vtype, &dummy);
         } else if (str_eq(key, "split.tensors.count")) {
             int dummy; m->split_tensors_count = (int)skip_meta_value(&r, vtype, &dummy);
-        } else if (str_eq(key, "granite.attention.scale")
-            || str_eq(key, "mistral3.attention.temperature_scale")) {
-            /* Attention-logit scale: Granite 4.x stores 1/sqrt(head_dim)
-             * explicitly (attention.scale); Mistral 3 stores an attention
-             * temperature (temperature_scale, e.g. 0.1). 0.0f = default. */
+        } else if (str_eq(key, "granite.attention.scale")) {
+            /* Attention-logit scale: Granite 4.x stores it explicitly
+             * (e.g. 1/128). 0.0f = default 1/sqrt(head_dim). */
             if (vtype == GGUF_META_FLOAT32) {
                 cfg->attn_score_scale = read_f32(&r);
+            } else {
+                skip_meta_value_warn(&r, vtype, key.str);
+            }
+        } else if (str_eq(key, "mistral3.attention.temperature_scale")) {
+            /* Not a logit scale: a per-position query temperature, as in
+             * llama.cpp's Mistral 3 graph (see model_attn_temp()). */
+            if (vtype == GGUF_META_FLOAT32) {
+                cfg->attn_temp_scale = read_f32(&r);
             } else {
                 skip_meta_value_warn(&r, vtype, key.str);
             }
