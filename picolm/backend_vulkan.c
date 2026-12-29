@@ -4570,6 +4570,7 @@ int picolm_gpu_scale_dev(float *y, float a, int n, int device) {
     (void)y; (void)a; (void)n; (void)device;
     return 0;
 }
+int picolm_gpu_has_scale(void) { return 0; }
 
 // Hadamard rotation is only used with TQ3/TQ4 KV, which kv_set_type() refuses
 // on this backend, so these are unreachable; fail loudly if that ever changes.

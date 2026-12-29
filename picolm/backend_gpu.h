@@ -754,6 +754,8 @@ int picolm_gpu_moe_ffn_reduce_dev(int device, float *out_dev, int out_stride, co
 int picolm_gpu_scale_add_dev(float *y, const float *x, float a, int n, int device);
 /* y *= a over n device floats, in place. Returns 1 on success. */
 int picolm_gpu_scale_dev(float *y, float a, int n, int device);
+/* 1 if picolm_gpu_scale_dev() is implemented on this backend. */
+int picolm_gpu_has_scale(void);
 int picolm_gpu_rmsnorm_dev(float *out, const float *x, const float *weight,
                             int dim, float eps, int device);
 /* x += r, then out = rmsnorm(x) * weight in one launch (out != x; out may be r).

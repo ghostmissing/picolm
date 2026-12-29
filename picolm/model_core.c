@@ -2936,6 +2936,10 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                      * no post-norms -- so a partial offload would compute a
                      * different network on the CPU half. */
                     if (c->is_muse_glimmer && ngl < c->n_layers) { eligible = 0; el_reason = 18; }
+                    /* Mistral 3 query temperature: a backend without the kernel
+                     * must stay on the CPU KV cache from position 0, since it
+                     * cannot hand over to the CPU mid-chat. */
+                    if (c->attn_temp_scale != 0.0f && !picolm_gpu_has_scale()) { eligible = 0; el_reason = 19; }
                     /* -ngl N < n_layers: GPU runs layers [0, N) resident for both prefill
                      * and decode; layers [N, n_layers) run on the CPU for decode. Their
                      * PREFILL is either streamed through the GPU (stream_active, decided
@@ -3560,6 +3564,7 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                                            "(no mHC routing / looped weight-reuse / sensenova_layer kernels)";
                         else if (el_reason == 15) reason = "Qwen4 not implemented by the GPU decode pipeline "
                                                            "(no hyper-connection / QSA indexer / PLE kernels, sigmoid GDN gate)";
+                        else if (el_reason == 19) reason = "this backend has no query-temperature kernel (Mistral 3 temperature_scale) ";
                         else if (el_reason == 18) reason = "Muse-Glimmer requires full GPU offload (-ngl < n_layers) "
                                                            "-- the hybrid CPU tail has no attention gate / post-norms";
                         else if (el_reason == 16) reason = "DeepSeek V4.1 not implemented by the GPU decode pipeline "
@@ -7888,7 +7893,7 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
             for (bi = 0; bi < n_tokens; bi++) {
                 const float qt = model_attn_temp(c, start_pos + bi);
                 if (qt != 1.0f) {
-                    float *q_pos = q_batch + bi * q_dim;
+                    float *q_pos = q_batch + (size_t)bi * q_dim;
                     for (int i = 0; i < n_heads * head_dim; i++) q_pos[i] *= qt;
                 }
             }

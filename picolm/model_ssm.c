@@ -6133,12 +6133,17 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                                            rope_cos_pos, rope_sin_pos, rope_half_i, c->rope_type, gpu_dev);
                 }
             }
-            /* Mistral 3 query temperature (1.0 for every other model). The
-             * GPU KV cache is not written yet, so the CPU can redo this token. */
+            /* Mistral 3 query temperature (1.0 for every other model).
+             * Backends without the kernel never get here (model_core.c keeps
+             * them off the GPU KV cache). A failed launch cannot fall back to
+             * the CPU: earlier positions live only in the device KV cache. */
             {
                 const float qt = model_attn_temp(c, pos);
-                if (qt != 1.0f && !picolm_gpu_scale_dev(pipe_q, qt, n_heads * head_dim, gpu_dev))
-                    return model_forward(m, token, pos);
+                if (qt != 1.0f && !picolm_gpu_scale_dev(pipe_q, qt, n_heads * head_dim, gpu_dev)) {
+                    fprintf(stderr, "ERROR: GPU query temperature failed at layer %d pos %d; "
+                                    "the CPU has no KV cache to continue from\n", l, pos);
+                    return NULL;
+                }
             }
 
             /* G. KV cache store: pack F32 -> F16 and write directly into the

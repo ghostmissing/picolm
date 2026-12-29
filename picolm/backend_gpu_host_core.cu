@@ -3996,6 +3996,8 @@ extern "C" int picolm_gpu_scale_dev(float *y, float a, int n, int device) {
     return gpu_ok(gpuGetLastError(), "scale");
 }
 
+extern "C" int picolm_gpu_has_scale(void) { return 1; }
+
 /* Gather: row p of xg = row src[p] of x (x_stride floats apart). */
 __global__ void picolm_moe_gather_kernel(float *xg, const float *x, const int *src, int D, int x_stride) {
     const int p = (int)gpuBlockIdx_x;
