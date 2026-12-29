@@ -1428,6 +1428,13 @@ static inline float ds2_hsum256(const __m256 v) {
     s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 0x55));
     return _mm_cvtss_f32(s);
 }
+
+static inline float ds2_hmax256(const __m256 v) {
+    __m128 s = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_max_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_max_ss(s, _mm_shuffle_ps(s, s, 0x55));
+    return _mm_cvtss_f32(s);
+}
 #endif
 
 /* S[r*DS2_PFA_BK + j] = dot(qp[r], kb[j*kstride]) * scale, over nk keys,
@@ -1962,10 +1969,7 @@ static void ds2_pfa_task(int idx, void *vp)
                 __m256 vmx = _mm256_set1_ps(-INFINITY);
                 for (int j = 0; j < nv8; j += 8)
                     vmx = _mm256_max_ps(vmx, _mm256_loadu_ps(sr + j));
-                __m256 vmxh = _mm256_max_ps(vmx, _mm256_permute2f128_ps(vmx, vmx, 0x31));
-                vmxh = _mm256_max_ps(vmxh, _mm256_shuffle_ps(vmxh, vmxh, 0x08));
-                vmxh = _mm256_max_ps(vmxh, _mm256_shuffle_ps(vmxh, vmxh, 0x1e));
-                float bm = _mm256_cvtss_f32(vmxh);
+                float bm = ds2_hmax256(vmx);
                 /* Scalar tail for max */
                 for (int j = nv8; j < nv; j++) if (sr[j] > bm) bm = sr[j];
                 const float mn = bm > m_arr[r] ? bm : m_arr[r];
@@ -1977,10 +1981,7 @@ static void ds2_pfa_task(int idx, void *vp)
                     _mm256_storeu_ps(sr + j, e);
                     vsum = _mm256_add_ps(vsum, e);
                 }
-                __m256 vsumh = _mm256_add_ps(vsum, _mm256_permute2f128_ps(vsum, vsum, 0x31));
-                vsumh = _mm256_add_ps(vsumh, _mm256_shuffle_ps(vsumh, vsumh, 0x08));
-                vsumh = _mm256_add_ps(vsumh, _mm256_shuffle_ps(vsumh, vsumh, 0x1e));
-                float sum = _mm256_cvtss_f32(vsumh);
+                float sum = ds2_hsum256(vsum);
                 /* Scalar tail for expf+sum */
                 for (int j = nv8; j < nv; j++) { float e = expf(sr[j] - mn); sr[j] = e; sum += e; }
                 for (int j = nv; j < nk; j++) sr[j] = 0.f;
@@ -2292,10 +2293,7 @@ static void ds2_mha_softmax(float *S, int R, int nk, int kbase, int lim0,
             __m256 _z_v = _mm256_set1_ps(-INFINITY);
             for (int j = 0; j < nv8; j += 8)
                 _z_v = _mm256_max_ps(_z_v, _mm256_loadu_ps(sr + j));
-            __m256 _z_h = _mm256_max_ps(_z_v, _mm256_permute2f128_ps(_z_v, _z_v, 0x31));
-            _z_h = _mm256_max_ps(_z_h, _mm256_shuffle_ps(_z_h, _z_h, 0x08));
-            _z_h = _mm256_max_ps(_z_h, _mm256_shuffle_ps(_z_h, _z_h, 0x1e));
-            float _z_bm = _mm256_cvtss_f32(_z_h);
+            float _z_bm = ds2_hmax256(_z_v);
             for (int j = nv8; j < nv; j++) if (sr[j] > _z_bm) _z_bm = sr[j];
             const float mn = _z_bm > mv[r] ? _z_bm : mv[r];
             const float alpha = expf(mv[r] - mn);
@@ -2305,10 +2303,7 @@ static void ds2_mha_softmax(float *S, int R, int nk, int kbase, int lim0,
                 const __m256 e = picolm_expf8_avx2(_mm256_sub_ps(_mm256_loadu_ps(sr + j), _z_mn));
                 _mm256_storeu_ps(sr + j, e); _z_s = _mm256_add_ps(_z_s, e);
             }
-            __m256 _z_sh = _mm256_add_ps(_z_s, _mm256_permute2f128_ps(_z_s, _z_s, 0x31));
-            _z_sh = _mm256_add_ps(_z_sh, _mm256_shuffle_ps(_z_sh, _z_sh, 0x08));
-            _z_sh = _mm256_add_ps(_z_sh, _mm256_shuffle_ps(_z_sh, _z_sh, 0x1e));
-            float _z_su = _mm256_cvtss_f32(_z_sh);
+            float _z_su = ds2_hsum256(_z_s);
             for (int j = nv8; j < nv; j++) { float e = expf(sr[j] - mn); sr[j] = e; _z_su += e; }
             for (int j = nv; j < nk; j++) sr[j] = 0.f;
             lv[r] = lv[r] * alpha + _z_su;
