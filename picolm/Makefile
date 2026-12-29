@@ -669,6 +669,10 @@ test-gemm-f16-gpu: tests/test_gemm_f16_gpu.cu backend_gpu_kernels-cuda.o quant.c
 test-attn-fa3-gpu: tests/test_attn_fa3_gpu.cu backend_gpu_kernels-cuda.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_attn_fa3_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
 
+# GPU check: the F32 decode GEMV (router, SSM alpha/beta) against an exact CPU sum.
+test-f32-gemv-gpu: tests/test_f32_gemv_gpu.cu backend_gpu_kernels-cuda.o
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_f32_gemv_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
+
 # GPU check: warp-per-key decode attention agrees with the split kernel.
 test-attn-decode-gpu: tests/test_attn_decode_gpu.cu backend_gpu_kernels-cuda.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_attn_decode_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
