@@ -429,7 +429,7 @@ static void usage(const char *prog) {
     fprintf(stderr, "  --grammar-root <rule>  Start rule for --grammar (default: root)\n");
     fprintf(stderr, "  --spec ngram   Speculative decoding with an n-gram lookup drafter: drafted\n");
     fprintf(stderr, "                 tokens are verified in one batched forward. Greedy (-t 0),\n");
-    fprintf(stderr, "                 CPU path, attention-only models; output equals plain decoding\n");
+    fprintf(stderr, "                 CPU or full-GPU path, attention-only models; output equals plain decoding\n");
     fprintf(stderr, "  --spec-draft <N>  Max drafted tokens per batch (default: 7)\n");
     fprintf(stderr, "  --spec-ngram <MIN[:MAX]>  N-gram sizes the drafter matches, 1..8 (default: 2:5)\n");
     fprintf(stderr, "  --spec-verify-seq  Debug: verify drafts one token at a time (decode numerics,\n");
@@ -3406,18 +3406,28 @@ int main(int argc, char **argv) {
     sampler_set_history(&sampler, prompt_tokens, n_prompt);
 
     /* Speculative decoding (--spec): replaces the single-token forward of the
-     * CPU decode path below; everything else in the loop is unchanged. */
+     * decode loop below (CPU or full-GPU path); everything else in the loop
+     * is unchanged. */
     spec_engine_t *spec = NULL;
+    int spec_gpu = 0;
+#ifdef PICOLM_GPU
+    spec_gpu = model.gpu.kv_active && gpu_path == 1;
+#endif
     if (spec_mode) {
         char why[160];
         if (!spec_supported(&model, sparams.temperature, why, sizeof(why))) {
             fprintf(stderr, "spec: disabled, %s\n", why);
+#ifdef PICOLM_GPU
+        } else if (model.gpu.kv_active && !spec_gpu) {
+            fprintf(stderr, "spec: disabled, needs the full-GPU decode path (PICOLM_GPU_PATH=1)\n");
+#endif
         } else {
             spec = spec_create(&model, spec_drafter_ngram_create(spec_ng_min, spec_ng_max), spec_draft);
             if (!spec) fprintf(stderr, "spec: disabled, out of memory\n");
             else {
                 spec_set_history(spec, prompt_tokens, n_prompt);
                 spec_set_seq_verify(spec, spec_seq_verify);
+                spec_set_gpu(spec, spec_gpu);
             }
         }
     }
@@ -3610,7 +3620,8 @@ int main(int argc, char **argv) {
             static int tokprof = -1;
             if (tokprof < 0) tokprof = getenv("PICOLM_TOKPROF") ? 1 : 0;
             double _tk0 = tokprof ? get_time_ms() : 0.0;
-            logits = model_forward_gpu(&model, token, pos + 1);
+            logits = spec ? spec_advance(spec, token, pos + 1, total_steps)
+                          : model_forward_gpu(&model, token, pos + 1);
             if (tokprof)
                 fprintf(stderr, "[TOK] %6.2f ms\n", get_time_ms() - _tk0);
             if (!logits) logits = model_forward(&model, token, pos + 1);
