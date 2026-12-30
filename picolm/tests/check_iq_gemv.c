@@ -91,6 +91,34 @@ static int case_run(const char *name, size_t block_bytes, gemv1_fn fast,
     return bad;
 }
 
+
+/* IQ4_NL x Q8_0 (32-value blocks, MoE down projections): the SIMD dot vs the
+ * integer reference. Odd block counts exercise the paired loop's tail. */
+static int iq4nl_case(int nb) {
+    block_iq4_nl *w = (block_iq4_nl *)calloc((size_t)nb, sizeof(block_iq4_nl));
+    block_q8_0 *y = (block_q8_0 *)calloc((size_t)nb, sizeof(block_q8_0));
+    if (!w || !y) { fprintf(stderr, "OOM\n"); exit(2); }
+    double exp = 0.0;
+    for (int i = 0; i < nb; i++) {
+        w[i].d = fp32_to_fp16(0.001f + (float)(rnd() & 255) * 1e-5f);
+        y[i].d = fp32_to_fp16(0.002f + (float)(rnd() & 255) * 1e-5f);
+        for (int j = 0; j < 16; j++) w[i].qs[j] = (uint8_t)rnd();
+        for (int j = 0; j < 32; j++) y[i].qs[j] = (int8_t)((int)(rnd() % 255) - 127);
+        int s = 0;
+        for (int j = 0; j < 16; j++)
+            s += kvalues_iq4nl[w[i].qs[j] & 15] * y[i].qs[j] + kvalues_iq4nl[w[i].qs[j] >> 4] * y[i].qs[j + 16];
+        exp += (double)s * (double)fp16_to_fp32(w[i].d) * (double)fp16_to_fp32(y[i].d);
+    }
+    const float got = vec_dot_iq4_nl_q8_0(w, y, nb * 32);
+    const double e = fabs((double)got - exp), m = fabs(exp) > 1e-6 ? fabs(exp) : 1.0;
+    const int bad = !(e / m <= 1e-4) || !isfinite(got);
+    printf("  %-4s %-11s nb=%-3d got=%.6f ref=%.6f rel=%.2e\n",
+           bad ? "FAIL" : "ok", "iq4_nl", nb, (double)got, exp, e / m);
+    free(w);
+    free(y);
+    return bad;
+}
+
 #define CASE(name, block, fast, ref, nb) \
     bad |= case_run(name, block, fast, ref, nb)
 
@@ -122,6 +150,9 @@ int main(void) {
          * vectorised entry points still exist and still agree -- see the TODO
          * in quant.h -- but there is nothing else to compare it against yet. */
     }
+
+    static const int nb4[] = { 1, 2, 3, 4, 5, 7, 44 };
+    for (size_t i = 0; i < sizeof nb4 / sizeof nb4[0]; i++) bad |= iq4nl_case(nb4[i]);
 
     printf("check_iq_gemv: %s\n", bad ? "FAIL" : "all OK");
     return bad;
