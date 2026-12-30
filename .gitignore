@@ -67,6 +67,7 @@ picolm/*.o.tmp
 picolm/check_r4_gemv
 picolm/check_iq3xxs_r4
 check_iq_gemv
+picolm/check_spec_trie
 picolm/test_q8_gemm_gpu
 picolm/test_glm5_kda_gpu
 picolm/test_attn_hmma_gpu
