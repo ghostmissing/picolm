@@ -1,0 +1,1 @@
+A hash table stores key-value pairs in an array of buckets. To insert a key, the table computes hash(key) mod N, where N is the number of buckets, and places the pair in that bucket. When two keys map to the same bucket, a collision occurs. There are two common strategies for handling collisions. The first is separate chaining, in which

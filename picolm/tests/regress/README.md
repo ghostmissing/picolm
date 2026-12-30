@@ -1,0 +1,93 @@
+# Regression suite: baseline vs candidate
+
+One command that answers "does this branch still compute the same thing as
+`main`?" for a kernel, decode-loop or build change. It runs two picolm builds
+side by side on the same model and inputs and compares what comes out.
+
+No model files live in Git. Models are passed with `--model` (or
+`REGRESS_MODELS`); a missing file is reported as `SKIP`, never as a failure.
+The prompts and the perplexity text in `prompts/` and `text/` were written for
+this suite and are free to use.
+
+## What it checks
+
+`run.sh compare` runs, per model:
+
+| Check | How | Pass (default "close" mode) | `--exact` |
+| --- | --- | --- | --- |
+| Greedy token identity | 7 cases (3 with `--quick`): five prompts of 1 to ~90 tokens, a ~700-token prompt, and the same long prompt prefilled in 6-token ubatches (`--prefill-ubatch 6`) so small-batch prefill runs at depth; raw text, `-t 0 --repeat-penalty 1`, 16 to 48 new tokens | tokens may differ only after a split that the logits explain (below) | identical text |
+| Logits A/B | `PICOLM_DUMP_LOGITS` from both runs, compared position by position (prefill logits first, then every decode step) up to the first argmax split, by `lgcmp.py` | max \|dlogit\| / logit range <= `--rel-tol` (2e-2), KL(base\|\|cand) <= `--kl-tol` (1e-2), and a split only where the baseline's top-1/top-2 gap is <= `--tie-gap` (0.25) | bit-identical logits, no split |
+| Perplexity | `picolm --ppl 256 --ppl-chunks 8` (4 with `--quick`) on `text/sample.txt`, or on any text with `--ppl-text` (e.g. WikiText-2 `wiki.test.raw`) | relative change <= `--ppl-tol` (5e-3) | identical PPL |
+
+It also prints prefill and generation tok/s of both builds for every case.
+These come from short runs: use them as a sanity check, not as the benchmark
+for a performance claim.
+
+`run.sh build` compiles the tree once per tier in a scratch copy: `native`
+(`make`), `avx2` (`make avx2`), `avx512` (`make NATIVE_MARCH=-march=x86-64-v4`,
+so the AVX-512 paths compile on any x86-64 host), `scalar` (`make scalar`) and
+`cuda` (`make cuda`, skipped when `nvcc` is missing). It checks that the
+expected `-DPICOLM_*` define reached the compile lines and reports rc,
+warnings and error lines per tier.
+
+Exit status: `0` pass, `1` fail, `2` setup problem, `3` nothing checked (no
+model found).
+
+## For Doers
+
+Build your branch, keep a build of the `main` it started from, then:
+
+    tests/regress/run.sh compare --base ../main-build/picolm --cand ./picolm \
+        --model /path/to/model.gguf [--model /path/to/second.gguf]
+
+`--base` and `--cand` also take a git ref, which is archived and built in the
+scratch dir (`--make "cuda CUDA_ARCH=sm_70"` sets the make target and
+arguments; default `all`):
+
+    tests/regress/run.sh compare --base origin/main --cand HEAD --model m.gguf
+
+GPU runs: add `--gpu` (sets `PICOLM_GPU=1`, `-ngl -1`; `--ngl N` for partial
+offload). Flag A/B on one binary: `--base-env "PICOLM_X=0" --cand-env
+"PICOLM_X=1"` with the same binary for both. Extra arguments: `--args`,
+`--base-args`, `--cand-args` (for example `--args "-ctk q8_0 -ctv q8_0"`).
+Chat models that loop on raw text: `--chat` wraps the prompts with `-pf`.
+`REGRESS_RUN_PREFIX` is put in front of every picolm run, for a GPU lock or a
+wait-until-idle wrapper on a shared machine.
+
+Which mode to claim:
+
+- The change should not touch numerics (refactor, scheduling, CUDA graphs,
+  build fixes, speculative decoding with greedy acceptance on the same
+  backend): run with `--exact`.
+- The change alters rounding (new GEMM, different accumulation order or
+  precision): the default close mode, and paste the `lgcmp` lines and the PPL
+  line. Add a WikiText-2 run (`--ppl-text .../wiki.test.raw --ppl-ctx 512
+  --ppl-chunks 16`) for anything that touches a whole model's matmuls.
+
+Paste the `summary.txt` from the work dir (its path is printed at the end) into
+the review request.
+
+## For Checkers
+
+Check out the exact SHA under review, build it, build the `main` it is based
+on, and run the same command the Doer ran (it is at the top of their
+`summary.txt`). A difference in the verdict, or numbers that do not match the
+posted evidence, is a reason to ask. Then `run.sh build` on the candidate tree
+for the compile matrix.
+
+## Reading a failure
+
+    technical  FAIL  tokens-identical=no ...
+        positions 6/49  split pos 207 (base gap 0.042)  max|d| 0.47  rel 0.023  KL 0.007 ...
+          FAIL: max rel dlogit 0.0228 > 0.02 (pos 204)
+
+`positions 6/49`: 6 positions were comparable before the argmax split at
+absolute position 207, where the baseline's top two logits were 0.042 apart.
+`rel` is the largest logit difference relative to the logit range of that
+position, `KL` the largest per-position KL divergence. A real bug usually
+shows as `rel` of order 0.1 to 1 at the very first position (the prefill
+logits) or as a PPL change of whole percents. Rounding changes stay around
+1e-3 to 1e-2.
+
+The work dir (`--work`, default a fresh `mktemp -d`) keeps every run's stdout,
+stderr and the per-case `lgcmp` JSON; `--keep` also keeps the logit dumps.
