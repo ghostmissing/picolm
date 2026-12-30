@@ -429,7 +429,9 @@ static void usage(const char *prog) {
     fprintf(stderr, "  --grammar-root <rule>  Start rule for --grammar (default: root)\n");
     fprintf(stderr, "  --spec ngram   Speculative decoding with an n-gram lookup drafter: drafted\n");
     fprintf(stderr, "                 tokens are verified in one batched forward. Greedy (-t 0),\n");
-    fprintf(stderr, "                 CPU or full-GPU path, attention-only models; output equals plain decoding\n");
+    fprintf(stderr, "                 CPU or full-GPU path, attention-only models. Output matches plain\n");
+    fprintf(stderr, "                 decoding except at rare near-ties (batched rounding); the GPU\n");
+    fprintf(stderr, "                 speedup currently applies to Q8_0 weights only\n");
     fprintf(stderr, "  --spec-draft <N>  Max drafted tokens per batch (default: 7)\n");
     fprintf(stderr, "  --spec-ngram <MIN[:MAX]>  N-gram sizes the drafter matches, 1..8 (default: 2:5)\n");
     fprintf(stderr, "  --spec-verify-seq  Debug: verify drafts one token at a time (decode numerics,\n");
