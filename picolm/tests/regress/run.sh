@@ -184,7 +184,27 @@ run_picolm() {
         $([ "$label" = base ] && echo "$BASE_ARGS" || echo "$CAND_ARGS") \
         > "$pre.out" 2> "$pre.err"
     rc=$?
+    [ $rc -eq 0 ] && [ "$GPU" = 1 ] && ! gpu_check "$pre.err" && rc=86
     return $rc
+}
+
+# In GPU mode a run that silently fell back to the CPU (another process
+# holding VRAM, a CPU-only binary, an init failure) would compare CPU with
+# CPU and pass. Fail it loudly instead. REGRESS_GPU_CHECK=0 turns this off.
+gpu_check() {  # <errfile>
+    [ "${REGRESS_GPU_CHECK:-1}" = 0 ] && return 0
+    local why=""
+    if ! grep -aqE 'INFO: GPU initialized|^\[GPU\] device' "$1"; then
+        why="no GPU initialisation in the log (CPU-only binary, or PICOLM_GPU ignored)"
+    else
+        why="$(grep -aoE 'GPU upload incomplete[^(]*|GPU init failed|GPU KV cache allocation failed|GPU->CPU fallback|device KV cache allocation failed' "$1" | sort -u | head -n 3 | tr '\n' ';')"
+    fi
+    [ -z "$why" ] && return 0
+    {
+        echo "regress: GPU-FALLBACK: $why"
+        echo "regress: this run did not (fully) run on the GPU; free VRAM now: $(nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader 2>/dev/null || echo unknown)"
+    } >> "$1"
+    return 1
 }
 
 speed() {  # <errfile> -> "prefill/gen tok/s"
@@ -217,7 +237,7 @@ compare_model() {
                 run_picolm "$lab" "$mdir/$name.$lab" "${pargs[@]}" -t 0 --repeat-penalty 1 -s 42 \
                         -n "$ntok" -c "$CTX" $extra; rc=$?
                 if [ $rc -ne 0 ]; then
-                    log "  $(printf '%-10s' "$name") FAIL: $lab run exited $rc (see $mdir/$name.$lab.err)"
+                    log "  $(printf '%-10s' "$name") FAIL: $lab run $([ $rc = 86 ] && echo "fell back to the CPU (GPU-FALLBACK)" || echo "exited $rc") (see $mdir/$name.$lab.err)"
                     tail -n 3 "$mdir/$name.$lab.err" | sed 's/^/      /' | tee -a "$SUMMARY"
                     mfail=1; continue 2
                 fi
@@ -257,7 +277,7 @@ compare_model() {
             DUMPENV=()
             if ! run_picolm "$lab" "$mdir/ppl.$lab" --prompt-file "$PPL_TEXT_EFF" --ppl "$PPL_CTX" \
                     --ppl-chunks "$PPL_CHUNKS" -c "$pc"; then
-                log "  ppl        FAIL: $lab run exited (see $mdir/ppl.$lab.err)"
+                log "  ppl        FAIL: $lab run failed (see $mdir/ppl.$lab.err)"
                 tail -n 3 "$mdir/ppl.$lab.err" | sed 's/^/      /' | tee -a "$SUMMARY"
                 ok=0; mfail=1; break
             fi

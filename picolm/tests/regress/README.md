@@ -91,3 +91,10 @@ logits) or as a PPL change of whole percents. Rounding changes stay around
 
 The work dir (`--work`, default a fresh `mktemp -d`) keeps every run's stdout,
 stderr and the per-case `lgcmp` JSON; `--keep` also keeps the logit dumps.
+
+`FAIL: base run fell back to the CPU (GPU-FALLBACK)` in `--gpu` mode means
+picolm did not run on the GPU: no GPU initialisation in its log (a CPU-only
+binary), or a failed weight upload or KV allocation, usually because another
+process holds the VRAM. The reason and the VRAM in use are appended to that
+run's `.err` file. Without this check a fallback would compare CPU with CPU
+and pass. Free the GPU and rerun; `REGRESS_GPU_CHECK=0` disables the check.
