@@ -7,6 +7,7 @@
 #include "gbnf.h"
 #include "qwen_tokenize.h"
 #include "picolm_server.h"
+#include "spec_decode.h"
 #include "model_internal.h"
 #include "tools/q4probe/qprobe.h"
 #ifdef PICOLM_VIZ
@@ -426,6 +427,13 @@ static void usage(const char *prog) {
     fprintf(stderr, "  --json         Grammar-constrained JSON output mode\n");
     fprintf(stderr, "  --grammar <f>  GBNF grammar file; output is constrained to it\n");
     fprintf(stderr, "  --grammar-root <rule>  Start rule for --grammar (default: root)\n");
+    fprintf(stderr, "  --spec ngram   Speculative decoding with an n-gram lookup drafter: drafted\n");
+    fprintf(stderr, "                 tokens are verified in one batched forward. Greedy (-t 0),\n");
+    fprintf(stderr, "                 CPU path, attention-only models; output equals plain decoding\n");
+    fprintf(stderr, "  --spec-draft <N>  Max drafted tokens per batch (default: 7)\n");
+    fprintf(stderr, "  --spec-ngram <MIN[:MAX]>  N-gram sizes the drafter matches, 1..8 (default: 2:5)\n");
+    fprintf(stderr, "  --spec-verify-seq  Debug: verify drafts one token at a time (decode numerics,\n");
+    fprintf(stderr, "                 output byte-identical to plain decoding, no speedup)\n");
     fprintf(stderr, "  --cache <file> KV cache file (saves/loads prompt state)\n");
     fprintf(stderr, "  -ctk <type>    Key cache type: f16, q8_0, q4_0, tq3, tq4 (default: f16)\n");
     fprintf(stderr, "  -ctv <type>    Val cache type: f16, q8_0, q4_0, tq3, tq4 (default: f16)\n");
@@ -1691,6 +1699,10 @@ int main(int argc, char **argv) {
     int    json_mode = 0;
     const char *grammar_file = NULL;   /* --grammar <file.gbnf> */
     const char *grammar_root = NULL;   /* --grammar-root <rule> */
+    const char *spec_mode = NULL;      /* --spec ngram */
+    int    spec_draft = 7;             /* --spec-draft N */
+    int    spec_ng_min = 2, spec_ng_max = 5; /* --spec-ngram MIN[:MAX] */
+    int    spec_seq_verify = 0;        /* --spec-verify-seq (debug) */
     int    benchmark_mode = 0;
     int    benchmark_live = 0;   /* --benchmark-live: per-layer timing during normal generation */
     const char *cache_file = NULL;
@@ -1854,6 +1866,21 @@ int main(int argc, char **argv) {
             grammar_file = argv[++i];
         } else if (strcmp(argv[i], "--grammar-root") == 0 && i + 1 < argc) {
             grammar_root = argv[++i];
+        } else if (strcmp(argv[i], "--spec") == 0 && i + 1 < argc) {
+            spec_mode = argv[++i];
+            if (strcmp(spec_mode, "ngram") != 0) {
+                fprintf(stderr, "ERROR: unknown --spec drafter '%s' (available: ngram)\n", spec_mode);
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--spec-verify-seq") == 0) {
+            spec_seq_verify = 1;
+        } else if (strcmp(argv[i], "--spec-draft") == 0 && i + 1 < argc) {
+            spec_draft = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--spec-ngram") == 0 && i + 1 < argc) {
+            const char *a = argv[++i];
+            spec_ng_min = atoi(a);
+            const char *colon = strchr(a, ':');
+            spec_ng_max = colon ? atoi(colon + 1) : spec_ng_min;
         } else if (strcmp(argv[i], "--steer") == 0 && i + 1 < argc) {
             if (steer_add(argv[++i])) { fprintf(stderr, "ERROR: bad --steer spec '%s' (want LAYER:NEURON:DOSE, e.g. 14:8949:+1)\n", argv[i]); return 1; }
         } else if (strcmp(argv[i], "--steer-norm") == 0 && i + 1 < argc) {
@@ -3378,6 +3405,23 @@ int main(int argc, char **argv) {
      * prompt + generated history, not just what this process produced). */
     sampler_set_history(&sampler, prompt_tokens, n_prompt);
 
+    /* Speculative decoding (--spec): replaces the single-token forward of the
+     * CPU decode path below; everything else in the loop is unchanged. */
+    spec_engine_t *spec = NULL;
+    if (spec_mode) {
+        char why[160];
+        if (!spec_supported(&model, sparams.temperature, why, sizeof(why))) {
+            fprintf(stderr, "spec: disabled, %s\n", why);
+        } else {
+            spec = spec_create(&model, spec_drafter_ngram_create(spec_ng_min, spec_ng_max), spec_draft);
+            if (!spec) fprintf(stderr, "spec: disabled, out of memory\n");
+            else {
+                spec_set_history(spec, prompt_tokens, n_prompt);
+                spec_set_seq_verify(spec, spec_seq_verify);
+            }
+        }
+    }
+
     /* Activate rolling checkpoint at the start of decode */
     if (cli_rolling_checkpoint_data && model_has_recurrent_state(&model)) {
         cli_checkpoint_protect_tail();
@@ -3596,7 +3640,8 @@ int main(int argc, char **argv) {
             static int tokprof_cpu = -1;
             if (tokprof_cpu < 0) tokprof_cpu = getenv("PICOLM_TOKPROF") ? 1 : 0;
             double _tk1 = tokprof_cpu ? get_time_ms() : 0.0;
-            logits = model_forward(&model, token, pos + 1);
+            logits = spec ? spec_advance(spec, token, pos + 1, total_steps)
+                          : model_forward(&model, token, pos + 1);
             if (tokprof_cpu)
                 fprintf(stderr, "[TOK] pos=%d %6.2f ms\n", pos + 1,
                         get_time_ms() - _tk1);
@@ -3724,6 +3769,10 @@ int main(int argc, char **argv) {
             total_gen, gen_time,
             gen_time > 0 ? (double)total_gen / gen_time : 0);
     fprintf(stderr, "Total: %.2fs\n", total_time);
+    if (spec) {
+        spec_print_stats(spec, stderr);
+        spec_free(spec);
+    }
     /* DeepSeek V4.1 per-token phase table (PICOLM_DSV41_PROF=1). No-op for
      * every other architecture and when the env var is unset. */
     dsv41_dec_prof_dump();
