@@ -203,6 +203,7 @@ static int picolm_gpu_q8_dp4a(gpu_device_ctx_t *ctx) {
  */
 typedef enum {
     Q8MM_GEMV = 0,      /* S==1 decode, warps cooperate on one row   */
+    Q8MM_GEMV_MC,       /* S=2..8: the GEMV over several rows at once */
     Q8MM_SMW16,         /* shared-memory staged IMMA, 32x16 tiles    */
     Q8MM_IMMA_W16,
     Q8MM_IMMA,
@@ -218,6 +219,11 @@ static q8mm_kind_t q8mm_pick(gpu_device_ctx_t *ctx, int S, int O,
                              size_t row_bytes, int allow_gemv) {
     if (allow_gemv && S == 1 && O >= 1 && !picolm_gpu_no_gemv())
         return Q8MM_GEMV;
+    /* A few tokens (speculative verify, short chunks): read each weight row
+     * once for all of them. The 16-row tensor-core tiles below are mostly
+     * padding there and ran ~4.5x slower than one decode token on a V100. */
+    if (S >= 2 && S <= PICOLM_Q8_GEMV_MC_MAX && O >= 1 && !picolm_gpu_no_gemv())
+        return Q8MM_GEMV_MC;
 
 #ifndef __HIP__
     /* Shared-memory staged IMMA. Needs 544 B of dynamic shared memory and a
@@ -251,6 +257,11 @@ static int q8mm_launch(q8mm_kind_t kind, gpu_device_ctx_t *ctx,
                        const picolm_gpu_tensor_t *t, int S, int I, int O,
                        int row_bytes, int ys) {
     switch (kind) {
+    case Q8MM_GEMV_MC:
+        gpu_dispatch_print("matmul_q8_gemv_mc");
+        if (!picolm_q8_0_gemv_mc_launch(ctx->stream, y, xq, xd, t->weights, S, I, O, row_bytes, ys))
+            return 0;
+        break;
     case Q8MM_SMW16: {
         gpu_dispatch_print("matmul_imma_smw16");
         dim3 grid((unsigned)((O + 15) / 16), (unsigned)((S + 31) / 32));
@@ -2924,6 +2935,29 @@ int picolm_gpu_matmul_logits(picolm_gpu_tensor_t *t, float *logits_dev,
         return 0;
     }
     return 0; /* unsupported type */
+}
+
+/* picolm_gpu_logits_rows: output projection for S rows (speculative verify
+ * needs the logits of every drafted position, not only the last). x_dev holds
+ * S already-normalised rows x_stride floats apart; logits_host gets S x O
+ * floats, row-major. Runs the regular device matmul (Q8_0: the small-batch
+ * GEMV for S <= 8, so row i equals the decode lm_head on the same input) into
+ * a per-device scratch buffer and copies it back synchronously. */
+extern "C"
+int picolm_gpu_logits_rows(picolm_gpu_tensor_t *t, float *logits_host, const float *x_dev,
+                           int S, int x_stride, int device) {
+    if (!t || !logits_host || !x_dev || S < 1) return 0;
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!select_ctx(ctx)) return 0;
+    static float *lbuf[PICOLM_GPU_MAX_DEVICES];
+    static size_t lcap[PICOLM_GPU_MAX_DEVICES];
+    const int di = ctx->device >= 0 && ctx->device < PICOLM_GPU_MAX_DEVICES ? ctx->device : 0;
+    const size_t bytes = (size_t)S * t->O * sizeof(float);
+    if (!reserve(&lbuf[di], &lcap[di], bytes)) return 0;
+    if (!picolm_gpu_matmul_dev(t, lbuf[di], x_dev, S, device, t->O, x_stride)) return 0;
+    return gpu_ok(gpuMemcpyAsync(logits_host, lbuf[di], bytes, gpuMemcpyDeviceToHost, ctx->stream),
+                  "logits rows d2h") &&
+           gpu_ok(gpuStreamSynchronize(ctx->stream), "logits rows sync");
 }
 
 /* Strided variant: x_stride > 0 overrides default I stride.

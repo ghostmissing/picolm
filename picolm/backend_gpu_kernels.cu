@@ -1079,6 +1079,108 @@ picolm_q8_0_gemv_rows(picolm_gemv_rows_t rows, const int8_t *xq, const float *xd
     q8_0_gemv_row(y, xq, xd, wrow, I);
 }
 
+/* Small-batch Q8_0 GEMV: NC (2..8) activation rows against R weight rows per
+ * block, so a batch of a few tokens (speculative verify, short chunks) streams
+ * the weights once instead of running a 16-row tensor-core tile that is mostly
+ * padding. Same thread split, block order and reductions as q8_0_gemv_row, so
+ * column c is bit-identical to the S=1 GEMV on row c. With R = 2 each
+ * activation load feeds two weight rows (the activation loads, not the
+ * weights, limit it from NC = 4 on). xq/xd are the [S][I] / [S][I/32] panels
+ * of picolm_quantize_q8_0; y[c * y_stride + o]. */
+template <int NC, int R>
+__global__ void __launch_bounds__(32 * GEMV_WARPS)
+picolm_q8_0_gemv_mc(float *y, const int8_t *xq, const float *xd,
+                    const void *weights, int I, int O, int row_bytes, int y_stride) {
+    const int o0 = (int)gpuBlockIdx_x * R;
+    if (o0 >= O) return;
+    const int lane = (int)(gpuThreadIdx_x & 31);
+    const int warp = (int)(gpuThreadIdx_x >> 5);
+    const int tid  = warp * 32 + lane;
+    const int n_blocks = I / 32;
+    const int kbx0 = tid / GEMV_THREADS_PER_BLK;
+    const int kqs  = GEMV_VDR * (tid % GEMV_THREADS_PER_BLK);
+    const uint8_t *wrow[R];
+#pragma unroll
+    for (int r = 0; r < R; r++)
+        wrow[r] = (const uint8_t *)weights + (size_t)(o0 + r < O ? o0 + r : O - 1) * row_bytes;
+
+    float sumf[R][NC];
+#pragma unroll
+    for (int r = 0; r < R; r++)
+#pragma unroll
+        for (int c = 0; c < NC; c++) sumf[r][c] = 0.0f;
+
+    for (int kbx = kbx0; kbx < n_blocks; kbx += GEMV_BLOCKS_PER_ITER) {
+        float wd[R];
+        int wv[R][GEMV_VDR];
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const uint8_t *b = wrow[r] + (size_t)kbx * GPU_BLOCK_Q8_0_SIZE;
+            wd[r] = gpu_fp16_to_fp32((uint16_t)(b[0] | ((uint16_t)b[1] << 8)));
+#pragma unroll
+            for (int i = 0; i < GEMV_VDR; i++) wv[r][i] = gemv_get_int_b2((const int8_t *)(b + 2), kqs + i);
+        }
+#pragma unroll
+        for (int c = 0; c < NC; c++) {
+            /* The activation blocks are 32-byte aligned: one 8-byte load. */
+            const int2 xv = *(const int2 *)(xq + (size_t)c * I + (size_t)kbx * 32 + 4 * kqs);
+            const float xdv = xd[(size_t)c * n_blocks + kbx];
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                const int acc = gpu_dot4_i8_packed(wv[r][1], xv.y, gpu_dot4_i8_packed(wv[r][0], xv.x, 0));
+                sumf[r][c] += wd[r] * xdv * (float)acc;
+            }
+        }
+    }
+
+    __shared__ float red[R * NC][GEMV_WARPS > 1 ? GEMV_WARPS - 1 : 1][32];
+    if (warp > 0) {
+#pragma unroll
+        for (int r = 0; r < R; r++)
+#pragma unroll
+            for (int c = 0; c < NC; c++) red[r * NC + c][warp - 1][lane] = sumf[r][c];
+    }
+    gpuSyncthreads();
+    if (warp > 0) return;
+#pragma unroll
+    for (int r = 0; r < R; r++)
+#pragma unroll
+    for (int c = 0; c < NC; c++) {
+        float s = sumf[r][c];
+        for (int w = 0; w < GEMV_WARPS - 1; w++) s += red[r * NC + c][w][lane];
+        for (int off = 16; off > 0; off >>= 1) s += gpuShflXorSync(0xFFFFFFFFu, s, off);
+        if (lane == 0 && o0 + r < O) y[(size_t)c * y_stride + o0 + r] = s;
+    }
+}
+
+template <int NC>
+static void q8_0_gemv_mc_go(gpuStream_t stream, int R /* 1 or 2 */, float *y, const int8_t *xq, const float *xd,
+                            const void *weights, int I, int O, int row_bytes, int y_stride) {
+    const dim3 block(32 * GEMV_WARPS);
+    if (R == 1)
+        picolm_q8_0_gemv_mc<NC, 1><<<dim3((unsigned)O), block, 0, stream>>>(y, xq, xd, weights, I, O, row_bytes, y_stride);
+    else
+        picolm_q8_0_gemv_mc<NC, 2><<<dim3((unsigned)((O + 1) / 2)), block, 0, stream>>>(y, xq, xd, weights, I, O, row_bytes, y_stride);
+}
+
+int picolm_q8_0_gemv_mc_launch(gpuStream_t stream, float *y, const int8_t *xq, const float *xd,
+                               const void *weights, int S, int I, int O, int row_bytes, int y_stride) {
+    if (S < 2 || S > PICOLM_Q8_GEMV_MC_MAX || I % 32 != 0 || O < 1) return 0;
+    /* V100, 24B Q8_0, ms per pass at R = 1 / 2 / 4: S=2 38.5 / 40.2 / 40.6,
+     * S=4 42.8 / 41.5 / 45.2, S=8 63.3 / 52.6 / 66.4 (decode 32.8). */
+    const int R = S >= 3 ? 2 : 1;
+    switch (S) {
+    case 2: q8_0_gemv_mc_go<2>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    case 3: q8_0_gemv_mc_go<3>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    case 4: q8_0_gemv_mc_go<4>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    case 5: q8_0_gemv_mc_go<5>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    case 6: q8_0_gemv_mc_go<6>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    case 7: q8_0_gemv_mc_go<7>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    default: q8_0_gemv_mc_go<8>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    }
+    return 1;
+}
+
 /* ================================================================
  * K-quant GEMV (decode, S=1) against Q8_K activations
  * ================================================================
