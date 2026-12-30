@@ -3530,13 +3530,13 @@ int parse_gguf(model_t *m, int max_seq_len) {
                         m->weights.glm5g.nextn_shared_head_norm = ptr;
                     }
                 }
-                /* GLM-4.5 (glm4moe): separate Q/K/V biases and the router's
+                /* Separate Q/K/V biases (qwen2, GLM-4.5) and the glm4moe router's
                  * expert-selection bias (all F32) */
-                else if (cfg->is_glm4moe && strcmp(suffix, "attn_q.bias") == 0 && qtype == GGUF_TYPE_F32) {
+                else if (strcmp(suffix, "attn_q.bias") == 0 && qtype == GGUF_TYPE_F32) {
                     lw->attn_q_bias = ptr;
-                } else if (cfg->is_glm4moe && strcmp(suffix, "attn_k.bias") == 0 && qtype == GGUF_TYPE_F32) {
+                } else if (strcmp(suffix, "attn_k.bias") == 0 && qtype == GGUF_TYPE_F32) {
                     lw->attn_k_bias = ptr;
-                } else if (cfg->is_glm4moe && strcmp(suffix, "attn_v.bias") == 0 && qtype == GGUF_TYPE_F32) {
+                } else if (strcmp(suffix, "attn_v.bias") == 0 && qtype == GGUF_TYPE_F32) {
                     lw->attn_v_bias = ptr;
                 } else if (cfg->is_glm4moe && strcmp(suffix, "exp_probs_b.bias") == 0 && qtype == GGUF_TYPE_F32) {
                     lw->exp_probs_b = ptr;

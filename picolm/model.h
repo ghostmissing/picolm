@@ -399,7 +399,7 @@ typedef struct {
     void *attn_qk_norm_q_dev[MAX_LAYERS]; /* device copy of attn_q_norm_w[l] [head_dim] */
     void *attn_qk_norm_k_dev[MAX_LAYERS]; /* device copy of attn_k_norm_w[l] [head_dim] */
     void *attn_qkv_bias_dev[MAX_LAYERS];  /* GPT-2: [3*dim] F32 */
-    void *attn_q_bias_dev[MAX_LAYERS];    /* glm4moe: [q_dim] F32 */
+    void *attn_q_bias_dev[MAX_LAYERS];    /* qwen2, glm4moe: [q_dim] F32 */
     void *attn_k_bias_dev[MAX_LAYERS];    /* glm4moe: [kv_dim] F32 */
     void *attn_v_bias_dev[MAX_LAYERS];    /* glm4moe: [kv_dim] F32 */
     void *attn_output_bias_dev[MAX_LAYERS];  /* GPT-2: [dim] F32 */
