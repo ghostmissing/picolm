@@ -877,25 +877,30 @@ int qwen_tokenize_should_use(const model_t *m) {
  * `l > slen` test); the next-special scan finds the earliest starting
  * position, regardless of which token matches there. Empty strings are
  * skipped: they never won a longest-match, and no GGUF vocab has one. */
-static int spec_trie_ensure_node(qwen_enc_t *enc, int want) {
-    if (want < enc->spec_n_nodes) return 0;
-    int cap = enc->spec_n_nodes ? enc->spec_n_nodes : 1024;
-    while (cap <= want) cap *= 2;
+/* Grow the node/edge arrays so index `want` is valid. *cap is the allocated
+ * capacity (spec_n_nodes/spec_n_edges are only the used counts), so the
+ * arrays double a handful of times instead of on every insert. */
+static int spec_trie_ensure_node(qwen_enc_t *enc, int want, int *cap) {
+    if (want < *cap) return 0;
+    int nc = *cap ? *cap : 1024;
+    while (nc <= want) nc *= 2;
     struct qwen_spec_node *np = (struct qwen_spec_node *)
-        realloc(enc->spec_nodes, (size_t)cap * sizeof(*np));
+        realloc(enc->spec_nodes, (size_t)nc * sizeof(*np));
     if (!np) return -1;
-    for (int i = enc->spec_n_nodes; i < cap; i++) { np[i].first_edge = -1; np[i].term_id = -1; }
+    for (int i = *cap; i < nc; i++) { np[i].first_edge = -1; np[i].term_id = -1; }
     enc->spec_nodes = np;
+    *cap = nc;
     return 0;
 }
-static int spec_trie_ensure_edge(qwen_enc_t *enc, int want) {
-    if (want < enc->spec_n_edges) return 0;
-    int cap = enc->spec_n_edges ? enc->spec_n_edges : 1024;
-    while (cap <= want) cap *= 2;
+static int spec_trie_ensure_edge(qwen_enc_t *enc, int want, int *cap) {
+    if (want < *cap) return 0;
+    int nc = *cap ? *cap : 1024;
+    while (nc <= want) nc *= 2;
     struct qwen_spec_edge *ep = (struct qwen_spec_edge *)
-        realloc(enc->spec_edges, (size_t)cap * sizeof(*ep));
+        realloc(enc->spec_edges, (size_t)nc * sizeof(*ep));
     if (!ep) return -1;
     enc->spec_edges = ep;
+    *cap = nc;
     return 0;
 }
 static int spec_trie_child(const qwen_enc_t *enc, int node, unsigned char byte) {
@@ -906,7 +911,8 @@ static int spec_trie_child(const qwen_enc_t *enc, int node, unsigned char byte) 
 static int spec_trie_build(qwen_enc_t *enc) {
     for (int b = 0; b < 256; b++) enc->spec_first[b] = -1;
     enc->spec_n_nodes = 0; enc->spec_n_edges = 0;
-    if (spec_trie_ensure_node(enc, 0) != 0) return -1;
+    int cap_nodes = 0, cap_edges = 0;
+    if (spec_trie_ensure_node(enc, 0, &cap_nodes) != 0) return -1;
     enc->spec_n_nodes = 1;
     for (int si = 0; si < enc->n_spec; si++) {
         int id = enc->spec[si];
@@ -917,8 +923,8 @@ static int spec_trie_build(qwen_enc_t *enc) {
             unsigned char byte = (unsigned char)enc->vocab[id][i];
             int child = spec_trie_child(enc, node, byte);
             if (child < 0) {
-                if (spec_trie_ensure_node(enc, enc->spec_n_nodes) != 0) return -1;
-                if (spec_trie_ensure_edge(enc, enc->spec_n_edges) != 0) return -1;
+                if (spec_trie_ensure_node(enc, enc->spec_n_nodes, &cap_nodes) != 0) return -1;
+                if (spec_trie_ensure_edge(enc, enc->spec_n_edges, &cap_edges) != 0) return -1;
                 child = enc->spec_n_nodes++;
                 enc->spec_edges[enc->spec_n_edges].byte = byte;
                 enc->spec_edges[enc->spec_n_edges].child = child;
@@ -1101,6 +1107,7 @@ int qwen_tokenize_init(qwen_enc_t *enc, const model_t *m) {
     /* Index the special tokens for O(walk) matching in encode_n(). */
     if (spec_trie_build(enc) != 0) {
         fprintf(stderr, "ERROR: special-token trie build failed (OOM)\n");
+        qwen_tokenize_free(enc);
         return -1;
     }
 

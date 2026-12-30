@@ -421,7 +421,7 @@ clean:
 	-$(RM) shaders/*.spv
 	-$(RM) test_swa test_swa.exe test_quant test_attn_tiled test_attn_tiled.exe test_attn_diff test_attn_diff.exe
 	-$(RM) tests/test_glm5_ops tests/test_glm5_ops.exe test_glm5_dsa test_glm5_snapshot
-	-$(RM) check_r4_gemv check_iq3xxs_r4 check_iq_gemv
+	-$(RM) check_r4_gemv check_iq3xxs_r4 check_iq_gemv check_spec_trie
 
 # --- GLM-5 operator unit tests (standalone, no model file needed) ---
 # Re-derives hc_pre / KDA / conv1d / MoE-router with plain scalar code and
@@ -1344,6 +1344,16 @@ check-r4-gemv: check_r4_gemv
 .PHONY: check-iq-gemv
 check-iq-gemv: check_iq_gemv
 	./check_iq_gemv
+
+# Special-token prefix trie in qwen_tokenize.c: geometric growth, longest
+# match vs the old memcmp scan, and an injected failure at every realloc.
+# No model file. Add CFLAGS=-fsanitize=address to also check for leaks.
+check_spec_trie: tests/check_spec_trie.c qwen_tokenize.c qwen_tokenize.h
+	$(CC) $(CFLAGS) -I. -o $@ tests/check_spec_trie.c
+
+.PHONY: check-spec-trie
+check-spec-trie: check_spec_trie
+	./check_spec_trie
 
 .PHONY: check-iq3xxs-r4
 check-iq3xxs-r4: check_iq3xxs_r4
