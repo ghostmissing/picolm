@@ -1430,6 +1430,195 @@ int picolm_kquant_gemv_w_launch(int which, gpuStream_t stream, float *y,
     return picolm_kquant_gemv_w_launch_g(which, stream, y, xq, xd, weights, I, O, row_bytes, 1);
 }
 
+/* ---- K-quant GEMV over a few activation rows (S = 2..PICOLM_KQ_GEMV_MC_MAX) ----
+ * Speculative verify and short tail chunks run 2..8 tokens. They used to take
+ * the 64 x 128 tensor-core tiles of picolm_kq_q8_K_matmul_hmma, which are
+ * almost all padding at that size. These kernels are the warp-per-row GEMVs
+ * above with NC accumulators: each weight super-block is decoded once and
+ * dotted with the NC Q8_K activation rows ([S][I] / [S][I/256] panels of
+ * picolm_quantize_q8_K). With R = 2 a warp group takes two weight rows, so
+ * every activation load (and its activation-only DP4A sums) feeds both.
+ * Same lane split, super-block order, wpr and reductions per row as the S=1
+ * kernels, so column c equals the decode GEMV on row c bit for bit.
+ * y[c * ys + o]. */
+#define KQMC_PROLOGUE() \
+    const int lane = (int)(gpuThreadIdx_x & 31), warp = (int)(gpuThreadIdx_x >> 5); \
+    const int o0 = ((int)gpuBlockIdx_x * (GEMVW_ROWS / wpr) + warp / wpr) * R, ws = warp % wpr; \
+    __shared__ float part[R * NC][GEMVW_ROWS]; \
+    if (wpr == 1 && o0 >= O) return; \
+    const int n_super = I / 256; \
+    const uint8_t *wrow[R]; \
+    _Pragma("unroll") for (int r = 0; r < R; r++) \
+        wrow[r] = (const uint8_t *)weights + (size_t)(o0 + r < O ? o0 + r : O - 1) * row_bytes; \
+    float sumf[R][NC]; \
+    _Pragma("unroll") for (int r = 0; r < R; r++) \
+        _Pragma("unroll") for (int c = 0; c < NC; c++) sumf[r][c] = 0.0f
+
+#define KQMC_EPILOGUE() do { \
+    _Pragma("unroll") for (int r = 0; r < R; r++) \
+        _Pragma("unroll") for (int c = 0; c < NC; c++) sumf[r][c] = gemvw_warp_sum(sumf[r][c]); \
+    if (wpr == 1) { \
+        if (lane == 0) \
+            _Pragma("unroll") for (int r = 0; r < R; r++) \
+                if (o0 + r < O) \
+                    _Pragma("unroll") for (int c = 0; c < NC; c++) y[(size_t)c * ys + o0 + r] = sumf[r][c]; \
+        return; \
+    } \
+    if (lane == 0) \
+        _Pragma("unroll") for (int r = 0; r < R; r++) \
+            _Pragma("unroll") for (int c = 0; c < NC; c++) part[r * NC + c][warp] = sumf[r][c]; \
+    gpuSyncthreads(); \
+    if (lane == 0 && ws == 0) \
+        _Pragma("unroll") for (int r = 0; r < R; r++) \
+            if (o0 + r < O) \
+                _Pragma("unroll") for (int c = 0; c < NC; c++) { \
+                    float s_ = sumf[r][c]; \
+                    for (int k = 1; k < wpr; k++) s_ += part[r * NC + c][warp + k]; \
+                    y[(size_t)c * ys + o0 + r] = s_; \
+                } \
+} while (0)
+
+template <int NC, int R, int wpr>
+__global__ void __launch_bounds__(32 * GEMVW_ROWS)
+picolm_q6_K_gemv_mc(float *y, const int8_t *xq, const float *xd, const void *weights,
+                    int I, int O, int row_bytes, int ys) {
+    KQMC_PROLOGUE();
+    const int half = lane >> 4, u = lane & 15, n = u >> 3, h = (u >> 2) & 1, l = 8 * (u & 3);
+    const int p0 = l + 32 * h, p1 = p0 + 64, s0 = 2 * h, s1 = 4 + 2 * h;
+    for (int sb = 2 * ws + half; sb < n_super; sb += 2 * wpr) {
+        int v0a[R], v0b[R], v1a[R], v1b[R], sc0[R], sc1[R];
+        float d[R];
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const uint8_t *b = wrow[r] + (size_t)sb * GPU_BLOCK_Q6_K_SIZE;
+            const uint8_t *qlp = b + 64 * n + 32 * h + l, *qhp = b + 128 + 32 * n + l;
+            const int qla = gemvw_u16x2(qlp), qlb = gemvw_u16x2(qlp + 4);
+            const int qha = gemvw_u16x2(qhp), qhb = gemvw_u16x2(qhp + 4);
+            v0a[r] = (qla & 0x0F0F0F0F) | (((qha >> s0) & 0x03030303) << 4);
+            v0b[r] = (qlb & 0x0F0F0F0F) | (((qhb >> s0) & 0x03030303) << 4);
+            v1a[r] = ((qla >> 4) & 0x0F0F0F0F) | (((qha >> s1) & 0x03030303) << 4);
+            v1b[r] = ((qlb >> 4) & 0x0F0F0F0F) | (((qhb >> s1) & 0x03030303) << 4);
+            const int8_t *sc = (const int8_t *)(b + 192 + 8 * n);
+            sc0[r] = sc[p0 >> 4]; sc1[r] = sc[p1 >> 4];
+            d[r] = gpu_fp16_to_fp32(*(const uint16_t *)(b + 208));
+        }
+#pragma unroll
+        for (int c = 0; c < NC; c++) {
+            const int8_t *q8 = xq + (size_t)c * I + (size_t)sb * 256 + 128 * n;
+            const int2 a0 = *(const int2 *)(q8 + p0), a1 = *(const int2 *)(q8 + p1);
+            const float xdv = xd[(size_t)c * n_super + sb];
+            /* (q - 32) . a = q . a - 32 * sum(a) */
+            const int m0 = 32 * gpu_dot4_i8_packed(0x01010101, a0.y, gpu_dot4_i8_packed(0x01010101, a0.x, 0));
+            const int m1 = 32 * gpu_dot4_i8_packed(0x01010101, a1.y, gpu_dot4_i8_packed(0x01010101, a1.x, 0));
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                const int d0 = gpu_dot4_i8_packed(v0b[r], a0.y, gpu_dot4_i8_packed(v0a[r], a0.x, 0)) - m0;
+                const int d1 = gpu_dot4_i8_packed(v1b[r], a1.y, gpu_dot4_i8_packed(v1a[r], a1.x, 0)) - m1;
+                sumf[r][c] += d[r] * xdv * (float)(d0 * sc0[r] + d1 * sc1[r]);
+            }
+        }
+    }
+    KQMC_EPILOGUE();
+}
+
+template <int Q5, int NC, int R, int wpr>
+__global__ void __launch_bounds__(32 * GEMVW_ROWS)
+picolm_q45_K_gemv_mc(float *y, const int8_t *xq, const float *xd, const void *weights,
+                     int I, int O, int row_bytes, int ys) {
+    KQMC_PROLOGUE();
+    const int bsz = Q5 ? GPU_BLOCK_Q5_K_SIZE : GPU_BLOCK_Q4_K_SIZE;
+    const int half = lane >> 4, u = lane & 15, c4 = u >> 2, l = 8 * (u & 3);
+    for (int sb = 2 * ws + half; sb < n_super; sb += 2 * wpr) {
+        int v0a[R], v0b[R], v1a[R], v1b[R], sc0[R], mn0[R], sc1[R], mn1[R];
+        float d[R], dmin[R];
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const uint8_t *b = wrow[r] + (size_t)sb * bsz;
+            const uint4 hd = *(const uint4 *)b;
+            const uint2 qs = *(const uint2 *)(b + (Q5 ? 48 : 16) + 32 * c4 + l);
+            v0a[r] = (int)(qs.x & 0x0F0F0F0Fu); v0b[r] = (int)(qs.y & 0x0F0F0F0Fu);
+            v1a[r] = (int)((qs.x >> 4) & 0x0F0F0F0Fu); v1b[r] = (int)((qs.y >> 4) & 0x0F0F0F0Fu);
+            if (Q5) {
+                const uint2 qh = *(const uint2 *)(b + 16 + l);
+                v0a[r] |= (int)(((qh.x >> (2 * c4)) & 0x01010101u) << 4);
+                v0b[r] |= (int)(((qh.y >> (2 * c4)) & 0x01010101u) << 4);
+                v1a[r] |= (int)(((qh.x >> (2 * c4 + 1)) & 0x01010101u) << 4);
+                v1b[r] |= (int)(((qh.y >> (2 * c4 + 1)) & 0x01010101u) << 4);
+            }
+            gemvw_scale_min(2 * c4, hd.y, hd.z, hd.w, &sc0[r], &mn0[r]);
+            gemvw_scale_min(2 * c4 + 1, hd.y, hd.z, hd.w, &sc1[r], &mn1[r]);
+            d[r]    = gpu_fp16_to_fp32((uint16_t)(hd.x & 0xFFFF));
+            dmin[r] = gpu_fp16_to_fp32((uint16_t)(hd.x >> 16));
+        }
+#pragma unroll
+        for (int c = 0; c < NC; c++) {
+            const int8_t *q8 = xq + (size_t)c * I + (size_t)sb * 256 + 64 * c4 + l;
+            const int2 a0 = *(const int2 *)q8, a1 = *(const int2 *)(q8 + 32);
+            const float xdv = xd[(size_t)c * n_super + sb];
+            const int m0 = gpu_dot4_i8_packed(0x01010101, a0.y, gpu_dot4_i8_packed(0x01010101, a0.x, 0));
+            const int m1 = gpu_dot4_i8_packed(0x01010101, a1.y, gpu_dot4_i8_packed(0x01010101, a1.x, 0));
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                const int d0 = gpu_dot4_i8_packed(v0b[r], a0.y, gpu_dot4_i8_packed(v0a[r], a0.x, 0));
+                const int d1 = gpu_dot4_i8_packed(v1b[r], a1.y, gpu_dot4_i8_packed(v1a[r], a1.x, 0));
+                sumf[r][c] += xdv * (d[r] * (float)(d0 * sc0[r] + d1 * sc1[r]) -
+                                     dmin[r] * (float)(m0 * mn0[r] + m1 * mn1[r]));
+            }
+        }
+    }
+    KQMC_EPILOGUE();
+}
+#undef KQMC_PROLOGUE
+#undef KQMC_EPILOGUE
+
+template <int NC, int R>
+static void kq_gemv_mc_go(int which, int wpr, gpuStream_t stream, float *y, const int8_t *xq, const float *xd,
+                          const void *weights, int I, int O, int row_bytes, int ys) {
+    const int rows = R * (GEMVW_ROWS / wpr);   /* weight rows per block */
+    const dim3 grid((unsigned)((O + rows - 1) / rows));
+#define KQMC_GO(K, ...) \
+    (wpr == 1 ? K<__VA_ARGS__ 1><<<grid, 32 * GEMVW_ROWS, 0, stream>>>(y, xq, xd, weights, I, O, row_bytes, ys) : \
+     wpr == 2 ? K<__VA_ARGS__ 2><<<grid, 32 * GEMVW_ROWS, 0, stream>>>(y, xq, xd, weights, I, O, row_bytes, ys) : \
+                K<__VA_ARGS__ 4><<<grid, 32 * GEMVW_ROWS, 0, stream>>>(y, xq, xd, weights, I, O, row_bytes, ys))
+    if (which == 6) KQMC_GO(picolm_q6_K_gemv_mc, NC, R,);
+    else if (which == 5) KQMC_GO(picolm_q45_K_gemv_mc, 1, NC, R,);
+    else KQMC_GO(picolm_q45_K_gemv_mc, 0, NC, R,);
+#undef KQMC_GO
+}
+
+template <int NC>
+static void kq_gemv_mc_r(int which, int wpr, int R, gpuStream_t stream, float *y, const int8_t *xq, const float *xd,
+                         const void *weights, int I, int O, int row_bytes, int ys) {
+    if (R == 2) kq_gemv_mc_go<NC, 2>(which, wpr, stream, y, xq, xd, weights, I, O, row_bytes, ys);
+    else kq_gemv_mc_go<NC, 1>(which, wpr, stream, y, xq, xd, weights, I, O, row_bytes, ys);
+}
+
+int picolm_kquant_gemv_mc_launch(int which, gpuStream_t stream, float *y, const int8_t *xq, const float *xd,
+                                 const void *weights, int S, int I, int O, int row_bytes, int ys) {
+    if ((which != 4 && which != 5 && which != 6) || S < 2 || S > PICOLM_KQ_GEMV_MC_MAX ||
+        I % 256 != 0 || O < 1) return 0;
+    /* The decode kernels' wpr, so the reductions (and the results) match them. */
+    const int wpr = which == 6 ? (O <= 2048 ? 2 : 4) : (I >= 8192 || O <= 2048 ? 2 : 1);
+    /* Weight rows per warp group. V100, ms per pass for R = 1 / 2 against
+     * 0.177 (Q6_K) and 0.129 (Q4_K) for S=1, 5120 x 32768:
+     *   Q6_K S=2 0.194 / 0.184, S=4 0.240 / 0.216, S=8 0.393 / 0.320;
+     *   Q4_K S=2 0.144 / 0.157, S=4 0.205 / 0.191, S=8 0.336 / 0.334;
+     *   Q5_K R = 2 was slower at S=4, 6 and 7. With wpr 2 (32768 x 5120,
+     *   S=4) R = 2 won for all three: Q6_K 0.324 -> 0.233, Q4_K 0.270 ->
+     *   0.215, Q5_K 0.278 -> 0.237. */
+    const int R = which == 6 || wpr > 1 || (which == 4 && S >= 4) ? 2 : 1;
+    switch (S) {
+    case 2: kq_gemv_mc_r<2>(which, wpr, R, stream, y, xq, xd, weights, I, O, row_bytes, ys); break;
+    case 3: kq_gemv_mc_r<3>(which, wpr, R, stream, y, xq, xd, weights, I, O, row_bytes, ys); break;
+    case 4: kq_gemv_mc_r<4>(which, wpr, R, stream, y, xq, xd, weights, I, O, row_bytes, ys); break;
+    case 5: kq_gemv_mc_r<5>(which, wpr, R, stream, y, xq, xd, weights, I, O, row_bytes, ys); break;
+    case 6: kq_gemv_mc_r<6>(which, wpr, R, stream, y, xq, xd, weights, I, O, row_bytes, ys); break;
+    case 7: kq_gemv_mc_r<7>(which, wpr, R, stream, y, xq, xd, weights, I, O, row_bytes, ys); break;
+    default: kq_gemv_mc_r<8>(which, wpr, R, stream, y, xq, xd, weights, I, O, row_bytes, ys); break;
+    }
+    return 1;
+}
+
 /* ---- MoE decode from VRAM-resident experts ----
  * One token, K routed experts, no host round trip: the router logits stay on
  * the device, picolm_moe_topk_kernel picks the experts, and each projection

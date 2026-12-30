@@ -1775,9 +1775,9 @@ picolm_gpu_matmul(picolm_gpu_tensor_t *t, float *y, const float *x, int S, int d
 /* K-quant / IQ6_K prefill on Volta tensor cores: Q8_K-quantise the S
  * activation rows (same quantiser as the GEMVs), then
  * picolm_iq6_k_q8_K_matmul_hmma or picolm_kq_q8_K_matmul_hmma. */
+/* Q8_K-quantise S activation rows into ctx->q8_xq / q8_xd / q8_k_bsums. */
 static int
-kquant_hmma_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
-               const float *x_dev, int S, int I, int O, int ys, int x_stride) {
+q8_K_quantize_rows(gpu_device_ctx_t *ctx, const float *x_dev, int S, int I, int x_stride) {
     const int n_super = I / 256;
     size_t qs_bytes    = (size_t)S * I;
     size_t d_bytes     = (size_t)S * n_super * sizeof(float);
@@ -1793,7 +1793,36 @@ kquant_hmma_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
     }
     picolm_quantize_q8_K<<<dim3((unsigned)n_super, (unsigned)S), 256, 0, ctx->stream>>>(
         ctx->q8_xd, ctx->q8_xq, ctx->q8_k_bsums, x_dev, I, S, x_stride);
-    if (!gpu_ok(gpuGetLastError(), "q8_K quantize (k-quant hmma)")) return 0;
+    return gpu_ok(gpuGetLastError(), "q8_K quantize (rows)");
+}
+
+/* Q4_K / Q5_K / Q6_K with S = 2..PICOLM_KQ_GEMV_MC_MAX rows (speculative
+ * verify, short chunks): the decode GEMV over all rows in one weight pass
+ * instead of a 64 x 128 tensor-core tile that is mostly padding. Each row's
+ * result equals the S=1 GEMV on that row. Returns 0 to let the caller fall
+ * back. */
+static int
+kquant_gemv_mc_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
+                   const float *x_dev, int S, int I, int O, int ys, int x_stride) {
+    const int which = t->qtype == GGUF_TYPE_Q4_K ? 4 : t->qtype == GGUF_TYPE_Q5_K ? 5
+                    : t->qtype == GGUF_TYPE_Q6_K ? 6 : 0;
+    if (!which || S < 2 || S > PICOLM_KQ_GEMV_MC_MAX || I % 256 != 0 || O < 8 ||
+        picolm_gpu_no_gemv() || (x_stride > 0 && x_stride < I)) return 0;
+    if (!q8_K_quantize_rows(ctx, x_dev, S, I, x_stride)) return 0;
+    gpu_dispatch_print("matmul_kq_gemv_mc_dev");
+    int _ps = picolm_gpu_prof_slot("gemv_mc_kquant");
+    picolm_gpu_prof_begin(ctx->device);
+    const int ok = picolm_kquant_gemv_mc_launch(which, ctx->stream, y_dev, ctx->q8_xq, ctx->q8_xd,
+                                                t->weights, S, I, O, (int)t->row_bytes, ys);
+    picolm_gpu_prof_end(_ps);
+    return ok && gpu_ok(gpuGetLastError(), "kquant gemv mc (dev)");
+}
+
+static int
+kquant_hmma_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
+               const float *x_dev, int S, int I, int O, int ys, int x_stride) {
+    const int n_super = I / 256;
+    if (!q8_K_quantize_rows(ctx, x_dev, S, I, x_stride)) return 0;
     dim3 grid((unsigned)((O + 63) / 64), (unsigned)((S + 127) / 128));
     if (t->qtype == GGUF_TYPE_IQ6_K) {
         gpu_dispatch_print("matmul_iq6_hmma_dev");
@@ -2374,6 +2403,9 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
      * used to be the only way in (see the host path). */
     if (S == 1 && O >= 8 && I % 256 == 0 && kquant_which(t->qtype) && !picolm_gpu_no_gemv() &&
         kquant_gemv_dev(ctx, t, y_dev, x_dev, I, O, ys, x_stride, kquant_which(t->qtype), 1))
+        return 1;
+    /* 2..8 tokens through Q4_K/Q5_K/Q6_K: the GEMV over all rows. */
+    if (S >= 2 && S <= PICOLM_KQ_GEMV_MC_MAX && kquant_gemv_mc_dev(ctx, t, y_dev, x_dev, S, I, O, ys, x_stride))
         return 1;
     /* K-quant prefill (S > 1) on Volta tensor cores. PICOLM_NO_Q8_HMMA=1
      * keeps the paths below. */
