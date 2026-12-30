@@ -431,7 +431,7 @@ static void usage(const char *prog) {
     fprintf(stderr, "                 tokens are verified in one batched forward. Greedy (-t 0),\n");
     fprintf(stderr, "                 CPU path, attention-only models; output equals plain decoding\n");
     fprintf(stderr, "  --spec-draft <N>  Max drafted tokens per batch (default: 7)\n");
-    fprintf(stderr, "  --spec-ngram <MIN[:MAX]>  N-gram sizes the drafter matches (default: 2:5)\n");
+    fprintf(stderr, "  --spec-ngram <MIN[:MAX]>  N-gram sizes the drafter matches, 1..8 (default: 2:5)\n");
     fprintf(stderr, "  --spec-verify-seq  Debug: verify drafts one token at a time (decode numerics,\n");
     fprintf(stderr, "                 output byte-identical to plain decoding, no speedup)\n");
     fprintf(stderr, "  --cache <file> KV cache file (saves/loads prompt state)\n");

@@ -81,6 +81,7 @@ static void ng_destroy(spec_drafter_t *d) {
 
 spec_drafter_t *spec_drafter_ngram_create(int n_min, int n_max) {
     if (n_min < 1) n_min = 1;
+    if (n_min > NG_MAX_N) n_min = NG_MAX_N;
     if (n_max > NG_MAX_N) n_max = NG_MAX_N;
     if (n_max < n_min) n_max = n_min;
     spec_drafter_t *d = (spec_drafter_t *)calloc(1, sizeof(*d));
