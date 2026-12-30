@@ -5,8 +5,12 @@
 #ifdef PICOLM_GPU
 #include "backend_gpu.h"
 #endif
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Row buffer: a batch plus the replayed prefix in front of it (see rec below). */
+#define SPEC_MAX_ROWS (2 * (SPEC_MAX_DRAFT + 1))
 
 struct spec_engine {
     model_t        *m;
@@ -20,14 +24,30 @@ struct spec_engine {
     int             n_hist, cap_hist;
     /* the current batch: rows[i] are the logits after batch token i;
      * draft[i] is the drafted token that row i+1 was computed for */
-    float          *rows;          /* [SPEC_MAX_DRAFT + 1][vocab] */
-    float          *xrows;         /* [SPEC_MAX_DRAFT + 1][dim] residuals */
+    int             nrow;          /* SPEC_MAX_DRAFT + 1, or SPEC_MAX_ROWS with rec */
+    float          *rows;          /* [nrow][vocab] */
+    float          *xrows;         /* 2 x [nrow][dim]: residuals + normed */
     int             draft[SPEC_MAX_DRAFT];
     int             n_draft;       /* drafted tokens in the current batch */
     int             cur;           /* row handed out last */
+    int             pre;           /* rows in front of the batch (replayed prefix) */
+    /* Recurrent (SSM) target: a batch advances the state over every row,
+     * rejected drafts included. Before a batch the state is snapshotted;
+     * after a rejection it is restored, and the committed tokens since the
+     * snapshot are run again in front of the next batch, in the same
+     * forward. */
+    int             rec;
+    int             btok[SPEC_MAX_ROWS];  /* tokens forwarded since the snapshot */
+    int             snap_pos;
+    uint8_t        *snap_host;     /* host snapshot (CPU path) */
+    size_t          snap_size;
+    void           *snap_dev;      /* device snapshot (GPU-resident state) */
+    size_t          snap_dev_size;
+    int             snap_dev_failed;
     /* stats */
     long            n_batches, n_drafted, n_accepted, n_plain, n_committed;
     long            n_gpu_seq;     /* GPU batches verified row by row (no all-rows path) */
+    long            n_replayed, n_replay_fwd;
 };
 
 int spec_supported(const model_t *m, float temperature, char *why, size_t why_len) {
@@ -35,14 +55,12 @@ int spec_supported(const model_t *m, float temperature, char *why, size_t why_le
     const char *r = NULL;
     if (temperature > 0.0f)
         r = "needs greedy sampling (--temp 0)";
-    else if (model_has_recurrent_state(m))
-        r = "model has recurrent (SSM / linear-attention) state; a rejected draft would leave it advanced";
+    else if (model_has_recurrent_state(m) && !c->has_ssm)
+        r = "recurrent state of this architecture has no snapshot/rollback for verify yet";
     else if (c->is_gemma4 || c->is_qwen4 || c->is_gemma3n || c->is_muse_glimmer ||
              c->is_deepseek2 || c->is_glm5 || c->is_gpt2 || c->is_gptneox ||
              c->is_spark25 || c->is_ergo || c->is_deepseek41 || c->is_sensenova_loop)
         r = "architecture has no all-rows batched forward yet";
-    else if (c->n_mtp_layers > 0)
-        r = "models with MTP layers are not supported yet";
 #ifdef PICOLM_GPU
     else if (m->gpu.active && !m->gpu.kv_active)
         r = "GPU weights without a device KV cache have no all-rows batched forward";
@@ -149,10 +167,17 @@ spec_engine_t *spec_create(model_t *m, spec_drafter_t *d, int max_draft) {
     e->drafter = d;
     e->max_draft = max_draft;
     e->vocab = m->config.vocab_size;
-    const size_t nrow = (size_t)SPEC_MAX_DRAFT + 1;
+    e->rec = m->config.has_ssm;
+    e->nrow = e->rec ? SPEC_MAX_ROWS : SPEC_MAX_DRAFT + 1;
+    const size_t nrow = (size_t)e->nrow;
     e->rows  = (float *)malloc(nrow * (size_t)e->vocab * sizeof(float));
     e->xrows = (float *)malloc(2 * nrow * (size_t)m->config.n_embd * sizeof(float));
     if (!e->rows || !e->xrows) { spec_free(e); return NULL; }
+    if (e->rec) {
+        e->snap_size = model_recurrent_state_size(m);
+        e->snap_host = (uint8_t *)malloc(e->snap_size ? e->snap_size : 1);
+        if (!e->snap_host) { spec_free(e); return NULL; }
+    }
     return e;
 }
 
@@ -172,7 +197,106 @@ void spec_set_history(spec_engine_t *e, const int *tokens, int n) {
     e->n_hist = 0;
     e->n_draft = 0;
     e->cur = 0;
+    e->pre = 0;
     for (int i = 0; i < n; i++) if (hist_push(e, tokens[i])) break;
+}
+
+#ifdef PICOLM_GPU
+/* Device-resident SSM state: copy every layer's recurrent and conv state
+ * to (save) or from the snapshot buffer, on the compute stream. Returns 0,
+ * or -1 when the state is not fully on the device (the host path is used). */
+static int rec_dev_copy(spec_engine_t *e, int save) {
+    model_t *m = e->m;
+    const model_config_t *c = &m->config;
+    if (e->snap_dev_failed) return -1;
+    const int conv_dim = 2 * c->ssm_d_state * c->ssm_n_group + c->ssm_d_inner;
+    const size_t ssz = (size_t)c->ssm_dt_rank * c->ssm_d_state * c->ssm_d_state * sizeof(float);
+    const size_t csz = (size_t)(c->ssm_d_conv - 1) * (size_t)conv_dim * sizeof(float);
+    if (!e->snap_dev) {
+        size_t total = 0;
+        for (int l = 0; l < c->n_layers; l++) {
+            if (m->weights.layers[l].is_attn_layer) continue;
+            if (!m->gpu.ssm_state_dev[l] || !m->gpu.ssm_conv_state_dev[l]) { e->snap_dev_failed = 1; return -1; }
+            total += ssz + csz;
+        }
+        if (!total || !(e->snap_dev = picolm_gpu_alloc_device(total, m->gpu.device))) {
+            e->snap_dev_failed = 1;
+            return -1;
+        }
+        e->snap_dev_size = total;
+    }
+    uint8_t *buf = (uint8_t *)e->snap_dev;
+    size_t off = 0;
+    for (int l = 0; l < c->n_layers; l++) {
+        if (m->weights.layers[l].is_attn_layer) continue;
+        void *st = m->gpu.ssm_state_dev[l], *cv = m->gpu.ssm_conv_state_dev[l];
+        int ok = save ? picolm_gpu_memcpy_async(buf + off, st, ssz, 0, m->gpu.device) &&
+                        picolm_gpu_memcpy_async(buf + off + ssz, cv, csz, 0, m->gpu.device)
+                      : picolm_gpu_memcpy_async(st, buf + off, ssz, 0, m->gpu.device) &&
+                        picolm_gpu_memcpy_async(cv, buf + off + ssz, csz, 0, m->gpu.device);
+        if (!ok) return -2;
+        off += ssz + csz;
+    }
+    return 0;
+}
+#endif
+
+/* Snapshot (save=1) or restore (save=0) the target's recurrent state. */
+static int rec_state(spec_engine_t *e, int save) {
+    model_t *m = e->m;
+#ifdef PICOLM_GPU
+    if (e->gpu && m->gpu.kv_active) {
+        int rc = rec_dev_copy(e, save);
+        if (rc == 0) return 0;
+        if (rc < -1) return -1;
+    }
+#endif
+    size_t n = save ? model_recurrent_state_save(m, e->snap_host, e->snap_size)
+                    : model_recurrent_state_restore(m, e->snap_host, e->snap_size);
+    return n == e->snap_size ? 0 : -1;
+}
+
+/* Forward tokens[0..n) at start into e->rows (all rows), batched or, with
+ * seq_verify, one decode step per row. */
+static int spec_run(spec_engine_t *e, const int *tokens, int n, int start) {
+    model_t *m = e->m;
+    const int vocab = e->vocab;
+    if (e->seq_verify) {
+        for (int i = 0; i < n; i++) {
+            float *l = spec_decode_one(m, e->gpu, tokens[i], start + i);
+            if (!l) return -1;
+            memcpy(e->rows + (size_t)i * vocab, l, (size_t)vocab * sizeof(float));
+        }
+        return 0;
+    }
+    int seq = 0;
+    if (spec_forward_rows_x(m, e->gpu, tokens, n, start, e->rows, e->xrows,
+                            e->xrows + (size_t)e->nrow * m->config.n_embd, &seq))
+        return -1;
+    e->n_gpu_seq += seq;
+    return 0;
+}
+
+/* Committed tokens the recurrent state must be rolled back to: the snapshot
+ * plus btok[0..r). 0 when the state already matches the committed history. */
+static int rec_pending(const spec_engine_t *e) {
+    if (!e->rec || e->n_draft <= 0 || e->cur >= e->n_draft) return 0;
+    return e->pre + e->cur + 1;
+}
+
+int spec_sync_state(spec_engine_t *e) {
+    if (!e) return 0;
+    int r = rec_pending(e);
+    e->n_draft = 0;
+    e->cur = 0;
+    e->pre = 0;
+    if (!r) return 0;
+    int toks[SPEC_MAX_ROWS];
+    memcpy(toks, e->btok, (size_t)r * sizeof(int));
+    if (rec_state(e, 0)) return -1;
+    e->n_replayed += r;
+    e->n_replay_fwd++;
+    return spec_run(e, toks, r, e->snap_pos);
 }
 
 float *spec_advance(spec_engine_t *e, int token, int pos, int max_pos) {
@@ -186,44 +310,57 @@ float *spec_advance(spec_engine_t *e, int token, int pos, int max_pos) {
     if (e->cur < e->n_draft && e->draft[e->cur] == token) {
         e->cur++;
         e->n_accepted++;
-        return e->rows + (size_t)e->cur * vocab;
+        return e->rows + (size_t)(e->pre + e->cur) * vocab;
+    }
+
+    /* A recurrent target ran the rejected rows too: restore the snapshot
+     * and run the r committed tokens since it in front of this batch. */
+    int batch[SPEC_MAX_ROWS];
+    int r = rec_pending(e);
+    if (r) {
+        memcpy(batch, e->btok, (size_t)r * sizeof(int));
+        if (e->snap_pos + r != pos) return NULL;    /* cannot happen */
+        if (rec_state(e, 0)) return NULL;
+        e->n_replayed += r;
     }
     e->n_draft = 0;
     e->cur = 0;
+    e->pre = 0;
+    const int ub = e->gpu ? picolm_prefill_ubatch() : SPEC_MAX_ROWS;
+    if (r && (r > SPEC_MAX_DRAFT || r + 1 + e->max_draft > ub)) {
+        /* Too long to share a forward with a full batch: replay alone. */
+        if (spec_run(e, batch, r, e->snap_pos)) return NULL;
+        e->n_replay_fwd++;
+        r = 0;
+    }
 
     int k = e->max_draft;
     if (max_pos > m->config.max_seq_len) max_pos = m->config.max_seq_len;
     if (pos + 1 + k > max_pos) k = max_pos - pos - 1;
-    if (e->gpu && k + 1 > picolm_prefill_ubatch()) k = picolm_prefill_ubatch() - 1;  /* one device ubatch */
+    if (k + 1 + r > ub) k = ub - 1 - r;                     /* one device ubatch */
     if (k > 0) k = e->drafter->draft(e->drafter, e->hist, e->n_hist, e->draft, k);
     if (k <= 0) {
         e->n_plain++;
-        return spec_decode_one(m, e->gpu, token, pos);
+        if (!r) return spec_decode_one(m, e->gpu, token, pos);
+        batch[r] = token;
+        if (spec_run(e, batch, r + 1, pos - r)) return NULL;
+        return e->rows + (size_t)r * vocab;
     }
 
-    int batch[SPEC_MAX_DRAFT + 1];
-    batch[0] = token;
-    memcpy(batch + 1, e->draft, (size_t)k * sizeof(int));
-    const size_t nrow = (size_t)SPEC_MAX_DRAFT + 1;
-    if (e->seq_verify) {
-        /* Same accept logic, decode numerics: isolates the engine from
-         * batched-vs-single-token rounding differences. No speedup. */
-        for (int i = 0; i <= k; i++) {
-            float *l = spec_decode_one(m, e->gpu, batch[i], pos + i);
-            if (!l) return NULL;
-            memcpy(e->rows + (size_t)i * vocab, l, (size_t)vocab * sizeof(float));
-        }
-    } else {
-        int seq = 0;
-        if (spec_forward_rows_x(m, e->gpu, batch, k + 1, pos, e->rows, e->xrows,
-                                e->xrows + nrow * m->config.n_embd, &seq))
-            return NULL;
-        e->n_gpu_seq += seq;
+    if (e->rec && !r) {
+        if (rec_state(e, 1)) return NULL;
+        e->snap_pos = pos;
     }
+    batch[r] = token;
+    memcpy(batch + r + 1, e->draft, (size_t)k * sizeof(int));
+    const int n = r + 1 + k;
+    if (spec_run(e, batch, n, pos - r)) return NULL;
+    if (e->rec) memcpy(e->btok, batch, (size_t)n * sizeof(int));
+    e->pre = r;
     e->n_draft = k;
     e->n_batches++;
     e->n_drafted += k;
-    return e->rows;
+    return e->rows + (size_t)r * vocab;
 }
 
 void spec_set_seq_verify(spec_engine_t *e, int on) { e->seq_verify = on; }
@@ -241,6 +378,9 @@ void spec_print_stats(const spec_engine_t *e, FILE *f) {
     if (e->n_gpu_seq)
         fprintf(f, "spec[%s]: %ld GPU batches verified row by row (no all-rows forward for them)\n",
                 e->drafter->name, e->n_gpu_seq);
+    if (e->rec)
+        fprintf(f, "spec[%s]: recurrent state rolled back, %ld tokens replayed (%ld in forwards of their own)\n",
+                e->drafter->name, e->n_replayed, e->n_replay_fwd);
 }
 
 void spec_free(spec_engine_t *e) {
@@ -249,5 +389,9 @@ void spec_free(spec_engine_t *e) {
     free(e->hist);
     free(e->rows);
     free(e->xrows);
+    free(e->snap_host);
+#ifdef PICOLM_GPU
+    if (e->snap_dev) picolm_gpu_free_device(e->snap_dev, e->m->gpu.device);
+#endif
     free(e);
 }
