@@ -295,6 +295,36 @@ int picolm_gpu_ssm_gated_norm_dev(float *final_output_dev,
                                    int head_v_dim, int n_v_heads, float eps,
                                    int device);
 
+/* Single-token decode SSM, fewer launches, same results (each 0 = not done,
+ * nothing written: use the separate calls above).
+ * _ab_f32_dev: both F32 alpha/beta vecdots in one launch.
+ * _recurrence_dec_dev: picolm_gpu_ssm_recurrence_pipeline_dev with the Q/K
+ *   l2norm (eps, q_scale), V gathered through v_map_dev (NULL = identity) and
+ *   gate/beta from the raw alpha/beta folded in; q/k/v are not modified.
+ * _gated_norm_zmap_dev: picolm_gpu_ssm_gated_norm_dev reading xb2 head h at
+ *   xb2_map_dev[h] (NULL = identity). */
+/* Decode attention: RoPE / QK-norm of Q and K in one launch, same results as
+ * the two picolm_gpu_rope_apply / picolm_gpu_rmsnorm_batched calls (in place;
+ * device weights only). 0 = not done. */
+int picolm_gpu_rope_apply_qk(float *q, int n_heads, float *k, int n_kv_heads, int head_dim,
+                             const float *cos_tbl, const float *sin_tbl,
+                             int half_dim, int rope_type, int device);
+int picolm_gpu_rmsnorm_qk_dev(float *q, const float *wq_dev, int n_heads, float *k, const float *wk_dev,
+                              int n_kv_heads, int head_dim, float eps, int device);
+int picolm_gpu_ssm_ab_f32_dev(float *alpha_out_dev, float *beta_out_dev, const float *x_dev,
+                              const float *alpha_w_dev, const float *beta_w_dev,
+                              int dim, int n_v_heads, const int *head_map_dev, int device);
+int picolm_gpu_ssm_recurrence_dec_dev(void *ssm_state_dev, const float *q_conv_dev, const float *k_conv_dev,
+                                      const float *v_conv_dev, const int *v_map_dev,
+                                      const float *alpha_raw_dev, const float *beta_raw_dev,
+                                      const float *ssm_a_w_dev, const float *ssm_dt_w_dev,
+                                      float *ssm_output_dev, int n_v_heads, int d_state, int head_v_dim,
+                                      int repeat, float q_scale, float l2_eps, int device);
+int picolm_gpu_ssm_gated_norm_zmap_dev(float *final_output_dev, const float *ssm_output_dev,
+                                       const float *xb2_dev, const int *xb2_map_dev,
+                                       const float *norm_w_dev, const int *head_map_dev,
+                                       int head_v_dim, int n_v_heads, float eps, int device);
+
 /* SSM gated normalization, host-side wrapper (non-pipelined).
  * Takes CPU pointers, does its own H2D/D2H/sync. For use from
  * ssm_forward() when the pipeline is not active. */

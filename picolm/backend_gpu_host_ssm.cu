@@ -1805,3 +1805,203 @@ picolm_gpu_ssm_chunked_recurrence(const float *conv_batch_host,
 #endif
 }
 
+
+/* ---- Single-token SSM decode, fewer launches ----
+ * The three entry points below replace seven launches of the decode SSM block
+ * (alpha vecdot, beta vecdot, gate/beta, Q l2norm, K l2norm, V head permute,
+ * z head permute) with two, and compute the same float ops in the same order
+ * as the kernels they replace, so decode output is unchanged. */
+
+/* alpha and beta of the F32 ssm_alpha/ssm_beta in one launch: blockIdx.y = 0
+ * alpha, 1 beta. Same body as picolm_f32_gemv_block (128 threads, float4
+ * loads, double partial sums). */
+__global__ void __launch_bounds__(128)
+picolm_ssm_ab_f32_kernel(float *ya, float *yb, const float *x, const float *wa, const float *wb,
+                         int I, int O, const int *row_map) {
+    __shared__ double part[4];
+    const int o = (int)gpuBlockIdx_x, tid = (int)gpuThreadIdx_x;
+    if (o >= O) return;
+    const float *w = gpuBlockIdx_y ? wb : wa;
+    float *y = gpuBlockIdx_y ? yb : ya;
+    const int row = row_map ? row_map[o] : o;
+    const float4 *wr = (const float4 *)(w + (size_t)row * I), *xr = (const float4 *)x;
+    double a = 0.0;
+    for (int i = tid; i < I / 4; i += 128) {
+        const float4 w0 = wr[i], x0 = xr[i];
+        a += (double)(w0.x * x0.x) + (double)(w0.y * x0.y) + (double)(w0.z * x0.z) + (double)(w0.w * x0.w);
+    }
+    for (int m = 16; m > 0; m >>= 1) a += gpuShflDownSync(0xFFFFFFFFu, a, m, 32);
+    if ((tid & 31) == 0) part[tid >> 5] = a;
+    gpuSyncthreads();
+    if (tid == 0) y[o] = (float)(part[0] + part[1] + part[2] + part[3]);
+}
+
+extern "C" int
+picolm_gpu_ssm_ab_f32_dev(float *alpha_out_dev, float *beta_out_dev, const float *x_dev,
+                          const float *alpha_w_dev, const float *beta_w_dev,
+                          int dim, int n_v_heads, const int *head_map_dev, int device) {
+    if (n_v_heads < 1 || dim < 4 || dim % 4) return 0;
+    if (((uintptr_t)x_dev | (uintptr_t)alpha_w_dev | (uintptr_t)beta_w_dev) & 15) return 0;
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    picolm_ssm_ab_f32_kernel<<<dim3((unsigned)n_v_heads, 2, 1), 128, 0, ctx->stream>>>(
+        alpha_out_dev, beta_out_dev, x_dev, alpha_w_dev, beta_w_dev, dim, n_v_heads, head_map_dev);
+    return gpu_ok(gpuGetLastError(), "ssm alpha/beta f32 (dev)");
+}
+
+/* picolm_ssm_recurrence_warp_kernel with its inputs prepared in the same
+ * block: Q and K of the head's k-head are L2-normalised into shared memory
+ * (picolm_gpu_ssm_l2norm_kernel's thread-0 sum and scale, Q with q_scale),
+ * the head's gate and beta come from the raw alpha/beta
+ * (picolm_gpu_ssm_gate_beta_kernel), and V is read through v_map
+ * (picolm_gpu_ssm_head_permute_kernel's gather). q_conv/k_conv/v_conv are
+ * not modified. Block (32, 4), grid (n_v_heads, 1, S_v / 32). */
+template <int S_v>
+__global__ void __launch_bounds__(128)
+picolm_ssm_recurrence_dec_kernel(float *state, const float *q_conv, const float *k_conv,
+                                 const float *v_conv, const int *v_map,
+                                 const float *alpha_raw, const float *beta_raw,
+                                 const float *ssm_a_w, const float *ssm_dt_w,
+                                 float *ssm_output, int n_v_heads, int repeat,
+                                 float q_scale, float l2_eps) {
+    constexpr int GROUP = 4;
+    constexpr int GROUPS_PER_WARP = 32 / GROUP;
+    constexpr int d4 = S_v / GROUP;
+    __shared__ float qn[S_v], kn[S_v];
+    __shared__ float nrm_sh[2];
+
+    const int head = (int)gpuBlockIdx_x;
+    if (head >= n_v_heads) return;
+    const int tid = (int)(gpuThreadIdx_y * 32 + gpuThreadIdx_x);
+    const int kh = head / repeat;
+    const float *qh = q_conv + (size_t)kh * S_v, *khv = k_conv + (size_t)kh * S_v;
+    for (int d = tid; d < S_v; d += 128) { qn[d] = qh[d]; kn[d] = khv[d]; }
+    gpuSyncthreads();
+    if (tid == 0) {
+        float nrm = 0.0f;
+        for (int d = 0; d < S_v; d++) nrm += qn[d] * qn[d];
+        nrm_sh[0] = (1.0f / sqrtf(nrm + l2_eps)) * q_scale;
+    } else if (tid == 32) {
+        float nrm = 0.0f;
+        for (int d = 0; d < S_v; d++) nrm += kn[d] * kn[d];
+        nrm_sh[1] = (1.0f / sqrtf(nrm + l2_eps)) * 1.0f;
+    }
+    gpuSyncthreads();
+    for (int d = tid; d < S_v; d += 128) { qn[d] = qn[d] * nrm_sh[0]; kn[d] = kn[d] * nrm_sh[1]; }
+    gpuSyncthreads();
+
+    const float a = alpha_raw[head] + ssm_dt_w[head];
+    const float sp = (a > 20.0f) ? a : (a < -20.0f) ? expf(a) : logf(1.0f + expf(a));
+    const float gate = sp * ssm_a_w[head];
+    const float ge = (gate < -50.0f) ? 0.0f : expf(gate);
+    const float bh = 1.0f / (1.0f + expf(-beta_raw[head]));
+
+    const int lane = (int)gpuThreadIdx_x;
+    const int sub = lane % GROUP;
+    const int row = ((int)(gpuBlockIdx_z * gpuBlockDim_y + gpuThreadIdx_y)) * GROUPS_PER_WARP + lane / GROUP;
+    if (row >= S_v) return;
+
+    float *st = state + (size_t)head * S_v * S_v + (size_t)row * S_v;
+    const int vh = v_map ? v_map[head] : head;
+    const float v0 = v_conv[(size_t)vh * S_v + row];
+
+    float s_acc = 0.0f;
+    for (int vv = 0; vv < d4; vv++) {
+        int c = vv * GROUP + sub;
+        float r = st[c] * ge;
+        st[c] = r;
+        s_acc = fmaf(r, kn[c], s_acc);
+    }
+    float t1 = s_acc + gpu_shfl_xor_sync(s_acc, 1, GROUP);
+    float sk_row = t1 + gpu_shfl_xor_sync(t1, 2, GROUP);
+
+    const float dv = (v0 - sk_row) * bh;
+
+    float o_acc = 0.0f;
+    for (int vv = 0; vv < d4; vv++) {
+        int c = vv * GROUP + sub;
+        float r = fmaf(kn[c], dv, st[c]);
+        st[c] = r;
+        o_acc = fmaf(r, qn[c], o_acc);
+    }
+    float u1 = o_acc + gpu_shfl_xor_sync(o_acc, 1, GROUP);
+    float out_row = u1 + gpu_shfl_xor_sync(u1, 2, GROUP);
+
+    if (sub == 0) ssm_output[(size_t)row * n_v_heads + head] = out_row;
+}
+
+extern "C" int
+picolm_gpu_ssm_recurrence_dec_dev(void *ssm_state_dev, const float *q_conv_dev, const float *k_conv_dev,
+                                  const float *v_conv_dev, const int *v_map_dev,
+                                  const float *alpha_raw_dev, const float *beta_raw_dev,
+                                  const float *ssm_a_w_dev, const float *ssm_dt_w_dev,
+                                  float *ssm_output_dev, int n_v_heads, int d_state, int head_v_dim,
+                                  int repeat, float q_scale, float l2_eps, int device) {
+#ifdef PICOLM_SSM_WARP_KERNEL_VALIDATED
+    if (!ssm_state_dev || n_v_heads < 1 || repeat < 1 || head_v_dim != d_state) return 0;
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    const dim3 b(32, 4, 1);
+#define SSM_REC_DEC(SV) picolm_ssm_recurrence_dec_kernel<SV><<<dim3((unsigned)n_v_heads, 1, (SV + 31) / 32), b, 0, ctx->stream>>>( \
+        (float *)ssm_state_dev, q_conv_dev, k_conv_dev, v_conv_dev, v_map_dev, alpha_raw_dev, beta_raw_dev, \
+        ssm_a_w_dev, ssm_dt_w_dev, ssm_output_dev, n_v_heads, repeat, q_scale, l2_eps)
+    if (d_state == 128) SSM_REC_DEC(128);
+    else if (d_state == 64) SSM_REC_DEC(64);
+    else if (d_state == 32) SSM_REC_DEC(32);
+    else return 0;
+#undef SSM_REC_DEC
+    return gpu_ok(gpuGetLastError(), "ssm recurrence (decode, fused)");
+#else
+    (void)ssm_state_dev; (void)q_conv_dev; (void)k_conv_dev; (void)v_conv_dev; (void)v_map_dev;
+    (void)alpha_raw_dev; (void)beta_raw_dev; (void)ssm_a_w_dev; (void)ssm_dt_w_dev; (void)ssm_output_dev;
+    (void)n_v_heads; (void)d_state; (void)head_v_dim; (void)repeat; (void)q_scale; (void)l2_eps; (void)device;
+    return 0;
+#endif
+}
+
+/* picolm_gpu_ssm_gated_norm_kernel with the z gate read through xb2_map
+ * (the gather picolm_gpu_ssm_head_permute_kernel did into a separate buffer). */
+__global__ void
+picolm_ssm_gated_norm_zmap_kernel(float *final_output, const float *ssm_output, const float *xb2,
+                                  const int *xb2_map, const float *norm_w, const int *head_map,
+                                  int head_v_dim, int n_v_heads, float eps) {
+    int h = (int)gpuBlockIdx_x;
+    if (h >= n_v_heads) return;
+    __shared__ float col[256];
+    __shared__ float nrm_sh;
+    for (int d = (int)gpuThreadIdx_x; d < head_v_dim; d += (int)gpuBlockDim_x)
+        col[d] = ssm_output[(size_t)d * n_v_heads + h];
+    gpuSyncthreads();
+    if (gpuThreadIdx_x == 0) {
+        float nrm = 0.0f;
+        for (int d = 0; d < head_v_dim; d++) nrm += col[d] * col[d];
+        nrm_sh = 1.0f / sqrtf(nrm / head_v_dim + eps);
+    }
+    gpuSyncthreads();
+    const float nrm = nrm_sh;
+
+    int gh = head_map ? head_map[h] : h;
+    float *out_h = final_output + (size_t)gh * head_v_dim;
+    const float *xb2_h = xb2 + (size_t)(xb2_map ? xb2_map[h] : h) * head_v_dim;
+
+    for (int d = (int)gpuThreadIdx_x; d < head_v_dim; d += (int)gpuBlockDim_x) {
+        float v = col[d];
+        float zv = xb2_h[d];
+        float silu_z = zv / (1.0f + expf(-zv));
+        out_h[d] = v * nrm * norm_w[d] * silu_z;
+    }
+}
+
+extern "C" int
+picolm_gpu_ssm_gated_norm_zmap_dev(float *final_output_dev, const float *ssm_output_dev,
+                                   const float *xb2_dev, const int *xb2_map_dev,
+                                   const float *norm_w_dev, const int *head_map_dev,
+                                   int head_v_dim, int n_v_heads, float eps, int device) {
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    if (head_v_dim < 1 || n_v_heads < 1 || head_v_dim > 256) return 0;
+    picolm_ssm_gated_norm_zmap_kernel<<<(unsigned)n_v_heads, (unsigned)min(head_v_dim, 256), 0, ctx->stream>>>(
+        final_output_dev, ssm_output_dev, xb2_dev, xb2_map_dev, norm_w_dev, head_map_dev,
+        head_v_dim, n_v_heads, eps);
+    return gpu_ok(gpuGetLastError(), "ssm gated norm zmap (dev)");
+}

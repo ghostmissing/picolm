@@ -4328,6 +4328,29 @@ int picolm_gpu_ssm_gated_norm_dev(float *fo, const float *so, const float *xb,
                                    float eps, int device) {
     (void)fo;(void)so;(void)xb;(void)nw;(void)hm;(void)hvd;(void)nv;(void)eps;(void)device; return 0;
 }
+int picolm_gpu_rope_apply_qk(float *q, int nh, float *k, int nkv, int hd, const float *ct, const float *st,
+                             int half, int rt, int device) {
+    (void)q;(void)nh;(void)k;(void)nkv;(void)hd;(void)ct;(void)st;(void)half;(void)rt;(void)device; return 0;
+}
+int picolm_gpu_rmsnorm_qk_dev(float *q, const float *wq, int nh, float *k, const float *wk,
+                              int nkv, int hd, float eps, int device) {
+    (void)q;(void)wq;(void)nh;(void)k;(void)wk;(void)nkv;(void)hd;(void)eps;(void)device; return 0;
+}
+int picolm_gpu_ssm_ab_f32_dev(float *ao, float *bo, const float *x, const float *aw, const float *bw,
+                              int dim, int nv, const int *hm, int device) {
+    (void)ao;(void)bo;(void)x;(void)aw;(void)bw;(void)dim;(void)nv;(void)hm;(void)device; return 0;
+}
+int picolm_gpu_ssm_recurrence_dec_dev(void *st, const float *q, const float *k, const float *v, const int *vm,
+                                      const float *ar, const float *br, const float *aw, const float *dw,
+                                      float *so, int nv, int ds, int hvd, int rep, float qs, float le, int device) {
+    (void)st;(void)q;(void)k;(void)v;(void)vm;(void)ar;(void)br;(void)aw;(void)dw;(void)so;
+    (void)nv;(void)ds;(void)hvd;(void)rep;(void)qs;(void)le;(void)device; return 0;
+}
+int picolm_gpu_ssm_gated_norm_zmap_dev(float *fo, const float *so, const float *xb, const int *xm,
+                                       const float *nw, const int *hm, int hvd, int nv,
+                                       float eps, int device) {
+    (void)fo;(void)so;(void)xb;(void)xm;(void)nw;(void)hm;(void)hvd;(void)nv;(void)eps;(void)device; return 0;
+}
 int picolm_gpu_ssm_gated_norm(float *fo, const float *so, const float *xb,
                                const float *nw, const int *hm, int hvd, int nv,
                                float eps, int device) {

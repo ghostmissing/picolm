@@ -4126,3 +4126,86 @@ extern "C" int picolm_gpu_glm5_d2h(int device, void *dst, const void *src, size_
     if (!gpu_ok(gpuMemcpyAsync(dst, src, bytes, gpuMemcpyDeviceToHost, ctx->stream), "glm5 D2H")) return 0;
     return gpu_ok(gpuStreamSynchronize(ctx->stream), "glm5 D2H sync");
 }
+
+/* ---- Decode attention: Q and K in one launch each ----
+ * Same per-element / per-row arithmetic as picolm_gpu_rope_kernel and
+ * picolm_gpu_rmsnorm_batched_kernel; blockIdx.y = 0 works on Q, 1 on K. */
+__global__ void
+picolm_gpu_rope_qk_kernel(float *q, int nq, float *k, int nk, int head_dim,
+                          const float *cos_tbl, const float *sin_tbl, int half_dim, int rope_type) {
+    float *x = gpuBlockIdx_y ? k : q;
+    const int total = (gpuBlockIdx_y ? nk : nq) * head_dim;
+    for (int i = gpuThreadIdx_x + (int)gpuBlockIdx_x * gpuBlockDim_x; i < total; i += (int)gridDim.x * gpuBlockDim_x) {
+        int h = i / head_dim;
+        int d = i % head_dim;
+        if (rope_type) {
+            if (d >= half_dim) continue;
+            int h1 = d, h2 = d + half_dim;
+            float x1 = x[h * head_dim + h1];
+            float x2 = x[h * head_dim + h2];
+            float c = cos_tbl[h1];
+            float s = sin_tbl[h1];
+            x[h * head_dim + h1] = x1 * c - x2 * s;
+            x[h * head_dim + h2] = x1 * s + x2 * c;
+        } else {
+            if (d & 1) continue;
+            if (d + 1 >= head_dim) continue;
+            int idx_pair = d >> 1;
+            if (idx_pair >= half_dim) continue;
+            float x0 = x[h * head_dim + d];
+            float x1v = x[h * head_dim + d + 1];
+            float c = cos_tbl[idx_pair];
+            float s = sin_tbl[idx_pair];
+            x[h * head_dim + d]     = x0 * c - x1v * s;
+            x[h * head_dim + d + 1] = x0 * s + x1v * c;
+        }
+    }
+}
+
+extern "C" int
+picolm_gpu_rope_apply_qk(float *q, int n_heads, float *k, int n_kv_heads, int head_dim,
+                         const float *cos_tbl, const float *sin_tbl,
+                         int half_dim, int rope_type, int device) {
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    if (rope_type < 0) return 1;
+    const int n_threads = 128;
+    const int bq = min((n_heads * head_dim + n_threads - 1) / n_threads, 128);
+    const int bk = min((n_kv_heads * head_dim + n_threads - 1) / n_threads, 128);
+    picolm_gpu_rope_qk_kernel<<<dim3((unsigned)max(bq, bk), 2, 1), n_threads, 0, ctx->stream>>>(
+        q, n_heads, k, n_kv_heads, head_dim, cos_tbl, sin_tbl, half_dim, rope_type);
+    return gpu_ok(gpuGetLastError(), "rope qk kernel");
+}
+
+__global__ void
+picolm_gpu_rmsnorm_qk_kernel(float *q, const float *wq, int nq, float *k, const float *wk,
+                             int dim, float eps) {
+    const int b = (int)gpuBlockIdx_x;
+    float *xr = b < nq ? q + (size_t)b * dim : k + (size_t)(b - nq) * dim;
+    const float *weight = b < nq ? wq : wk;
+    float sum_sq = 0.0f;
+    for (int i = gpuThreadIdx_x; i < dim; i += gpuBlockDim_x) sum_sq += xr[i] * xr[i];
+    __shared__ float ssum[256];
+    ssum[gpuThreadIdx_x] = sum_sq;
+    gpuSyncthreads();
+    for (int s = gpuBlockDim_x / 2; s > 0; s >>= 1) {
+        if (gpuThreadIdx_x < s) ssum[gpuThreadIdx_x] += ssum[gpuThreadIdx_x + s];
+        gpuSyncthreads();
+    }
+    float rms = sqrtf(ssum[0] / dim + eps);
+    float inv_rms = 1.0f / rms;
+    for (int d = gpuThreadIdx_x; d < dim; d += gpuBlockDim_x) xr[d] = xr[d] * inv_rms * weight[d];
+}
+
+extern "C" int
+picolm_gpu_rmsnorm_qk_dev(float *q, const float *wq_dev, int n_heads, float *k, const float *wk_dev,
+                          int n_kv_heads, int head_dim, float eps, int device) {
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    /* device weights only (picolm_gpu_rmsnorm_batched uploads host ones) */
+    if ((uintptr_t)wq_dev < 1024ull * 1024 * 1024 || (uintptr_t)wk_dev < 1024ull * 1024 * 1024) return 0;
+    if (n_heads < 1 || n_kv_heads < 1 || head_dim < 1) return 0;
+    picolm_gpu_rmsnorm_qk_kernel<<<(unsigned)(n_heads + n_kv_heads), min(head_dim, 256), 0, ctx->stream>>>(
+        q, wq_dev, n_heads, k, wk_dev, head_dim, eps);
+    return gpu_ok(gpuGetLastError(), "rmsnorm qk kernel");
+}
