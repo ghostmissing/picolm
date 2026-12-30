@@ -23,6 +23,7 @@
  * later call keeps fewer tokens than it forwarded, restores the snapshot and
  * re-forwards the tokens after it. */
 #include "spec_decode.h"
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -282,6 +283,60 @@ static int argmax_p(const float *l, int n, float p_min, float *p) {
     return best;
 }
 
+/* Snapshot of the draft model's recurrent state. A GPU-resident SSM state is
+ * copied device to device on the compute stream (the host save/restore
+ * would move it over PCIe twice per draft call); otherwise the host
+ * model_recurrent_state_save/restore is used. */
+typedef struct {
+    uint8_t *host;
+    size_t   host_size;
+    void    *dev;
+    int      dev_off;      /* 1 once the device copy is known not to apply */
+} wk_snap_t;
+
+#ifdef PICOLM_GPU
+static int wk_snap_dev(model_t *m, wk_snap_t *sn, int save) {
+    const model_config_t *c = &m->config;
+    if (sn->dev_off || !m->gpu.kv_active || !c->has_ssm || c->is_qwen4) return -1;
+    const int conv_dim = 2 * c->ssm_d_state * c->ssm_n_group + c->ssm_d_inner;
+    const size_t ssz = (size_t)c->ssm_dt_rank * c->ssm_d_state * c->ssm_d_state * sizeof(float);
+    const size_t csz = (size_t)(c->ssm_d_conv - 1) * (size_t)conv_dim * sizeof(float);
+    if (!sn->dev) {
+        size_t total = 0;
+        for (int l = 0; l < c->n_layers; l++) {
+            if (m->weights.layers[l].is_attn_layer) continue;
+            if (!m->gpu.ssm_state_dev[l] || !m->gpu.ssm_conv_state_dev[l]) { sn->dev_off = 1; return -1; }
+            total += ssz + csz;
+        }
+        if (!total || !(sn->dev = picolm_gpu_alloc_device(total, m->gpu.device))) { sn->dev_off = 1; return -1; }
+    }
+    uint8_t *buf = (uint8_t *)sn->dev;
+    size_t off = 0;
+    for (int l = 0; l < c->n_layers; l++) {
+        if (m->weights.layers[l].is_attn_layer) continue;
+        void *st = m->gpu.ssm_state_dev[l], *cv = m->gpu.ssm_conv_state_dev[l];
+        int ok = save ? picolm_gpu_memcpy_async(buf + off, st, ssz, 0, m->gpu.device) &&
+                        picolm_gpu_memcpy_async(buf + off + ssz, cv, csz, 0, m->gpu.device)
+                      : picolm_gpu_memcpy_async(st, buf + off, ssz, 0, m->gpu.device) &&
+                        picolm_gpu_memcpy_async(cv, buf + off + ssz, csz, 0, m->gpu.device);
+        if (!ok) return -2;
+        off += ssz + csz;
+    }
+    return 0;
+}
+#endif
+
+static int wk_snap(model_t *m, wk_snap_t *sn, int save) {
+#ifdef PICOLM_GPU
+    int rc = wk_snap_dev(m, sn, save);
+    if (rc == 0) return 0;
+    if (rc < -1) return -1;
+#endif
+    size_t n = save ? model_recurrent_state_save(m, sn->host, sn->host_size)
+                    : model_recurrent_state_restore(m, sn->host, sn->host_size);
+    return n == sn->host_size ? 0 : -1;
+}
+
 int spec_draft_worker_main(model_t *m, const char *fds) {
     int fd = -1;
     if (sscanf(fds, "%d", &fd) != 1 || fd < 0) {
@@ -301,14 +356,13 @@ int spec_draft_worker_main(model_t *m, const char *fds) {
     int *seq = (int *)malloc((size_t)max_seq * sizeof(int));   /* forwarded tokens */
     int n_seq = 0;
     /* Recurrent state after the first snap_pos tokens of seq. */
-    uint8_t *snap = NULL;
-    size_t snap_size = 0;
+    wk_snap_t snap = {0};
     int snap_pos = -1;
     if (rec) {
-        snap_size = model_recurrent_state_size(m);
-        snap = (uint8_t *)malloc(snap_size ? snap_size : 1);
+        snap.host_size = model_recurrent_state_size(m);
+        snap.host = (uint8_t *)malloc(snap.host_size ? snap.host_size : 1);
     }
-    if (!seq || (rec && !snap)) return 1;
+    if (!seq || (rec && !snap.host)) return 1;
     int out[SPEC_MAX_DRAFT + 1];
 
     for (;;) {
@@ -327,25 +381,22 @@ int spec_draft_worker_main(model_t *m, const char *fds) {
         float *l = NULL;
         {
             int from = keep;
-            if (rec) {
-                /* Rewind the recurrent state to the snapshot, then replay up to keep. */
-                if (snap_pos < 0 || snap_pos > keep) {
+            if (rec && keep < n_seq) {
+                /* The state ran past keep (rejected drafts): rewind it to the
+                 * snapshot, then replay up to keep. */
+                if (snap_pos < 0 || snap_pos > keep || wk_snap(m, &snap, 0)) {
                     model_recurrent_state_reset(m);
 #ifdef PICOLM_GPU
                     if (m->gpu.kv_active) model_ssm_state_reset_gpu(m);
 #endif
                     from = 0;
                 } else {
-                    model_recurrent_state_restore(m, snap, snap_size);
                     from = snap_pos;
                 }
             }
             const int n_hist = keep + n_new;
             l = wk_forward(m, seq + from, n_hist - from, from);
-            if (rec && l) {
-                model_recurrent_state_save(m, snap, snap_size);
-                snap_pos = n_hist;
-            }
+            if (rec && l) snap_pos = wk_snap(m, &snap, 1) ? -1 : n_hist;
             n_seq = n_hist;
         }
         int n_out = 0, n_fwd = 0;
@@ -369,7 +420,10 @@ int spec_draft_worker_main(model_t *m, const char *fds) {
             break;
     }
     free(seq);
-    free(snap);
+    free(snap.host);
+#ifdef PICOLM_GPU
+    if (snap.dev) picolm_gpu_free_device(snap.dev, m->gpu.device);
+#endif
     return 0;
 }
 
