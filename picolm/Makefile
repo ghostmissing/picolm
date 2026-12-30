@@ -698,6 +698,10 @@ test-iq6k-gemm-gpu: tests/test_iq6k_gemm_gpu.cu backend_gpu_kernels-cuda.o
 test-kq-gemm-gpu: tests/test_kq_gemm_gpu.cu backend_gpu_kernels-cuda.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_kq_gemm_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
 
+# GPU check: small-batch Q4_K/Q5_K/Q6_K GEMV equals the decode GEMV row by row.
+test-kq-gemv-mc-gpu: tests/test_kq_gemv_mc_gpu.cu backend_gpu_kernels-cuda.o
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_kq_gemv_mc_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
+
 .PHONY: cuda
 cuda: $(CUDA_OBJS) gpu-clean-objs
 	$(MAKE) $(TARGET) CFLAGS="$(CFLAGS) $(NATIVE_MARCH) $(call simd_defines_for,$(NATIVE_MARCH)) -DPICOLM_GPU=1 -DPICOLM_CUDA=1 -I$(CUDA_INC)" GPU_OBJS="$(CUDA_OBJS)" GPU_LIBS="-L$(CUDA_LIB) -lcudart $(CUDA_CUBLAS_LIBS) -lstdc++ -Wl,-rpath,$(CUDA_LIB)"

@@ -163,6 +163,12 @@ int picolm_kquant_gemv_w_launch(int which, gpuStream_t stream, float *y,
 int picolm_kquant_gemv_w_launch_g(int which, gpuStream_t stream, float *y,
                                   const int8_t *xq, const float *xd, const void *weights,
                                   int I, int O, int row_bytes, int G);
+/* Q4_K / Q5_K / Q6_K (which 4/5/6) GEMV over S = 2..PICOLM_KQ_GEMV_MC_MAX
+ * Q8_K activation rows (one weight pass), y[c * ys + o]; column c matches
+ * the S=1 GEMV on row c bit for bit. Returns 0 (nothing launched) otherwise. */
+#define PICOLM_KQ_GEMV_MC_MAX 8
+int picolm_kquant_gemv_mc_launch(int which, gpuStream_t stream, float *y, const int8_t *xq, const float *xd,
+                                 const void *weights, int S, int I, int O, int row_bytes, int ys);
 
 /* Unified IQ GEMV against Q8_K activations (decode, S=1): one templated
  * kernel, per-type group dequant. which is the GGUF type id: 139 IQ4_K,
