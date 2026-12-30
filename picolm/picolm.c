@@ -429,7 +429,7 @@ static void usage(const char *prog) {
     fprintf(stderr, "  --grammar-root <rule>  Start rule for --grammar (default: root)\n");
     fprintf(stderr, "  --spec ngram   Speculative decoding with an n-gram lookup drafter: drafted\n");
     fprintf(stderr, "                 tokens are verified in one batched forward. Greedy (-t 0),\n");
-    fprintf(stderr, "                 CPU or full-GPU path, attention-only models. Output matches plain\n");
+    fprintf(stderr, "                 CPU or full-GPU path, attention and SSM-hybrid models. Output matches plain\n");
     fprintf(stderr, "                 decoding except at rare near-ties (batched rounding); the GPU\n");
     fprintf(stderr, "                 speedup applies to Q8_0, Q4_K, Q5_K and Q6_K weights\n");
     fprintf(stderr, "  --spec-draft <N>  Max drafted tokens per batch (default: 7)\n");
@@ -3543,9 +3543,13 @@ int main(int argc, char **argv) {
         /* Generation checkpoint: every checkpoint_interval_gen tokens */
         if (checkpoint_max > 0 && checkpoint_interval_gen > 0 && model_has_recurrent_state(&model) && cli_checkpoint_snapshot_size > 0
             && total_gen % checkpoint_interval_gen == 0) {
+            if (spec) spec_sync_state(spec);   /* --spec: state may be ahead of the text */
             cli_checkpoint_save(&model, checkpoint_max, start_pos + n_prompt + total_gen);
         }
         /* Rolling checkpoint: time-based, independent of token interval */
+        if (spec && cli_rolling_checkpoint_active && cli_rolling_checkpoint_data &&
+            get_time_ms() - cli_rolling_checkpoint_last_ms >= (double)checkpoint_rolling_interval)
+            spec_sync_state(spec);
         cli_checkpoint_rolling_update(&model, start_pos + n_prompt + total_gen - 1, checkpoint_rolling_interval);
 
         /* Stop on end of generation (EOS, or the GGUF eot/eom token) or
@@ -3662,6 +3666,10 @@ int main(int argc, char **argv) {
     }
 
     printf("\n");
+    /* --spec on a recurrent model: the state can be ahead of the committed
+     * text after a partly rejected batch; the cache save below needs it exact. */
+    if (spec && spec_sync_state(spec))
+        fprintf(stderr, "WARNING: spec: could not roll the recurrent state back to the generated text\n");
     /* Deactivate rolling checkpoint after generation ends */
     cli_rolling_checkpoint_active = 0;
     t_end = get_time_ms();

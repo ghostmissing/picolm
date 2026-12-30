@@ -18,9 +18,11 @@
  * the same way.
  *
  * Greedy only (temperature <= 0): the sampler is deterministic, so the
- * committed text is the one plain decoding produces. Models with recurrent
- * state (SSM / linear attention) are refused, since a batch would advance
- * that state past a rejected token.
+ * committed text is the one plain decoding produces. With recurrent (SSM)
+ * state a batch also advances that state over rejected rows: the state is
+ * snapshotted before each batch (on the device when it lives there) and,
+ * after a rejection, restored; the committed tokens since the snapshot then
+ * run again in front of the next batch, in the same forward.
  *
  * Drafters plug in through spec_drafter_t; the verify loop knows nothing
  * about where drafts come from. */
@@ -82,6 +84,12 @@ void spec_set_seq_verify(spec_engine_t *e, int on);
  * model_forward_prefill_gpu_rows), for runs whose generation loop decodes on
  * the GPU. Off by default (CPU path). */
 void spec_set_gpu(spec_engine_t *e, int on);
+
+/* Bring the model's recurrent state in line with the committed history (it
+ * can be ahead after a partly rejected batch). Call before saving or reusing
+ * the state outside spec_advance; a no-op for attention-only models.
+ * Returns 0 on success. */
+int spec_sync_state(spec_engine_t *e);
 
 void spec_print_stats(const spec_engine_t *e, FILE *f);
 void spec_free(spec_engine_t *e);
