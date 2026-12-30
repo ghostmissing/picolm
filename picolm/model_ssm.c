@@ -7746,6 +7746,29 @@ static int prefill_sync_host_kv(model_t *m, int pos_to) {
  * Large prompts are split into ubatches of ~PICOLM_UBATCH tokens (default 1024).
  * Each ubatch goes through all layers; KV cache is incrementally built.
  * Falls back to model_forward_prefill() if pipeline not ready. */
+/* Set by model_forward_prefill_gpu_rows() for one call: the epilogue then
+ * writes all n_tokens logit rows here and sets prefill_rows_done. */
+static float *prefill_rows_out;
+static int prefill_rows_done;
+
+float *model_forward_prefill_gpu_rows(model_t *m, const int *tokens, int n_tokens, int start_pos,
+                                      float *logits_rows) {
+    const model_config_t *c = &m->config;
+    if (!logits_rows || n_tokens < 1 || n_tokens > picolm_prefill_ubatch()) return NULL;
+    if (c->is_gemma4 || c->is_deepseek41 || c->is_gpt2 || !m->gpu.active || !m->gpu.kv_active ||
+        getenv("PICOLM_ATTN_PREFILL_CPU") || getenv("PICOLM_PREFILL_CPU")) return NULL;
+    if (n_tokens == 1) {   /* the decode forward: its logits are the one row */
+        float *l = model_forward_prefill_gpu(m, tokens, 1, start_pos, NULL);
+        if (l) memcpy(logits_rows, l, (size_t)c->vocab_size * sizeof(float));
+        return l;
+    }
+    prefill_rows_out = logits_rows;
+    prefill_rows_done = 0;
+    float *l = model_forward_prefill_gpu(m, tokens, n_tokens, start_pos, NULL);
+    prefill_rows_out = NULL;
+    return prefill_rows_done ? l : NULL;
+}
+
 float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, int start_pos, volatile int *interrupt) {
     if (m->config.is_gemma4) return gemma4_forward_prefill_gpu(m, tokens, n_tokens, start_pos);
     /* PICOLM_ATTN_PREFILL_CPU: the GPU prefill ubatch loop has no per-layer
@@ -8007,12 +8030,38 @@ float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, in
      * but CPU decode (model_forward_gpt2) reads from CPU KV cache. */
     if (!prefill_sync_host_kv(m, start_pos + n_tokens)) return NULL;
 
+    if (prefill_rows_out && last_ubatch_size == n_tokens) {
+        /* All rows: final norm into bxb, one batched lm_head on the device. */
+        float *rows = prefill_rows_out;
+        const size_t V = (size_t)c->vocab_size;
+        int ok = 0;
+#if defined(PICOLM_CUDA) || defined(PICOLM_HIP)
+        ok = gw->output && gw->output_norm_dev &&
+             picolm_gpu_rmsnorm_batched_dev(bxb, bx, (float *)gw->output_norm_dev, dim,
+                                            c->rms_norm_eps, n_tokens, xb_stride, gpu_dev) &&
+             picolm_gpu_logits_rows((picolm_gpu_tensor_t *)gw->output, rows, bxb,
+                                    n_tokens, xb_stride, gpu_dev);
+#endif
+        for (int r = 0; !ok && r < n_tokens; r++) {   /* row by row, as below */
+            float *xr = s->xb;
+            picolm_gpu_memcpy(xr, bx + (size_t)r * xb_stride, dim * sizeof(float), -1, gpu_dev);
+            rmsnorm(xr, xr, s->output_norm_w, dim, c->rms_norm_eps);
+            tensor_set_gpu_tensor((picolm_gpu_tensor_t *)gw->output, gpu_dev);
+            matmul(rows + (size_t)r * V, xr, w->output, dim, c->vocab_size, w->type_output);
+            tensor_set_gpu_tensor(NULL, 0);
+        }
+        if (c->is_muse_glimmer)
+            for (int r = 0; r < n_tokens; r++) mg_apply_logits_scale_softcap(c, rows + (size_t)r * V);
+        memcpy(s->logits, rows + (size_t)(n_tokens - 1) * V, V * sizeof(float));
+        prefill_rows_done = 1;
+    } else {
     tensor_set_gpu_tensor((picolm_gpu_tensor_t *)gw->output, gpu_dev);
     matmul(s->logits, s->x, w->output, dim, c->vocab_size, w->type_output);
     tensor_set_repacked(NULL);
     tensor_set_gpu_tensor(NULL, 0);
     /* Muse-Glimmer: logit_scale + tanh softcap. */
     if (c->is_muse_glimmer) mg_apply_logits_scale_softcap(c, s->logits);
+    }
 
     /* Note: SSM state sync is no longer needed here. During GPU prefill,
      * ssm_prefill_layer_gpu updates ssm_state_dev directly. The CPU

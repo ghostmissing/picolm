@@ -90,6 +90,10 @@ int picolm_gpu_matmul_dev_strided(picolm_gpu_tensor_t *t, float *y_dev,
  * Input/output are device pointers. Returns 1 on success. */
 int picolm_gpu_matmul_logits(picolm_gpu_tensor_t *t, float *logits_dev,
                               const float *x_dev, int device);
+/* Output projection for S normalised device rows (x_stride floats apart) into
+ * S x O host logits; synchronous. Returns 1 on success. */
+int picolm_gpu_logits_rows(picolm_gpu_tensor_t *t, float *logits_host, const float *x_dev,
+                           int S, int x_stride, int device);
 
 /* Fused QKV matmul: quantize activation once, run Q+K+V IMMA matmuls.
  * bq = tq @ x_dev, bk = tk @ x_dev, bv = tv @ x_dev
