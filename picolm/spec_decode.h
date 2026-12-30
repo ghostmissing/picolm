@@ -13,6 +13,10 @@
  * rows sit beyond the committed position, so the next batch overwrites them
  * before anything attends to them.
  *
+ * On the GPU (spec_set_gpu) a batch runs as one device prefill that keeps
+ * every row's logits; the device KV rows of rejected drafts are overwritten
+ * the same way.
+ *
  * Greedy only (temperature <= 0): the sampler is deterministic, so the
  * committed text is the one plain decoding produces. Models with recurrent
  * state (SSM / linear attention) are refused, since a batch would advance
@@ -73,6 +77,11 @@ int spec_forward_rows(model_t *m, const int *tokens, int n, int start, float *lo
  * batch. Same accept/rollback logic with decode numerics, so the output must
  * be byte-identical to plain decoding; no speedup. */
 void spec_set_seq_verify(spec_engine_t *e, int on);
+
+/* Decode and verify through the device pipeline (model_forward_gpu and
+ * model_forward_prefill_gpu_rows), for runs whose generation loop decodes on
+ * the GPU. Off by default (CPU path). */
+void spec_set_gpu(spec_engine_t *e, int on);
 
 void spec_print_stats(const spec_engine_t *e, FILE *f);
 void spec_free(spec_engine_t *e);
