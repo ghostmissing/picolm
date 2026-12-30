@@ -3343,6 +3343,11 @@ ssm_forward_gpu(model_t *m, run_state_t *s, float *x, float *residual,
     int do_remap = !m->from_safetensors && n_k > 0 && n_k < n_v_heads && half_vpk > 0;
     const int *head_map_dev = do_remap ? (const int *)gw->ssm_head_map_dev : NULL;
     if (do_remap && !head_map_dev) return 0;
+    /* Fewer launches (same results): the z gate is read through head_map by
+     * the gated norm instead of permuted first, and l2norm(Q, K), the V
+     * permute and gate/beta run inside the recurrence kernel. Not with the
+     * debug dumps below, which read the intermediate buffers. */
+    const int fuse = !_SSM_DBG;
 
     /* 1. RMSNorm: pipe_xb = rmsnorm(pipe_x, attn_norm), with the previous
      * layer's residual add (pipe_x += pipe_xb) folded in when it is pending */
@@ -3368,7 +3373,7 @@ ssm_forward_gpu(model_t *m, run_state_t *s, float *x, float *residual,
 
     /* 3b. Head permute xb2 (GGUF v-head reorder) */
     float *xb2_src = ssm_xb2;
-    if (do_remap) {
+    if (do_remap && !fuse) {
         int _ps = picolm_gpu_prof_slot("ssm_permute");
         picolm_gpu_prof_begin(device);
         if (!picolm_gpu_ssm_head_permute_dev(ssm_xb2_remap, ssm_xb2,
@@ -3448,6 +3453,52 @@ ssm_forward_gpu(model_t *m, run_state_t *s, float *x, float *residual,
      * before the recurrence, on every token of every layer.
      * Fixed: K gets extra_scale=1.0 (identity, normalize only). */
     float q_scale = 1.0f / sqrtf((float)d_state);
+
+    /* 9. Alpha vecdot -- type already validated at top of function */
+    int _ps_vec = picolm_gpu_prof_slot("ssm_vecdot");
+    picolm_gpu_prof_begin(device);
+    /* 9+10 in one launch when both are F32 (as uploaded for the GPU) */
+    const int ab_done = fuse && lw->type_ssm_alpha == GGUF_TYPE_F32 && lw->type_ssm_beta == GGUF_TYPE_F32 &&
+        picolm_gpu_ssm_ab_f32_dev(ssm_alpha_raw, ssm_beta_raw, pipe_xb,
+            (const float *)gw->ssm_alpha_dev[il], (const float *)gw->ssm_beta_dev[il],
+            dim, n_v_heads, head_map_dev, device);
+    if (ab_done) picolm_gpu_prof_end(_ps_vec);
+    if (!ab_done) {
+        gguf_type_t alpha_type = lw->type_ssm_alpha;
+        size_t row_bytes = gguf_type_row_size(alpha_type, dim);
+        if (!picolm_gpu_ssm_vecdot_dev(ssm_alpha_raw, pipe_xb,
+                gw->ssm_alpha_dev[il], alpha_type, dim,
+                n_v_heads, (int)row_bytes, head_map_dev, device)) {
+            fprintf(stderr, "FATAL: GPU SSM alpha vecdot failed for layer %d, pos %d.\n", il, pos);
+            abort();
+        }
+    }
+
+    /* 10. Beta vecdot -- type already validated at top of function */
+    if (!ab_done) {
+        gguf_type_t beta_type = lw->type_ssm_beta;
+        size_t row_bytes = gguf_type_row_size(beta_type, dim);
+        if (!picolm_gpu_ssm_vecdot_dev(ssm_beta_raw, pipe_xb,
+                gw->ssm_beta_dev[il], beta_type, dim,
+                n_v_heads, (int)row_bytes, head_map_dev, device)) {
+            fprintf(stderr, "FATAL: GPU SSM beta vecdot failed for layer %d, pos %d.\n", il, pos);
+            abort();
+        }
+        picolm_gpu_prof_end(_ps_vec);
+    }
+
+    /* 6-8 + 11 + 12 in one launch (q_dev/k_dev/v_dev are left as they are) */
+    int rec_done = 0;
+    if (fuse) {
+        int _ps = picolm_gpu_prof_slot("ssm_recurrence");
+        picolm_gpu_prof_begin(device);
+        rec_done = picolm_gpu_ssm_recurrence_dec_dev(gw->ssm_state_dev[il],
+            q_dev, k_dev, v_dev, head_map_dev, ssm_alpha_raw, ssm_beta_raw,
+            (const float *)gw->ssm_a_dev[il], (const float *)gw->ssm_dt_dev[il],
+            ssm_output, n_v_heads, d_state, head_v_dim, repeat, q_scale, 1e-12f, device);
+        picolm_gpu_prof_end(_ps);
+    }
+    if (!rec_done) {
     {
     int _ps = picolm_gpu_prof_slot("ssm_l2norm");
     picolm_gpu_prof_begin(device);
@@ -3472,32 +3523,6 @@ ssm_forward_gpu(model_t *m, run_state_t *s, float *x, float *residual,
         v_dev = ssm_v_remap;
     }
 
-    /* 9. Alpha vecdot -- type already validated at top of function */
-    int _ps_vec = picolm_gpu_prof_slot("ssm_vecdot");
-    picolm_gpu_prof_begin(device);
-    {
-        gguf_type_t alpha_type = lw->type_ssm_alpha;
-        size_t row_bytes = gguf_type_row_size(alpha_type, dim);
-        if (!picolm_gpu_ssm_vecdot_dev(ssm_alpha_raw, pipe_xb,
-                gw->ssm_alpha_dev[il], alpha_type, dim,
-                n_v_heads, (int)row_bytes, head_map_dev, device)) {
-            fprintf(stderr, "FATAL: GPU SSM alpha vecdot failed for layer %d, pos %d.\n", il, pos);
-            abort();
-        }
-    }
-
-    /* 10. Beta vecdot -- type already validated at top of function */
-    {
-        gguf_type_t beta_type = lw->type_ssm_beta;
-        size_t row_bytes = gguf_type_row_size(beta_type, dim);
-        if (!picolm_gpu_ssm_vecdot_dev(ssm_beta_raw, pipe_xb,
-                gw->ssm_beta_dev[il], beta_type, dim,
-                n_v_heads, (int)row_bytes, head_map_dev, device)) {
-            fprintf(stderr, "FATAL: GPU SSM beta vecdot failed for layer %d, pos %d.\n", il, pos);
-            abort();
-        }
-        picolm_gpu_prof_end(_ps_vec);
-    }
 
     /* 11. Softplus(alpha)+gate + sigmoid(beta) */
     {
@@ -3531,6 +3556,7 @@ ssm_forward_gpu(model_t *m, run_state_t *s, float *x, float *residual,
     }
     picolm_gpu_prof_end(_ps);
     }
+    } /* !rec_done */
 
     /* DEBUG: dump recurrence output (dim-major ssm_output) for comparison */
     if (il == 0 && pos < 40 && _SSM_DBG) {
@@ -3546,7 +3572,19 @@ ssm_forward_gpu(model_t *m, run_state_t *s, float *x, float *residual,
      *     with silu(xb2) gating, writes head-major with GGUF reorder) */
     int _ps_gn = picolm_gpu_prof_slot("ssm_gated_norm");
     picolm_gpu_prof_begin(device);
-    if (!picolm_gpu_ssm_gated_norm_dev(ssm_final_output, ssm_output, xb2_src,
+    if (do_remap && fuse && !picolm_gpu_ssm_gated_norm_zmap_dev(ssm_final_output, ssm_output,
+            ssm_xb2, head_map_dev, (float *)gw->ssm_norm_dev[il], head_map_dev,
+            head_v_dim, n_v_heads, eps, device)) {
+        if (!picolm_gpu_ssm_head_permute_dev(ssm_xb2_remap, ssm_xb2,
+                head_map_dev, head_v_dim, n_v_heads, device)) {
+            fprintf(stderr, "FATAL: GPU SSM z head-permute failed for layer %d, pos %d.\n", il, pos);
+            abort();
+        }
+        xb2_src = ssm_xb2_remap;
+    } else if (do_remap && fuse) {
+        xb2_src = NULL;   /* done */
+    }
+    if (xb2_src && !picolm_gpu_ssm_gated_norm_dev(ssm_final_output, ssm_output, xb2_src,
             (float *)gw->ssm_norm_dev[il],
             head_map_dev,
             head_v_dim, n_v_heads, eps, device)) {
@@ -6086,7 +6124,12 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
             /* E. QK-norm (Qwen3): per-head RMSNorm on Q and K.
              * pipe_q is [n_heads][head_dim], weight is [head_dim].
              * pipe_k is [n_kv_heads][head_dim], same weight layout. */
-            if (gw->attn_qk_norm_q_dev[l]) {
+            if (gw->attn_qk_norm_q_dev[l] && gw->attn_qk_norm_k_dev[l] &&
+                picolm_gpu_rmsnorm_qk_dev(pipe_q, (const float *)gw->attn_qk_norm_q_dev[l], n_heads,
+                                          pipe_k, (const float *)gw->attn_qk_norm_k_dev[l], n_kv_heads,
+                                          head_dim, c->rms_norm_eps, gpu_dev)) {
+                /* both in one launch */
+            } else if (gw->attn_qk_norm_q_dev[l]) {
                 picolm_gpu_rmsnorm_batched(pipe_q, pipe_q,
                                            (float *)gw->attn_qk_norm_q_dev[l],
                                            head_dim, c->rms_norm_eps, n_heads, 0, gpu_dev);
@@ -6127,10 +6170,13 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                     if (!rope_tbl_cos || !rope_tbl_sin) return model_forward(m, token, pos);
                     float *rope_cos_pos = rope_tbl_cos + (size_t)pos * rope_half_i;
                     float *rope_sin_pos = rope_tbl_sin + (size_t)pos * rope_half_i;
+                    if (!picolm_gpu_rope_apply_qk(pipe_q, n_heads, pipe_k, n_kv_heads, head_dim,
+                                                  rope_cos_pos, rope_sin_pos, rope_half_i, c->rope_type, gpu_dev)) {
                     picolm_gpu_rope_apply(pipe_q, n_heads, head_dim,
                                            rope_cos_pos, rope_sin_pos, rope_half_i, c->rope_type, gpu_dev);
                     picolm_gpu_rope_apply(pipe_k, n_kv_heads, head_dim,
                                            rope_cos_pos, rope_sin_pos, rope_half_i, c->rope_type, gpu_dev);
+                    }
                 }
             }
             /* Mistral 3 query temperature (1.0 for every other model).
