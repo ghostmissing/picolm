@@ -7649,6 +7649,53 @@ after_qkv:
     return 0;
 }
 
+/* Sync GPU KV cache to the host mirror up to pos_to for callers that may
+ * switch to CPU decode or serialize the host cache. Only the device-owned
+ * layers are flushed so partial-offload CPU tail rows are preserved. */
+static int prefill_sync_host_kv(model_t *m, int pos_to) {
+    gpu_weights_t *gw = &m->gpu;
+    if (!gw->kv_active || getenv("PICOLM_NO_GPU_FLUSH")) return 1;
+    model_config_t *c = &m->config;
+    model_weights_t *w = &m->weights;
+    run_state_t *s = &m->state;
+    int gpu_dev = gw->device;
+    /* The host mirror is lazy now; create it before flushing into it. */
+    if (!kv_mirror_ensure(m)) {
+        fprintf(stderr, "WARN: cannot allocate the host KV mirror; skipping the GPU->CPU "
+                        "KV flush (CPU decode would read a NULL cache)\n");
+        return 0;
+    }
+    /* Flush only the layers the DEVICE holds. The device cache is sized
+     * gpu_kv_layers and indexed from 0, so flushing "all attention layers"
+     * reads past its end AND overwrites the host rows owned by the CPU half
+     * of the hybrid split -- which silently destroyed the CPU tail's KV and
+     * made every partial PICOLM_NGL produce garbage after a correct first
+     * token. */
+    int n_attn_ord = gw->gpu_kv_layers > 0 ? gw->gpu_kv_layers : 0;
+    if (n_attn_ord == 0) {
+        for (int _ll = 0; _ll < c->n_layers; _ll++) {
+            if (w->layers[_ll].is_attn_layer) n_attn_ord++;
+        }
+    }
+    if (n_attn_ord > 0) {
+        /* Bring the host mirror up to date. The backend owns the watermark and copies only
+         * [valid, pos_to): the old code copied [0, pos_to) on EVERY call, an O(context)
+         * D2H per chunk (~460 MB at 7k depth for Qwen3.6-27B f16 KV).
+         * Every device KV write (decode, prefill, bulk upload) lowers the watermark in the
+         * backend, so a rewind-and-replay through any path is covered without inference here.
+         * PICOLM_KV_FULL_FLUSH=1 restores the old whole-prefix copy for A/B comparison. */
+        if (getenv("PICOLM_KV_FULL_FLUSH"))
+            picolm_gpu_kv_flush_to_cpu(s->key_cache, s->val_cache,
+                                       n_attn_ord, c->max_seq_len, pos_to,
+                                       s->kv_row_size_k, s->kv_row_size_v, gpu_dev);
+        else
+            picolm_gpu_kv_sync_host(s->key_cache, s->val_cache,
+                                    n_attn_ord, c->max_seq_len, pos_to,
+                                    s->kv_row_size_k, s->kv_row_size_v, gpu_dev);
+    }
+    return 1;
+}
+
 /* Phase 2+ubatch: GPU-pipelined prefill forward pass with two-tier batching.
  * Large prompts are split into ubatches of ~PICOLM_UBATCH tokens (default 1024).
  * Each ubatch goes through all layers; KV cache is incrementally built.
@@ -7722,6 +7769,26 @@ float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, in
     if (!picolm_gpu_pipe_x(gpu_dev)) return model_forward_prefill(m, tokens, n_tokens, start_pos, interrupt);
     if (!picolm_gpu_pipe_x_b(gpu_dev)) return model_forward_prefill(m, tokens, n_tokens, start_pos, interrupt);
     if (!gw->rope_cos_dev || !gw->rope_sin_dev) return model_forward_prefill(m, tokens, n_tokens, start_pos, interrupt);
+
+    /* Single-token prefill (e.g. 1-token KV cache stepback on regeneration or a
+     * 1-token turn/prompt): the batched prefill path runs tiled attention with
+     * grid.y == 1 and staged-upload MoE (bypassing PICOLM_MOE_CACHE resident
+     * slots), whereas model_forward_gpu() uses split-K decode attention and
+     * resident MoE cache slots for the same single-token forward pass. */
+    if (n_tokens == 1 && !gw->stream_active && gw->n_gpu_layers > 0 &&
+        !getenv("PICOLM_PREFILL_CPU") &&
+        !(c->has_ssm && getenv("PICOLM_SSM_PREFILL_CPU")) &&
+        w->type_token_embd != GGUF_TYPE_Q4_0_8_8 &&
+        w->type_token_embd != GGUF_TYPE_Q4_0_4_4 &&
+        w->type_token_embd != GGUF_TYPE_Q4_0_4_8 &&
+        !((s->kv_hadamard_k || s->kv_hadamard_v) && !gpu_kv_hadamard_supported(s, head_dim))) {
+        if (interrupt && *interrupt) return NULL;
+        float *logits = model_forward_gpu(m, tokens[0], start_pos);
+        if (!logits) return NULL;
+        if (!prefill_sync_host_kv(m, start_pos + 1)) return NULL;
+        return logits;
+    }
+
     /* On Vulkan, GPU prefill writes KV cache to GPU memory only.
      * CPU decode needs CPU KV cache. Will flush at the end of this function. */
 
@@ -7892,42 +7959,7 @@ float *model_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, in
     /* Flush GPU KV cache to CPU for CPU decode path.
      * Required on all GPU backends: GPU prefill writes to GPU KV cache only,
      * but CPU decode (model_forward_gpt2) reads from CPU KV cache. */
-    if (gw->kv_active && !getenv("PICOLM_NO_GPU_FLUSH")) {
-        /* The host mirror is lazy now; create it before flushing into it. */
-        if (!kv_mirror_ensure(m)) {
-            fprintf(stderr, "WARN: cannot allocate the host KV mirror; skipping the GPU->CPU "
-                            "KV flush (CPU decode would read a NULL cache)\n");
-            return NULL;
-        }
-        /* Flush only the layers the DEVICE holds. The device cache is sized
-         * gpu_kv_layers and indexed from 0, so flushing "all attention layers"
-         * reads past its end AND overwrites the host rows owned by the CPU half
-         * of the hybrid split -- which silently destroyed the CPU tail's KV and
-         * made every partial PICOLM_NGL produce garbage after a correct first
-         * token. */
-        int n_attn_ord = gw->gpu_kv_layers > 0 ? gw->gpu_kv_layers : 0;
-        if (n_attn_ord == 0) {
-            for (int _ll = 0; _ll < c->n_layers; _ll++) {
-                if (w->layers[_ll].is_attn_layer) n_attn_ord++;
-            }
-        }
-        if (n_attn_ord > 0) {
-            /* Bring the host mirror up to date. The backend owns the watermark and copies only
-             * [valid, start_pos+n_tokens): the old code copied [0, start_pos+n_tokens) on EVERY
-             * call, an O(context) D2H per chunk (~460 MB at 7k depth for Qwen3.6-27B f16 KV).
-             * Every device KV write (decode, prefill, bulk upload) lowers the watermark in the
-             * backend, so a rewind-and-replay through any path is covered without inference here.
-             * PICOLM_KV_FULL_FLUSH=1 restores the old whole-prefix copy for A/B comparison. */
-            if (getenv("PICOLM_KV_FULL_FLUSH"))
-                picolm_gpu_kv_flush_to_cpu(s->key_cache, s->val_cache,
-                                           n_attn_ord, c->max_seq_len, start_pos + n_tokens,
-                                           s->kv_row_size_k, s->kv_row_size_v, gpu_dev);
-            else
-                picolm_gpu_kv_sync_host(s->key_cache, s->val_cache,
-                                        n_attn_ord, c->max_seq_len, start_pos + n_tokens,
-                                        s->kv_row_size_k, s->kv_row_size_v, gpu_dev);
-        }
-    }
+    if (!prefill_sync_host_kv(m, start_pos + n_tokens)) return NULL;
 
     tensor_set_gpu_tensor((picolm_gpu_tensor_t *)gw->output, gpu_dev);
     matmul(s->logits, s->x, w->output, dim, c->vocab_size, w->type_output);
