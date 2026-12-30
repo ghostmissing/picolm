@@ -19,6 +19,9 @@ this suite and are free to use.
 | Logits A/B | `PICOLM_DUMP_LOGITS` from both runs, compared position by position (prefill logits first, then every decode step) up to the first argmax split, by `lgcmp.py` | max \|dlogit\| / logit range <= `--rel-tol` (2e-2), KL(base\|\|cand) <= `--kl-tol` (1e-2), and a split only where the baseline's top-1/top-2 gap is <= `--tie-gap` (0.25) | bit-identical logits, no split |
 | Perplexity | `picolm --ppl 256 --ppl-chunks 8` (4 with `--quick`) on `text/sample.txt`, or on any text with `--ppl-text` (e.g. WikiText-2 `wiki.test.raw`) | relative change <= `--ppl-tol` (5e-3) | identical PPL |
 
+In both modes a NaN/Inf logit in either dump, a missing or unreadable dump,
+and a PPL that is not a positive finite number fail the check.
+
 It also prints prefill and generation tok/s of both builds for every case.
 These come from short runs: use them as a sanity check, not as the benchmark
 for a performance claim.

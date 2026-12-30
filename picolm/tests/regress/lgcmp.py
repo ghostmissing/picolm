@@ -15,6 +15,7 @@ Per position: max |dlogit|, the same divided by the baseline logit range,
 top-1 agreement, top-5 overlap and KL(base || cand) of the softmax.
 
 Verdict (exit code 0 pass, 1 fail, 2 bad input):
+  always   any NaN/Inf logit (baseline or candidate) or a non-finite KL fails.
   --exact  every compared logit identical and no split.
   default  max rel |dlogit| <= --rel-tol, max KL <= --kl-tol, and a split is
            allowed only where the baseline's top-1/top-2 gap is <= --tie-gap
@@ -53,7 +54,10 @@ def load(path):
             break
         vals = tok[i + 3:end:2]  # "<id> <logit>" pairs: keep the logits
         if np is not None:
-            v = np.array(vals, dtype=np.float32)
+            try:
+                v = np.array(vals, dtype=np.float32)
+            except ValueError:  # spellings numpy will not parse (e.g. "-nan")
+                v = np.array([float(x) for x in vals], dtype=np.float32)
         else:
             v = array("f", map(float, vals))
         rows.append((pos, v))
@@ -71,6 +75,16 @@ def top_k(v, k):
 
 def argmax(v):
     return top_k(v, 1)[0] if np is None else int(np.argmax(v))
+
+
+def first_nonfinite(v):
+    """Index of the first NaN/Inf in v, or None when every value is finite."""
+    if np is not None:
+        bad = np.flatnonzero(~np.isfinite(v))
+        return int(bad[0]) if bad.size else None
+    if all(map(math.isfinite, v)):
+        return None
+    return next(j for j, x in enumerate(v) if not math.isfinite(x))
 
 
 def stats(a, b):
@@ -108,7 +122,11 @@ def main():
     ap.add_argument("--json", help="also write the summary as JSON to this path")
     args = ap.parse_args()
 
-    ra, rb = load(args.base), load(args.cand)
+    try:
+        ra, rb = load(args.base), load(args.cand)
+    except OSError as e:
+        print("lgcmp: cannot read logits dump: %s" % e)
+        return 2
     out = {"base_positions": len(ra), "cand_positions": len(rb)}
     if not ra or not rb:
         print("lgcmp: no logits in %s" % (args.base if not ra else args.cand))
@@ -124,13 +142,24 @@ def main():
     split = None
     split_gap = None
     bitexact = True
+    nonfinite = None
     for i in range(n):
         pa, a = ra[i]
         pb, b = rb[i]
         if pa != pb:
             print("lgcmp: position mismatch at block %d (pos %d vs %d)" % (i, pa, pb))
             return 2
+        for side, v in (("base", a), ("cand", b)):
+            j = first_nonfinite(v)
+            if j is not None:
+                nonfinite = "non-finite logit (%s) in %s at pos %d, token %d" % (v[j], side, pa, j)
+                break
+        if nonfinite is not None:
+            break
         d, rng, kl = stats(a, b)
+        if not (math.isfinite(d) and math.isfinite(kl)):
+            nonfinite = "non-finite comparison at pos %d (max|d| %s, KL %s)" % (pa, d, kl)
+            break
         rel = d / rng if rng > 0 else d
         if d != 0.0:
             bitexact = False
@@ -148,6 +177,8 @@ def main():
             break
 
     compared = len(top5)
+    if nonfinite is not None:
+        bitexact = False
     out.update({
         "compared_positions": compared,
         "first_split_pos": split,
@@ -157,16 +188,19 @@ def main():
         "max_rel_pos": worst_rel_pos,
         "max_kl": worst_kl,
         "max_kl_pos": worst_kl_pos,
-        "top1_agree": (compared - (1 if split is not None else 0)) / compared,
-        "top5_overlap_mean": sum(top5) / compared,
-        "top5_overlap_min": min(top5),
+        "top1_agree": (compared - (1 if split is not None else 0)) / compared if compared else None,
+        "top5_overlap_mean": sum(top5) / compared if compared else 0.0,
+        "top5_overlap_min": min(top5) if compared else 0.0,
+        "nonfinite": nonfinite,
         "bitexact": bitexact and split is None,
         "length_differs": len(ra) != len(rb),
     })
 
     reasons = []
+    if nonfinite is not None:
+        reasons.append(nonfinite)
     if args.exact:
-        if not bitexact:
+        if not bitexact and nonfinite is None:
             reasons.append("logits differ (max |d| %.3g)" % worst_abs)
         if split is not None:
             reasons.append("argmax split at pos %d" % split)

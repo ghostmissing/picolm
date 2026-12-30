@@ -251,10 +251,11 @@ compare_model() {
                 lg_args+=(--rel-tol "$REL_TOL" --kl-tol "$KL_TOL" --tie-gap "$TIE_GAP" --json "$mdir/$name.json")
                 detail="$("$PY" "$HERE/lgcmp.py" "${lg_args[@]}" "$mdir/$name.base.logits" "$mdir/$name.cand.logits")"
                 local lrc=$?
-                if [ $lrc -eq 2 ] && [ "$same_text" = yes ]; then
-                    detail="(no comparable logits dump) $detail"
-                elif [ $lrc -ne 0 ]; then
+                # rc 2 (empty/unreadable dump, vocab or position mismatch) fails
+                # too: a lost dump hook must not turn into a silent PASS.
+                if [ $lrc -ne 0 ]; then
                     verdict="FAIL"
+                    [ $lrc -eq 2 ] && detail="(no comparable logits dump) $detail"
                 fi
                 [ "$KEEP" = 1 ] || rm -f "$mdir/$name.base.logits" "$mdir/$name.cand.logits"
             fi
@@ -291,9 +292,14 @@ compare_model() {
                 log "  ppl        FAIL: no PPL line (base '$lb', cand '$lc')"; mfail=1
             else
                 local v
+                # Both values must be positive finite numbers: awk takes -v
+                # values as strings, so nan/inf would otherwise compare as PASS.
                 v=$(awk -v a="$pb" -v b="$pcv" -v t="$PPL_TOL" -v e="$EXACT" 'BEGIN{
+                    num = "^[0-9]+([.][0-9]*)?([eE][-+]?[0-9]+)?$";
+                    if (a !~ num || b !~ num || a+0 <= 0 || b+0 <= 0 || a+0 > 1e300 || b+0 > 1e300) {
+                        printf "FAIL not a positive finite PPL"; exit }
                     r=(b-a)/a; if (r<0) r=-r;
-                    bad = (e==1) ? (a!=b) : (r>t || b!=b);
+                    bad = (e==1) ? (a!=b) : (r>t);
                     printf "%s rel %.2e", bad ? "FAIL" : "PASS", r }')
                 case "$v" in FAIL*) mfail=1 ;; esac
                 log "  ppl        ${v%% *}  base $pb  cand $pcv  (${v#* }, tol $([ "$EXACT" = 1 ] && echo exact || echo "$PPL_TOL"); text $(basename "$PPL_TEXT_EFF"))"
