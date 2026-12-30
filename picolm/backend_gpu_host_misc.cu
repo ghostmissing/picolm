@@ -2518,8 +2518,10 @@ picolm_gpu_kv_flush_to_cpu(uint8_t *cpu_k, uint8_t *cpu_v,
     if (!ctx || !select_ctx(ctx)) return 0;
     if (!g_kv_k_dev[device] || !g_kv_v_dev[device]) return 0;
     if (!cpu_k || !cpu_v) return 0;
+    if (n_attn_ord <= 0 || max_seq <= 0 || row_sz_k == 0 || row_sz_v == 0) return 0;
     if (n_pos < 1 || n_pos > max_seq) n_pos = max_seq;
     if (kvs_active(device)) return kvs_flush_to_cpu(cpu_k, cpu_v, n_attn_ord, max_seq, n_pos, row_sz_k, row_sz_v, device);
+    if (!gpu_ok(gpuStreamSynchronize(ctx->stream), "kv flush stream sync")) return 0;
     /* One strided copy per cache: n_attn_ord rows of n_pos * row_sz bytes,
      * max_seq * row_sz apart on both sides. */
     const int flushed_ok = gpu_ok(gpuMemcpy2D(cpu_k, (size_t)max_seq * row_sz_k, g_kv_k_dev[device], (size_t)max_seq * row_sz_k,
@@ -2551,15 +2553,22 @@ picolm_gpu_kv_sync_host(uint8_t *cpu_k, uint8_t *cpu_v,
     if (!ctx || !select_ctx(ctx)) return 0;
     if (!g_kv_k_dev[device] || !g_kv_v_dev[device]) return 0;
     if (!cpu_k || !cpu_v) return 0;
+    if (n_attn_ord <= 0 || max_seq <= 0 || row_sz_k == 0 || row_sz_v == 0) return 0;
     int from = 0, to = 0;
     if (kvs_active(device)) return kvs_sync_host(cpu_k, cpu_v, n_attn_ord, max_seq, pos_to, row_sz_k, row_sz_v, device);
     if (!kvwm_plan_sync(g_kv_host_valid[device], pos_to, max_seq, &from, &to))
         return 1;                                     /* host mirror already current up to pos_to */
+    if (!gpu_ok(gpuStreamSynchronize(ctx->stream), "kv sync stream sync")) return 0;
     const size_t off_k = (size_t)from * row_sz_k, off_v = (size_t)from * row_sz_v;
     const size_t n = (size_t)(to - from);
-    if (!(gpu_ok(gpuMemcpy2D(cpu_k + off_k, (size_t)max_seq * row_sz_k, g_kv_k_dev[device] + off_k, (size_t)max_seq * row_sz_k,
+    /* g_kv_*_dev are uint16_t*, while off_k/off_v are byte offsets (row_sz_*
+     * depends on KV quant type: F16, Q8_0, Q4_0, TQ3, TQ4). Cast to uint8_t*
+     * so pointer arithmetic advances by bytes rather than 2-byte elements. */
+    const uint8_t *dev_k = (const uint8_t *)g_kv_k_dev[device] + off_k;
+    const uint8_t *dev_v = (const uint8_t *)g_kv_v_dev[device] + off_v;
+    if (!(gpu_ok(gpuMemcpy2D(cpu_k + off_k, (size_t)max_seq * row_sz_k, dev_k, (size_t)max_seq * row_sz_k,
                              n * row_sz_k, (size_t)n_attn_ord, gpuMemcpyDeviceToHost), "kv sync K D2H") &&
-          gpu_ok(gpuMemcpy2D(cpu_v + off_v, (size_t)max_seq * row_sz_v, g_kv_v_dev[device] + off_v, (size_t)max_seq * row_sz_v,
+          gpu_ok(gpuMemcpy2D(cpu_v + off_v, (size_t)max_seq * row_sz_v, dev_v, (size_t)max_seq * row_sz_v,
                              n * row_sz_v, (size_t)n_attn_ord, gpuMemcpyDeviceToHost), "kv sync V D2H")))
         return 0;                                     /* watermark NOT advanced: the next call retries */
     kvwm_commit(&g_kv_host_valid[device], to);
