@@ -434,6 +434,12 @@ static void usage(const char *prog) {
     fprintf(stderr, "                 speedup currently applies to Q8_0 weights only\n");
     fprintf(stderr, "  --spec-draft <N>  Max drafted tokens per batch (default: 7)\n");
     fprintf(stderr, "  --spec-ngram <MIN[:MAX]>  N-gram sizes the drafter matches, 1..8 (default: 2:5)\n");
+    fprintf(stderr, "  --spec draft   Speculative decoding with a small draft model (--spec-model)\n");
+    fprintf(stderr, "                 that shares the target's tokenizer. The draft model runs in a\n");
+    fprintf(stderr, "                 second picolm process (on the GPU when PICOLM_GPU is set)\n");
+    fprintf(stderr, "  --spec-model <f>  Draft model GGUF for --spec draft\n");
+    fprintf(stderr, "  --spec-p-min <P>  --spec draft: stop drafting when the draft model's top token\n");
+    fprintf(stderr, "                 has probability below P (default: 0.75; 0 = always draft N)\n");
     fprintf(stderr, "  --spec-verify-seq  Debug: verify drafts one token at a time (decode numerics,\n");
     fprintf(stderr, "                 output byte-identical to plain decoding, no speedup)\n");
     fprintf(stderr, "  --cache <file> KV cache file (saves/loads prompt state)\n");
@@ -1705,6 +1711,9 @@ int main(int argc, char **argv) {
     int    spec_draft = 7;             /* --spec-draft N */
     int    spec_ng_min = 2, spec_ng_max = 5; /* --spec-ngram MIN[:MAX] */
     int    spec_seq_verify = 0;        /* --spec-verify-seq (debug) */
+    const char *spec_model_path = NULL; /* --spec-model (draft GGUF for --spec draft) */
+    float  spec_p_min = 0.75f;         /* --spec-p-min */
+    const char *spec_worker_fds = NULL; /* --spec-draft-worker FD (internal: this process is a draft worker) */
     int    benchmark_mode = 0;
     int    benchmark_live = 0;   /* --benchmark-live: per-layer timing during normal generation */
     const char *cache_file = NULL;
@@ -1870,10 +1879,16 @@ int main(int argc, char **argv) {
             grammar_root = argv[++i];
         } else if (strcmp(argv[i], "--spec") == 0 && i + 1 < argc) {
             spec_mode = argv[++i];
-            if (strcmp(spec_mode, "ngram") != 0) {
-                fprintf(stderr, "ERROR: unknown --spec drafter '%s' (available: ngram)\n", spec_mode);
+            if (strcmp(spec_mode, "ngram") != 0 && strcmp(spec_mode, "draft") != 0) {
+                fprintf(stderr, "ERROR: unknown --spec drafter '%s' (available: ngram, draft)\n", spec_mode);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--spec-model") == 0 && i + 1 < argc) {
+            spec_model_path = argv[++i];
+        } else if (strcmp(argv[i], "--spec-p-min") == 0 && i + 1 < argc) {
+            spec_p_min = (float)atof(argv[++i]);
+        } else if (strcmp(argv[i], "--spec-draft-worker") == 0 && i + 1 < argc) {
+            spec_worker_fds = argv[++i];
         } else if (strcmp(argv[i], "--spec-verify-seq") == 0) {
             spec_seq_verify = 1;
         } else if (strcmp(argv[i], "--spec-draft") == 0 && i + 1 < argc) {
@@ -2266,7 +2281,11 @@ int main(int argc, char **argv) {
 #endif
     }
 
-    if (!prompt && !raw_tokens_spec) {
+    if (spec_mode && !strcmp(spec_mode, "draft") && !spec_model_path) {
+        fprintf(stderr, "ERROR: --spec draft needs --spec-model <draft.gguf>\n");
+        return 1;
+    }
+    if (!prompt && !raw_tokens_spec && !spec_worker_fds) {
         fprintf(stderr, "No prompt provided. Use -p, --tokens, or pipe via stdin.\n");
         usage(argv[0]);
         return 1;
@@ -2436,6 +2455,12 @@ int main(int argc, char **argv) {
 #ifdef _OPENMP
     omp_set_num_threads(num_threads); /* match OpenMP to custom pool */
 #endif
+
+    if (spec_worker_fds) {   /* draft model for another picolm's --spec draft */
+        int rc = spec_draft_worker_main(&model, spec_worker_fds);
+        model_free(&model);
+        return rc;
+    }
 
     /* Load tokenizer */
     clock_t t_tok_start = clock();
@@ -3424,8 +3449,15 @@ int main(int argc, char **argv) {
             fprintf(stderr, "spec: disabled, needs the full-GPU decode path (PICOLM_GPU_PATH=1)\n");
 #endif
         } else {
-            spec = spec_create(&model, spec_drafter_ngram_create(spec_ng_min, spec_ng_max), spec_draft);
-            if (!spec) fprintf(stderr, "spec: disabled, out of memory\n");
+            spec_drafter_t *drafter = NULL;
+            char dwhy[160] = "out of memory";
+            if (!strcmp(spec_mode, "draft"))
+                drafter = spec_drafter_model_create(spec_model_path, model.config.max_seq_len, num_threads,
+                                                    model.config.vocab_size, spec_p_min, dwhy, sizeof(dwhy));
+            else
+                drafter = spec_drafter_ngram_create(spec_ng_min, spec_ng_max);
+            if (drafter) spec = spec_create(&model, drafter, spec_draft);
+            if (!spec) fprintf(stderr, "spec: disabled, %s\n", drafter ? "out of memory" : dwhy);
             else {
                 spec_set_history(spec, prompt_tokens, n_prompt);
                 spec_set_seq_verify(spec, spec_seq_verify);

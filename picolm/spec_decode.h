@@ -48,6 +48,18 @@ typedef struct spec_drafter {
  * proposes what followed it. NULL on OOM. */
 spec_drafter_t *spec_drafter_ngram_create(int n_min, int n_max);
 
+/* Draft-model drafter: starts this executable as a worker process on the
+ * draft GGUF (spec_draft_model.c says why a process) with a ctx_len-token
+ * context and the given CPU thread count, and drafts greedily with it, stopping early when the top token's
+ * probability is below p_min. The draft model must share the target's
+ * tokenizer. NULL with a reason in why on failure. */
+spec_drafter_t *spec_drafter_model_create(const char *draft_path, int ctx_len, int threads, int target_vocab,
+                                          float p_min, char *why, size_t why_len);
+
+/* Run this process as the draft worker on socket fd (--spec-draft-worker FD).
+ * Returns the process exit code. */
+int spec_draft_worker_main(model_t *m, const char *fds);
+
 typedef struct spec_engine spec_engine_t;
 
 /* Check whether batched verification can run on this model and sampler.
