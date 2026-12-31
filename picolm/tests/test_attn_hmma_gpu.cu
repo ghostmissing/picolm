@@ -2,7 +2,8 @@
  * must agree with picolm_gpu_attention_prefill_warpgrp_kernel to within
  * fp16 rounding (max abs diff < 1e-2 on outputs of magnitude ~1; observed
  * ~3e-4), over GQA, sliding window, start_pos > 0, ragged tails and
- * F16/Q8_0/Q4_0 KV caches.
+ * F16/Q8_0/Q4_0 KV caches. The GQA kernel (picolm_gpu_attention_prefill_gqa_launch,
+ * F16/Q8_0, contexts of 256+) is checked the same way where it applies.
  *
  *   make test-attn-hmma-gpu && ./test_attn_hmma_gpu */
 #include "backend_gpu_kernels.cuh"
@@ -74,8 +75,27 @@ static int run(int start_pos, int n_tokens, int n_heads, int n_kv, int n_swa, in
     double max_abs = 0, max_ref = 0;
     for (size_t i = 0; i < qn; i++) { double e = fabs(o0[i] - o1[i]); if (!(e <= max_abs)) max_abs = e; if (fabs(o0[i]) > max_ref) max_ref = fabs(o0[i]); }
     int fail = err != cudaSuccess || !(max_abs < 1e-2);
-    printf("kv=%d start=%-5d n=%-5d heads=%d/%d swa=%-4d  warpgrp %8.2f ms  hmma %7.2f ms (%5.1fx)  max_abs_diff %.1e (max |o| %.2f) %s\n",
-           kvt, start_pos, n_tokens, n_heads, n_kv, n_swa, ms0, ms1, ms0 / ms1, max_abs, max_ref, err != cudaSuccess ? cudaGetErrorString(err) : fail ? "FAIL" : "ok");
+    /* The GQA kernel (one block per KV head), where it applies. */
+    char gq[96] = "";
+    if (D == 128 && kvt <= 1) {
+        cudaMemset(dy, 0xFF, qn * 4);
+        cudaEventRecord(a);
+        int used = picolm_gpu_attention_prefill_gqa_launch(0, 0, dy, dq, dk, dv, 0, start_pos, n_tokens, n_heads, n_kv,
+            max_seq, pos_stride, head_stride, head_stride, n_swa, kvt);
+        cudaEventRecord(b); cudaEventSynchronize(b);
+        if (used) {
+            float ms2; cudaEventElapsedTime(&ms2, a, b);
+            cudaMemcpy(o1, dy, qn * 4, cudaMemcpyDeviceToHost);
+            cudaError_t e2 = cudaGetLastError();
+            double m2 = 0;
+            for (size_t i = 0; i < qn; i++) { double e = fabs(o0[i] - o1[i]); if (!(e <= m2)) m2 = e; }
+            int f2 = e2 != cudaSuccess || !(m2 < 1e-2);
+            fail |= f2;
+            snprintf(gq, sizeof gq, "  gqa %7.2f ms diff %.1e %s", ms2, m2, f2 ? "FAIL" : "ok");
+        }
+    }
+    printf("kv=%d start=%-5d n=%-5d heads=%d/%d swa=%-4d  warpgrp %8.2f ms  hmma %7.2f ms (%5.1fx)  max_abs_diff %.1e (max |o| %.2f) %s%s\n",
+           kvt, start_pos, n_tokens, n_heads, n_kv, n_swa, ms0, ms1, ms0 / ms1, max_abs, max_ref, err != cudaSuccess ? cudaGetErrorString(err) : fail ? "FAIL" : "ok", gq);
     cudaFree(dk); cudaFree(dv); cudaFree(dq); cudaFree(dy); free(hk); free(hv); free(hq); free(o0); free(o1);
     return fail;
 }
@@ -98,6 +118,12 @@ for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 64, 4, 2, 0, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 5, 32, 8, 0, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 27, 32, 8, 0, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(100, 2, 32, 8, 0, kvt);
+    /* GQA kernel shapes: sliding window, G = 1/2/8, spec-verify batches at depth */
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(4000, 700, 32, 8, 1024, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(300, 333, 16, 16, 0, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(300, 333, 16, 8, 50, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(300, 333, 64, 8, 0, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(6000, 3, 32, 8, 0, kvt);
     /* head_dim 256 (Qwen3.5/3.6: 16 query heads on 2 KV heads) */
     g_D = 256;
     for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 64, 4, 2, 0, kvt);

@@ -1181,6 +1181,9 @@ static int attn_hmma_launch(gpu_device_ctx_t *ctx, int head_dim, dim3 grid, floa
                             const uint16_t *kk, const uint16_t *vv, int layer_ordinal, int start_pos, int n_tokens,
                             int n_heads, int n_kv_heads, int max_seq_len, size_t pos_b, size_t head_b, size_t head_vb,
                             int n_swa, int kv_type) {
+    if (head_dim == 128 && picolm_gpu_attention_prefill_gqa_launch(ctx->stream, ctx->device, out, q, kk, vv,
+            layer_ordinal, start_pos, n_tokens, n_heads, n_kv_heads, max_seq_len, pos_b, head_b, head_vb, n_swa, kv_type))
+        return gpu_ok(gpuGetLastError(), "attn prefill gqa");
     if (head_dim == 128) {
         picolm_gpu_attention_prefill_hmma_kernel<<<grid, 128, 0, ctx->stream>>>(out, q, kk, vv, layer_ordinal, start_pos,
             n_tokens, n_heads, n_kv_heads, max_seq_len, pos_b, head_b, head_vb, n_swa, kv_type);

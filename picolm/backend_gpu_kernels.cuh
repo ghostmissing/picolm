@@ -432,6 +432,11 @@ __global__ void picolm_gpu_attention_prefill_hmma_kernel_t(
     int layer_ordinal, int start_pos, int n_tokens, int n_heads, int n_kv_heads, int max_seq_len,
     size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int n_swa, int kv_type);
 extern "C" size_t picolm_attn_hmma_smem(int D);
+/* Volta GQA prompt attention (head_dim 128, one block per KV head); 0 = not applicable. */
+extern "C" int picolm_gpu_attention_prefill_gqa_launch(
+    gpuStream_t stream, int device, float *xb_out, const float *q_dev, const uint16_t *kv_k, const uint16_t *kv_v,
+    int layer_ordinal, int start_pos, int n_tokens, int n_heads, int n_kv_heads, int max_seq_len,
+    size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int n_swa, int kv_type);
 __global__ void picolm_gpu_attention_prefill_warpgrp_kernel( float *xb_out,  const float *q_dev,  const uint16_t *kv_k,  const uint16_t *kv_v,  int layer_ordinal, int start_pos, int n_tokens, int n_heads, int n_kv_heads, int head_dim, int max_seq_len, size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int tile_q, int n_swa, int kv_type);
 
 /* dot2 variant: same signature, only defined when FAST_FP16_AVAILABLE
