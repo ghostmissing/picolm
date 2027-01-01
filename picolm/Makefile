@@ -58,6 +58,7 @@ help:
 	@echo "    make check-simd-diff    Cross-SIMD-tier differential comparison"
 	@echo "    make check-oracle       Compare against a reference implementation"
 	@echo "    make check-quant        Quantisation round-trip checks"
+	@echo "    make fuzz-picolm        Differential fuzz of ./picolm on synthetic GGUFs (FUZZ_ARGS=)"
 	@echo ""
 	@echo "  Misc:"
 	@echo "    make viz            Build the visualiser"
@@ -1685,3 +1686,18 @@ msvc-selftest-gpu:
 
 msvc-clean:
 	@-del /q .msvc_cpu 2>NUL || true
+
+# Differential fuzz (tests/fuzz/README.md): synthetic random-weight GGUFs for
+# each supported architecture x quant type, run through several code paths of
+# an already built binary (batched vs chunked prefill, thread count, --spec,
+# optional sanitizer build, GPU vs CPU with FUZZ_ARGS="--gpu") and compared
+# logit by logit. Prints a pass/fail matrix; reproducers go under --out
+# (default: a picolm-fuzz dir in the system temp dir, outside the tree).
+# Standard-library Python only. Examples:
+#   make fuzz-picolm FUZZ_ARGS="--arch llama,qwen35 --quant Q4_K --seeds 1-3"
+#   make fuzz-picolm FUZZ_ARGS="--san-bin /path/to/asan-ubsan/picolm"
+FUZZ_BIN  ?= ./$(TARGET)
+FUZZ_ARGS ?=
+.PHONY: fuzz-picolm
+fuzz-picolm:
+	python3 tests/fuzz/run_fuzz.py --bin $(FUZZ_BIN) $(FUZZ_ARGS)
