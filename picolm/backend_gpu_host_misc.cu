@@ -502,9 +502,7 @@ picolm_gpu_kv_quant_store_kernel(uint8_t *dst_row, const float *src,
         if (q > 127) q = 127;
         if (q < -128) q = -128;
         if (lane == 0) {
-            uint16_t dh = gpu_fp32_to_fp16(d);
-            b[0] = (uint8_t)(dh & 0xFF);
-            b[1] = (uint8_t)(dh >> 8);
+            gpu_store_fp16_bytes(b, gpu_fp32_to_fp16(d));
         }
         b[2 + lane] = (uint8_t)(int8_t)q;
     } else { /* Q4_0: 18 bytes = fp16 d + 16 packed nibbles */
@@ -516,9 +514,7 @@ picolm_gpu_kv_quant_store_kernel(uint8_t *dst_row, const float *src,
         if (v > 15) v = 15;
         if (v < 0) v = 0;
         if (lane == 0) {
-            uint16_t dh = gpu_fp32_to_fp16(d);
-            b[0] = (uint8_t)(dh & 0xFF);
-            b[1] = (uint8_t)(dh >> 8);
+            gpu_store_fp16_bytes(b, gpu_fp32_to_fp16(d));
         }
         /* Lanes 0..15 own byte lane (low nibble = element lane), lanes
          * 16..31 own the high nibble of byte lane-16 (= element lane).
