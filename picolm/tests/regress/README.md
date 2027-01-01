@@ -66,6 +66,29 @@ the sanitizer reports `ERROR SUMMARY: 0 errors`. Default targets:
 `test-q8-gemm-gpu test-attn-decode-gpu test-moe-topk-nan-gpu
 test-kq-gemv-mc-gpu test-iq-gemv-mc-gpu`; set others with `--targets`.
 
+`run.sh ubatch` runs one build as a `compare` against itself: the baseline
+prefills with `PICOLM_UBATCH=2048` (`--ref-ubatch`), the candidate with
+`PICOLM_UBATCH=512` (`--ubatch`), so the candidate's prompt crosses ubatch
+boundaries and carries the KV cache and SSM state from one chunk to the next.
+It runs the `long` case on a ~1200-token prompt (`--long-bytes 5000`) and the
+PPL check with `--ppl-ctx 1152` (the prefilled half, 577 tokens, crosses the
+boundary at 512). `--env` adds environment to both runs.
+
+The sharp form of the check is bit identity. Two things make a split round
+differently without being wrong: a chunk shorter than `PICOLM_H16_MIN` (128)
+takes the Q8_K GEMM kernels instead of the fp16 GEMM, and a `CUBLAS=1` build
+lets cuBLAS pick its algorithm by batch size. With both out of the way, a
+split at a multiple of 64 tokens (the SSM chunk) must give bit-identical
+logits and PPL, on dense and SSM-hybrid models alike:
+
+    make cuda CUDA_ARCH=sm_70          # no CUBLAS=1
+    tests/regress/run.sh ubatch --bin ./picolm --gpu --model m.gguf \
+        --env PICOLM_H16_MIN=2 --exact
+
+A default build under the close-mode tolerances can still fail the `long`
+case on a prompt with a near-tie: there the split moves logits about as much
+as any rounding change (turning the fp16 GEMM off does the same).
+
 Exit status: `0` pass, `1` fail, `2` setup problem, `3` nothing checked (no
 model found).
 
@@ -107,6 +130,10 @@ modes (`--bin` also takes a git ref; `--gpu`, `--args`, `--env` work as above):
     tests/regress/run.sh server --bin ./picolm --model m.gguf [--gpu]
     tests/regress/run.sh sanitize --cuda-args "CUDA_ARCH=sm_70" \
         [--targets "test-attn-decode-gpu test-q8-gemm-gpu"]
+
+Changes to chunked prefill (KV cache writes at `start_pos`, RoPE positions,
+SSM state or conv carry-over between chunks) also need
+`tests/regress/run.sh ubatch --bin ./picolm --model m.gguf --gpu`.
 
 Paste the `summary.txt` from the work dir (its path is printed at the end) into
 the review request.
