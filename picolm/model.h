@@ -1422,6 +1422,9 @@ float *gemma4_forward_prefill(model_t *m, const int *tokens, int n_tokens, int s
 float *gemma4_forward_gpu(model_t *m, int token, int pos);              /* NULL = use the CPU */
 float *gemma4_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, int start_pos);
 int    gemma4_kv_can_resume(const model_t *m, int pos);
+/* Its own KV cache file, used by kvcache_save_ex() / kvcache_load() (CPU or VRAM cache). */
+int    gemma4_kv_save(const model_t *m, const char *path, int n_pos, const int *tokens, int *out_errno);
+int    gemma4_kv_load(model_t *m, const char *path, int **tokens_out);
 void   gemma4_free(model_t *m);
 
 /* GPU-pipelined forward pass (Phase 2).

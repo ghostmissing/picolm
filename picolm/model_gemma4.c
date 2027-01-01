@@ -35,6 +35,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #if defined(__F16C__) && defined(__AVX2__)
 #include <immintrin.h>
 #define G4_F16C 1
@@ -1380,3 +1381,154 @@ float *gemma4_forward_prefill_gpu(model_t *m, const int *tokens, int n_tokens, i
     return m->state.logits;
 }
 #endif
+
+/* ================================================================ KV save/restore
+ * The server's /slots save|restore and the CLI's --cache use kvcache_save_ex()
+ * and kvcache_load(), which only know the generic KV cache. Gemma 4 has its own:
+ * per-layer head size and KV heads, global layers with a row per position and
+ * sliding-window layers with a ring of `slots` rows (position q in slot q % slots).
+ * The file holds each layer's rows as they are stored (the ring included, so the
+ * slot order is kept) plus kv_hi, so gemma4_kv_can_resume() stays exact after a
+ * restore. On the GPU the rows are copied from and to VRAM directly.
+ *
+ * Layout: u32 header[8] = { G4KV_MAGIC, version, n_layer, n_pos (context),
+ * n_tokens, kv_hi, 0, 0 }, u32 { slots, nkv, hd } per layer, int32 tokens
+ * [n_tokens], then per layer min(slots, kv_hi) K rows and as many V rows
+ * (F16, nkv * hd each). A restore needs the same model and context size. */
+#define G4KV_MAGIC   0x564B3447u   /* "G4KV" */
+#define G4KV_VERSION 1u
+
+#if defined(PICOLM_GPU) && defined(PICOLM_CUDA)
+/* dir: -1 device -> host, 1 host -> device. Rows 0 .. bytes of layer l. */
+static int g4_kv_copy(const model_t *m, int l, int is_v, void *host, size_t bytes, int dir) {
+    g4gpu_t *G = (g4gpu_t *)m->gemma4->gpu;
+    void *d = is_v ? G->L[l].vc : G->L[l].kc;
+    return dir < 0 ? picolm_gpu_memcpy(host, d, bytes, -1, G->dev) : picolm_gpu_memcpy(d, host, bytes, 1, G->dev);
+}
+#else
+static int g4_kv_copy(const model_t *m, int l, int is_v, void *host, size_t bytes, int dir) {
+    (void)m; (void)l; (void)is_v; (void)host; (void)bytes; (void)dir; return 0;
+}
+#endif
+
+static int g4_kv_rows(const gemma4_t *g, int l) {
+    return g->kv_hi < g->L[l].slots ? g->kv_hi : g->L[l].slots;
+}
+
+int gemma4_kv_save(const model_t *m, const char *path, int n_pos, const int *tokens, int *out_errno) {
+    const gemma4_t *g = m->gemma4;
+    if (out_errno) *out_errno = 0;
+    if (!g || !tokens || n_pos <= 0 || n_pos > g->n_pos) return -1;
+    if (g->kv_hi == G4_KV_LOST || g->kv_hi < n_pos) {
+        fprintf(stderr, "gemma4: the KV cache does not hold positions 0..%d, nothing to save\n", n_pos - 1);
+        return -1;
+    }
+    if (!g->gpu && !g->cpu_kv_ready) return -1;
+    size_t max_bytes = 0;
+    for (int l = 0; l < g->n_layer; l++) {
+        size_t b = (size_t)g4_kv_rows(g, l) * g->L[l].nkv * g->L[l].hd * 2;
+        if (b > max_bytes) max_bytes = b;
+    }
+    void *tmp = NULL;
+    if (g->gpu && !(tmp = malloc(max_bytes ? max_bytes : 1))) { if (out_errno) *out_errno = ENOMEM; return -1; }
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        int e = errno;
+        fprintf(stderr, "gemma4: cannot open %s (errno=%d: %s)\n", path, e, strerror(e));
+        if (out_errno) *out_errno = e;
+        free(tmp);
+        return -1;
+    }
+    uint32_t hdr[8] = { G4KV_MAGIC, G4KV_VERSION, (uint32_t)g->n_layer, (uint32_t)g->n_pos,
+                        (uint32_t)n_pos, (uint32_t)g->kv_hi, 0, 0 };
+    int ok = fwrite(hdr, sizeof(hdr), 1, f) == 1;
+    for (int l = 0; l < g->n_layer && ok; l++) {
+        uint32_t d[3] = { (uint32_t)g->L[l].slots, (uint32_t)g->L[l].nkv, (uint32_t)g->L[l].hd };
+        ok = fwrite(d, sizeof(d), 1, f) == 1;
+    }
+    for (int i = 0; i < n_pos && ok; i++) { int32_t t = tokens[i]; ok = fwrite(&t, 4, 1, f) == 1; }
+    for (int l = 0; l < g->n_layer && ok; l++) {
+        size_t b = (size_t)g4_kv_rows(g, l) * g->L[l].nkv * g->L[l].hd * 2;
+        for (int v = 0; v < 2 && ok && b; v++) {
+            const void *src = v ? (const void *)g->L[l].vc : (const void *)g->L[l].kc;
+            if (g->gpu) {
+                if (!g4_kv_copy(m, l, v, tmp, b, -1)) {
+                    fprintf(stderr, "gemma4: could not download the GPU KV cache (layer %d)\n", l);
+                    ok = 0; break;
+                }
+                src = tmp;
+            }
+            ok = fwrite(src, 1, b, f) == b;
+        }
+    }
+    int e = ok ? 0 : errno;
+    if (fclose(f) != 0 && ok) { ok = 0; e = errno; }
+    free(tmp);
+    if (!ok) { if (out_errno) *out_errno = e; return -1; }
+    return 0;
+}
+
+int gemma4_kv_load(model_t *m, const char *path, int **tokens_out) {
+    gemma4_t *g = m->gemma4;
+    *tokens_out = NULL;
+    if (!g) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    uint32_t hdr[8];
+    if (fread(hdr, sizeof(hdr), 1, f) != 1 || hdr[0] != G4KV_MAGIC || hdr[1] != G4KV_VERSION) {
+        fprintf(stderr, "gemma4: %s is not a Gemma 4 KV cache file\n", path);
+        fclose(f); return 0;
+    }
+    int n = (int)hdr[4], hi = (int)hdr[5];
+    if ((int)hdr[2] != g->n_layer || (int)hdr[3] != g->n_pos || n <= 0 || n > g->n_pos || hi < n || hi > g->n_pos) {
+        fprintf(stderr, "gemma4: %s was saved with %u layers / context %u, this model has %d / %d\n",
+                path, hdr[2], hdr[3], g->n_layer, g->n_pos);
+        fclose(f); return 0;
+    }
+    for (int l = 0; l < g->n_layer; l++) {
+        uint32_t d[3];
+        if (fread(d, sizeof(d), 1, f) != 1 || (int)d[0] != g->L[l].slots || (int)d[1] != g->L[l].nkv ||
+            (int)d[2] != g->L[l].hd) {
+            fprintf(stderr, "gemma4: %s: layer %d has a different KV shape\n", path, l);
+            fclose(f); return 0;
+        }
+    }
+    int *toks = (int *)malloc((size_t)n * sizeof(int));
+    if (!toks) { fclose(f); return 0; }
+    int ok = 1;
+    for (int i = 0; i < n && ok; i++) { int32_t t; ok = fread(&t, 4, 1, f) == 1; toks[i] = t; }
+    if (ok && !g->gpu && gemma4_cpu_kv_alloc(m) != 0) ok = 0;
+    void *tmp = NULL;
+    if (ok && g->gpu) {
+        size_t max_bytes = 0;
+        for (int l = 0; l < g->n_layer; l++) {
+            int r = hi < g->L[l].slots ? hi : g->L[l].slots;
+            size_t b = (size_t)r * g->L[l].nkv * g->L[l].hd * 2;
+            if (b > max_bytes) max_bytes = b;
+        }
+        if (!(tmp = malloc(max_bytes ? max_bytes : 1))) ok = 0;
+    }
+    /* From here on the cache is being overwritten: a failure leaves it unusable. */
+    int touched = 0;
+    for (int l = 0; l < g->n_layer && ok; l++) {
+        int r = hi < g->L[l].slots ? hi : g->L[l].slots;
+        size_t b = (size_t)r * g->L[l].nkv * g->L[l].hd * 2;
+        for (int v = 0; v < 2 && ok && b; v++) {
+            void *dst = g->gpu ? tmp : (v ? (void *)g->L[l].vc : (void *)g->L[l].kc);
+            if (!g->gpu) touched = 1;
+            ok = fread(dst, 1, b, f) == b;
+            if (ok && g->gpu) { touched = 1; ok = g4_kv_copy(m, l, v, tmp, b, 1); }
+        }
+    }
+    fclose(f);
+    free(tmp);
+    if (!ok) {
+        fprintf(stderr, "gemma4: could not restore the KV cache from %s\n", path);
+        if (touched) g->kv_hi = G4_KV_LOST;
+        free(toks);
+        return 0;
+    }
+    g->kv_hi = hi;
+    *tokens_out = toks;
+    return n;
+}

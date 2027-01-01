@@ -2101,7 +2101,9 @@ static void handle_slots_post(SOCKET sock, const char *body) {
          * is needed. Only the layers the DEVICE holds (gpu_kv_layers) may be read: asking for
          * more reads past the end of the device cache on a partial-offload (NGL) split. */
 #ifdef PICOLM_GPU
-        if (srv.model.gpu.kv_active && srv.model.gpu.device >= 0 && srv.kv_pos > 0) {
+        /* Gemma 4 keeps its own cache; gemma4_kv_save() reads VRAM itself. */
+        if (srv.model.gpu.kv_active && srv.model.gpu.device >= 0 && srv.kv_pos > 0 &&
+            !srv.model.config.is_gemma4) {
             model_t *model = &srv.model;
             const int gpu_dev = model->gpu.device;
             int n_attn_ord = model->gpu.gpu_kv_layers;
@@ -2301,7 +2303,8 @@ static void handle_slots_post(SOCKET sock, const char *body) {
         {
             model_t *model = &srv.model;
             int gpu_dev = model->gpu.device;
-            if (model->gpu.kv_active && gpu_dev >= 0) {
+            /* Gemma 4: gemma4_kv_load() already wrote its VRAM cache. */
+            if (model->gpu.kv_active && gpu_dev >= 0 && !model->config.is_gemma4) {
                 const model_config_t *c = &model->config;
                 /* Upload the restored KV cache to the GPU.
                  *
