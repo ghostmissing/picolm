@@ -17,8 +17,19 @@
  * every row's logits; the device KV rows of rejected drafts are overwritten
  * the same way.
  *
- * Greedy only (temperature <= 0): the sampler is deterministic, so the
- * committed text is the one plain decoding produces. With recurrent (SSM)
+ * Any sampler settings work, greedy or not. Both drafters propose
+ * deterministically (the n-gram match, the draft model's top token), so the
+ * proposal q is a point mass on the drafted token x. With that q, the
+ * standard rejection rule (accept x with probability min(1, p(x)/q(x)), else
+ * sample from the normalized residual max(0, p - q)) becomes: sample y from
+ * the target's p as usual and keep x only if y == x; y is the committed
+ * token either way. That is exactly what the generation loop does with the
+ * row spec_advance() returns, and p is the full sampler transform
+ * (temperature, top-k/top-p/min-p, penalties on the committed history), so
+ * the committed text has the target's distribution and, with the same seed,
+ * is the text plain decoding samples (up to batched rounding, as for
+ * greedy). The sampler draws one random number per committed token, as in
+ * plain decoding. With recurrent (SSM)
  * state a batch also advances that state over rejected rows: the state is
  * snapshotted before each batch (on the device when it lives there) and,
  * after a rejection, restored; the committed tokens since the snapshot then
@@ -69,7 +80,8 @@ int spec_draft_worker_main(model_t *m, const char *fds);
 typedef struct spec_engine spec_engine_t;
 
 /* Check whether batched verification can run on this model and sampler.
- * Returns 1 if supported, 0 with a reason in why otherwise. */
+ * Returns 1 if supported, 0 with a reason in why otherwise. Every
+ * temperature is supported (greedy and sampled). */
 int spec_supported(const model_t *m, float temperature, char *why, size_t why_len);
 
 /* Takes ownership of the drafter. max_draft is clamped to [1, SPEC_MAX_DRAFT].

@@ -420,7 +420,7 @@ clean:
 	-$(RM) $(GPU_SRCS:%.cu=%-hip.o) $(GPU_SRCS:%.cu=%-cuda.o) $(CUDA_ONLY_SRCS:%.cu=%-cuda.o) backend_gpu.dlink.o
 	-$(RM) shaders/*.spv
 	-$(RM) test_swa test_swa.exe test_quant test_attn_tiled test_attn_tiled.exe test_attn_diff test_attn_diff.exe
-	-$(RM) tests/test_glm5_ops tests/test_glm5_ops.exe test_glm5_dsa test_glm5_snapshot
+	-$(RM) tests/test_glm5_ops tests/test_glm5_ops.exe test_glm5_dsa test_glm5_snapshot tests/test_spec_rejection
 	-$(RM) check_r4_gemv check_iq3xxs_r4 check_iq_gemv check_spec_trie
 
 # --- GLM-5 operator unit tests (standalone, no model file needed) ---
@@ -446,6 +446,17 @@ check-dsv41-state: tests/test_dsv41_recurrent
 tests/test_dsv41_recurrent: tests/test_dsv41_recurrent.c model_dsv41_state.c model_internal.h model.h
 	$(CC) -std=c11 -O2 -g -D_GNU_SOURCE -Wall -Wextra -I. -o $@ \
 	    tests/test_dsv41_recurrent.c model_dsv41_state.c -lm
+
+# Speculative decoding at a sampling temperature: the verify loop (real
+# spec_decode.c + sampler.c, stub model and drafter) must commit what plain
+# sampling commits, seed by seed, and match the target distribution.
+.PHONY: test-spec-rejection
+test-spec-rejection: tests/test_spec_rejection
+	./tests/test_spec_rejection
+
+tests/test_spec_rejection: tests/test_spec_rejection.c spec_decode.c spec_decode.h sampler.c sampler.h model.h
+	$(CC) -std=c11 -O2 -g -D_GNU_SOURCE -Wall -Wextra -I. -o $@ \
+	    tests/test_spec_rejection.c spec_decode.c sampler.c -lm
 
 .PHONY: asan
 asan:

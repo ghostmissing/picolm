@@ -53,9 +53,8 @@ struct spec_engine {
 int spec_supported(const model_t *m, float temperature, char *why, size_t why_len) {
     const model_config_t *c = &m->config;
     const char *r = NULL;
-    if (temperature > 0.0f)
-        r = "needs greedy sampling (--temp 0)";
-    else if (model_has_recurrent_state(m) && !c->has_ssm)
+    (void)temperature;  /* any sampler: see spec_decode.h */
+    if (model_has_recurrent_state(m) && !c->has_ssm)
         r = "recurrent state of this architecture has no snapshot/rollback for verify yet";
     else if (c->is_gemma4 || c->is_qwen4 || c->is_gemma3n || c->is_muse_glimmer ||
              c->is_deepseek2 || c->is_glm5 || c->is_gpt2 || c->is_gptneox ||

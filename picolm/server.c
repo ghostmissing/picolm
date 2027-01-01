@@ -3676,8 +3676,10 @@ static void server_gbnf_free(server_gbnf_t *sg) {
     memset(sg, 0, sizeof(*sg));
 }
 
-/* --spec: decode this request speculatively? Greedy requests without a
- * grammar on a supported model; everything else keeps plain decoding.
+/* --spec: decode this request speculatively? Requests without a grammar
+ * on a supported model, greedy or sampled (spec_decode.h: the drafted tokens
+ * are verified against the request's own sampler, so the output keeps its
+ * distribution); everything else keeps plain decoding.
  * Seeds the drafter's history with the prompt. */
 static int server_spec_begin(const sampling_params_t *sp, const server_gbnf_t *sg,
                              const int *ptokens, int n_prompt) {
@@ -5637,7 +5639,7 @@ int server_main(server_config_t *sc) {
         if (srv.spec) {
             spec_set_gpu(srv.spec, gpu);
             spec_set_seq_verify(srv.spec, sc->spec_seq_verify);
-            fprintf(stderr, "[server] spec: %s drafter, up to %d drafted tokens, for greedy requests without a grammar\n",
+            fprintf(stderr, "[server] spec: %s drafter, up to %d drafted tokens, for requests without a grammar\n",
                     sc->spec_mode, sc->spec_draft);
         } else {
             fprintf(stderr, "[server] spec: disabled, %s\n", why);
