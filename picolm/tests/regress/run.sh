@@ -6,6 +6,7 @@
 #   run.sh spec    --bin <bin|ref> --model <gguf> [...]
 #   run.sh server  --bin <bin|ref> --model <gguf> [...]
 #   run.sh sanitize [--src <dir>] [--targets "test-q8-gemm-gpu ..."]
+#   run.sh ubatch  --bin <bin|ref> --model <gguf> [--ubatch 512] [--ref-ubatch 2048]
 #
 # compare:  greedy-decode token identity, logits A/B and a short perplexity
 #           check, candidate against baseline, on every --model given.
@@ -13,6 +14,7 @@
 # spec:     plain greedy vs --spec ngram and --spec-verify-seq, one build.
 # server:   --server on a loopback port: CLI parity, KV reuse, chat, DRY/XTC.
 # sanitize: CUDA unit tests under compute-sanitizer (memcheck by default).
+# ubatch:   one build, prefill split into small ubatches vs one big ubatch.
 #
 # Exit: 0 pass, 1 fail, 2 setup problem, 3 nothing checked (all models absent).
 # See tests/regress/README.md.
@@ -28,7 +30,7 @@ log()  { echo "$*" | tee -a "$SUMMARY"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 usage() {
-    sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     cat <<'EOF'
 
 compare options (env fallback in brackets):
@@ -76,6 +78,16 @@ server:
   --port N              loopback port (default: a free one picked at start)
   --srv-n N             new tokens per request (default 32)
   --ready-timeout S     how long to wait for /health after the start (default 600)
+
+ubatch options (one build, run as compare with the reference as the baseline):
+  --bin X               picolm binary, or a git ref built with --make  [REGRESS_BIN]
+  --ubatch N            PICOLM_UBATCH of the split runs (default 512)
+  --ref-ubatch N        PICOLM_UBATCH of the reference runs (default 2048)
+  --env "A=1 B=2"       extra environment for both runs
+  every compare option except --base/--cand/--base-env/--cand-env/--quick also
+  applies; defaults here: --long-bytes 5000 (~1200 tokens, so the long prompt
+  crosses ubatch boundaries), --ppl-ctx 1152 (the prefilled first half, 577
+  tokens, crosses the boundary at 512), --ppl-chunks 4
 
 sanitize options:
   --src DIR             source tree (default: this checkout's picolm/)
@@ -173,6 +185,10 @@ CASES_ALL=(
     "list|05_list.txt||32"
     "long|@long||24"
     "long-ub6|@long|--prefill-ubatch 6|16"
+)
+# ubatch: prompts long enough to cross a --ubatch boundary (with --long-bytes 5000)
+CASES_UBATCH=(
+    "long|@long||24"
 )
 CASES_QUICK=(
     "short|01_short.txt||32"
@@ -394,7 +410,8 @@ cmd_compare() {
     have "$PY" || die "compare: $PY not found"
     have timeout || die "compare: timeout(1) not found"
     [ -z "$PPL_CHUNKS" ] && { [ "$QUICK" = 1 ] && PPL_CHUNKS=4 || PPL_CHUNKS=8; }
-    if [ "$QUICK" = 1 ]; then CASES=("${CASES_QUICK[@]}"); else CASES=("${CASES_ALL[@]}"); fi
+    if [ "${UBATCH_MODE:-0}" = 1 ]; then CASES=("${CASES_UBATCH[@]}")
+    elif [ "$QUICK" = 1 ]; then CASES=("${CASES_QUICK[@]}"); else CASES=("${CASES_ALL[@]}"); fi
     if [ "$DO_PPL" = 1 ] && [ ! -r "$PPL_TEXT" ]; then die "compare: cannot read --ppl-text $PPL_TEXT"; fi
     PPL_TEXT_EFF="$PPL_TEXT"
     [ -r "$PPL_TEXT_EFF" ] || PPL_TEXT_EFF="$HERE/text/sample.txt"
@@ -589,6 +606,32 @@ cmd_spec() {
     for_models spec_model
 }
 
+# ubatch: the same build twice, the prompt prefilled in --ubatch N chunks
+# (candidate) against one --ref-ubatch chunk (baseline). KV cache and SSM state
+# carried across chunk boundaries must give the same logits and PPL within the
+# compare tolerances.
+cmd_ubatch() {
+    local bin="${REGRESS_BIN:-}" ub=512 ref=2048 envx="" rest=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --bin) bin="$2"; shift 2 ;;
+            --ubatch) ub="$2"; shift 2 ;;
+            --ref-ubatch) ref="$2"; shift 2 ;;
+            --env) envx="$2"; shift 2 ;;
+            --base|--cand|--base-env|--cand-env|--quick) die "ubatch: $1 does not apply (the mode sets both runs itself)" ;;
+            -h|--help) usage; exit 0 ;;
+            *) rest+=("$1"); shift ;;
+        esac
+    done
+    [ -n "$bin" ] || die "ubatch: --bin is required"
+    case "$ub$ref" in *[!0-9]*) die "ubatch: --ubatch and --ref-ubatch take a token count" ;; esac
+    [ "$ub" -ge 1 ] && [ "$ub" -lt "$ref" ] || die "ubatch: need 1 <= --ubatch < --ref-ubatch"
+    UBATCH_MODE=1
+    cmd_compare --base "$bin" --cand "$bin" \
+        --base-env "$envx PICOLM_UBATCH=$ref" --cand-env "$envx PICOLM_UBATCH=$ub" \
+        --long-bytes 5000 --ppl-ctx 1152 --ppl-chunks 4 "${rest[@]}"
+}
+
 SRV_PID=""
 srv_stop() {  # stop our server; 0 if it exited within 20 s of SIGTERM
     [ -n "$SRV_PID" ] || return 0
@@ -742,6 +785,7 @@ case "$sub" in
     spec)     cmd_spec "$@" ;;
     server)   cmd_server "$@" ;;
     sanitize) cmd_sanitize "$@" ;;
+    ubatch)   cmd_ubatch "$@" ;;
     -h|--help|help|"") usage; [ -n "$sub" ] ;;
-    *) die "unknown command '$sub' (compare | build | spec | server | sanitize)" ;;
+    *) die "unknown command '$sub' (compare | build | spec | server | sanitize | ubatch)" ;;
 esac
