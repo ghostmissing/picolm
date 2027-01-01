@@ -1,4 +1,5 @@
-/* test_quant_matmul_gpu: the per-element fallback picolm_quant_matmul against
+/* test_quant_matmul_gpu: the per-element fallback picolm_quant_matmul (and the
+ * unified Q8_K IQ GEMV for IQ4_K/IQ5_K) against
  * quant.c's dequantize_row (double-precision dot). Random blocks with sane fp16
  * scales.  make test-quant-matmul-gpu && ./test_quant_matmul_gpu */
 #include "backend_gpu_kernels.cuh"
@@ -48,6 +49,40 @@ static int run(int qt, const char *name, int bpb, int I, int O, int S) {
     cudaFree(dw); cudaFree(dx); cudaFree(dy);
     return !ok;
 }
+/* The unified Q8_K-activation IQ GEMV (picolm_iq_gemv_launch, decode S=1)
+ * against quant.c's dequantize_row on the same int8 activations. */
+static int run_gemv(int qt, const char *name, int bpb, int I, int O) {
+    const int nb = I / 256, rb = nb * bpb;
+    std::vector<uint8_t> w((size_t)O * rb);
+    for (auto &b : w) b = (uint8_t)(rnd() >> 11);
+    for (int o = 0; o < O; o++) for (int bi = 0; bi < nb; bi++) {
+        uint16_t d = f2h(0.01f + (rnd() % 100) * 1e-4f); memcpy(&w[(size_t)o * rb + (size_t)bi * bpb], &d, 2);
+    }
+    std::vector<int8_t> xq((size_t)I); std::vector<float> xd(nb), y(O), wf(I);
+    for (auto &v : xq) v = (int8_t)((int)(rnd() % 255) - 127);
+    for (auto &v : xd) v = 1e-3f + (rnd() % 100) * 1e-5f;
+    std::vector<double> ref(O);
+    for (int o = 0; o < O; o++) {
+        dequantize_row(&w[(size_t)o * rb], wf.data(), I, (gguf_type_t)qt);
+        double a = 0; for (int i = 0; i < I; i++) a += (double)wf[i] * xq[i] * xd[i / 256]; ref[o] = a;
+    }
+    void *dw; int8_t *dq; float *dd, *dy;
+    cudaMalloc(&dw, w.size()); cudaMalloc(&dq, I); cudaMalloc(&dd, nb * 4); cudaMalloc(&dy, O * 4);
+    cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dq, xq.data(), I, cudaMemcpyHostToDevice);
+    cudaMemcpy(dd, xd.data(), nb * 4, cudaMemcpyHostToDevice);
+    cudaMemset(dy, 0xff, O * 4);
+    const int launched = picolm_iq_gemv_launch(qt, 0, dy, dq, dd, dw, I, O, rb);
+    cudaError_t e = cudaDeviceSynchronize();
+    cudaMemcpy(y.data(), dy, O * 4, cudaMemcpyDeviceToHost);
+    double md = 0, mr = 0;
+    for (int k = 0; k < O; k++) { md = fmax(md, fabs(y[k] - ref[k])); mr = fmax(mr, fabs(ref[k])); }
+    const double rel = mr > 0 ? md / mr : md; const int ok = launched && e == cudaSuccess && rel < 1e-4;
+    printf("%-4s %-8s I=%-6d O=%-5d gemv rel_err %.2e  (|ref|max %.3g) %s\n", ok ? "ok" : "FAIL", name, I, O, rel, mr,
+           !launched ? "not launched" : e == cudaSuccess ? "" : cudaGetErrorString(e));
+    cudaFree(dw); cudaFree(dq); cudaFree(dd); cudaFree(dy);
+    return !ok;
+}
 int main(void) {
     fp16_table_init();
     int f = 0;
@@ -63,8 +98,12 @@ int main(void) {
         f |= run(138, "IQ3_K", 110, 5120, 256, S);
         f |= run(137, "IQ2_K", 76, 5120, 256, S);
         f |= run(139, "IQ4_K", 144, 5120, 256, S);
+        f |= run(140, "IQ5_K", 176, 5120, 256, S);
         f |= run(141, "IQ6_K", 212, 5120, 256, S);
     }
+    f |= run_gemv(139, "IQ4_K", 144, 5120, 256);      /* control */
+    f |= run_gemv(140, "IQ5_K", 176, 5120, 256);
+    f |= run_gemv(140, "IQ5_K", 176, 17408, 64);
     printf(f ? "FAILED\n" : "all ok\n");
     return f;
 }
