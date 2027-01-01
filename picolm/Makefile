@@ -1767,3 +1767,15 @@ msvc-selftest-gpu:
 
 msvc-clean:
 	@-del /q .msvc_cpu 2>NUL || true
+
+# --- Kernel autotuner (experimental/, standalone; changes no kernel) ---
+# picolm-autotune-cpu: sweeps the CPU matmul split/threshold knobs on this host
+# with picolm's own quant.c kernels. picolm-autotune-gpu: sweeps GEMV shapes and
+# the prefill GEMM crossovers on the local CUDA GPU (needs backend_gpu_kernels-cuda.o).
+# Feed both JSON files to experimental/autotune_emit.py for tune_report.json and
+# picolm_tuned_dispatch.h; tests/test_autotune.sh is the smoke test.
+picolm-autotune-cpu: experimental/autotune_cpu.c quant.c quant.h $(SGEMM_SRCS)
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ experimental/autotune_cpu.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp
+
+picolm-autotune-gpu: experimental/autotune_volta.cu backend_gpu_kernels-cuda.o
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o $@ experimental/autotune_volta.cu backend_gpu_kernels-cuda.o -I. $(CUDA_CUBLAS_LIBS)
