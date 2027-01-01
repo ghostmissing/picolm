@@ -869,9 +869,7 @@ int sgemm_iq5_k_q8_k_r8v(int nrows, int ncols, int k, const void *vx, const void
 int sgemm_iq5_k_q8_k_best(int nrows, int ncols, int k, const void *vx, const void *vy,
                           float *out, size_t bs, int ith, int nth) {
     if (nrows < 1 || ncols < 1 || k % QK_K != 0) return 0;
-    static int r8_en = -1;
-    if (r8_en < 0) { const char *e = getenv("PICOLM_IQ5K_R8"); r8_en = !(e && e[0] == '0'); }
-    if (r8_en && nrows % 8 == 0 && ncols >= 4) {
+    if (nrows % 8 == 0 && ncols >= 4) {
         int r = sgemm_iq5_k_q8_k_r8v(nrows, ncols, k, vx, vy, out, bs, ith, nth);
         if (!r) r = sgemm_iq5_k_q8_k_r8t(nrows, ncols, k, vx, vy, out, bs, ith, nth);
         if (r) return r;
