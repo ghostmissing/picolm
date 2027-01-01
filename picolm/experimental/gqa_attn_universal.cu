@@ -32,6 +32,8 @@
  *    while the current tile computes (prompt variants, decode head_dim <=
  *    128); otherwise each tile is loaded at its start and the several
  *    resident blocks per SM hide the latency.
+ *  - Q8_0 decode has its own kernel (gqa_uni_q8dec_kernel, see there): raw
+ *    blocks in shared memory, dequantised straight into the mma operands.
  */
 #include "gqa_attn_universal.h"
 
@@ -409,6 +411,304 @@ gqa_uni_kernel(const uni_args a)
 #undef UNI_COL
 }
 
+/* ---- Q8_0 decode: raw blocks in shared memory, converted in the mma fragments ----
+ *
+ * The generic kernel above turns every Q8_0 chunk into halves on its way to
+ * shared memory (and V into a transposed half layout), in small waves when
+ * the raw tile does not fit its prefetch registers. At one query row that
+ * conversion and its latency dominate: Q8_0 decode ran at a third of the F16
+ * bandwidth. This variant, used for Q8_0 decode plans (at most 16 rows):
+ *
+ *  - copies each K and V tile as raw 34-byte blocks, one coalesced 32-bit
+ *    word per thread and step, with the whole next tile held in registers
+ *    while the current one computes (5 to 9 words per thread and tensor);
+ *  - never converts a tile in shared memory: each mma operand is built from
+ *    the raw bytes when it is loaded (4 int8 -> 4 halves exactly, times the
+ *    block scale: the same single rounding as the generic path). Q.K^T reads
+ *    4 consecutive values of one key (the B operand, column-major as above);
+ *    P.V uses the row-major B operand (mma .row.row), which also holds 4
+ *    consecutive values of one key, so V needs no transpose either;
+ *  - splits head_dim over the DS warps of the block: every warp computes the
+ *    Q.K^T part of its columns for all TK keys, the parts are summed through
+ *    shared memory in a fixed order, every warp then runs the same softmax
+ *    and accumulates its own output columns (16 x D / DS accumulators per
+ *    warp instead of 16 x D). One P copy per warp, so P needs no block barrier.
+ *
+ * Raw rows sit at a pitch of PW words, PW = 5 (mod 8): the Q.K^T operand
+ * loads (16 keys, one word column) and the P.V loads (4 keys x 4 word
+ * columns) then hit distinct banks. */
+template <int D, int TK, int DS>
+struct q8d_cfg {
+    static constexpr int T = 32 * DS;
+    static constexpr int DD = D / DS;                     /* head_dim columns per warp */
+    static constexpr int LDQ = D + 4;
+    static constexpr int RBW = D / 32 * 34 / 4;           /* words per raw row */
+    static constexpr int PW = RBW + (13 - RBW % 8) % 8;   /* row pitch in words, 5 mod 8 */
+    static constexpr int NW = TK * RBW;                   /* raw words per tile and tensor */
+    static constexpr int NWT = (NW + T - 1) / T;          /* of them per thread */
+    static constexpr int LDP = TK + 4;
+    static constexpr int NS = TK / 16 * 8;                /* score floats per thread */
+    static constexpr size_t SMEM = (size_t)16 * LDQ * 2 + (size_t)2 * TK * PW * 4
+                                   + (size_t)DS * 16 * LDP * 2 + (DS > 1 ? (size_t)DS * NS * 32 * 4 : 0);
+};
+
+__device__ __forceinline__ void uni_mma_rr(float *c, uint2 a, uint2 b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
+        : "r"(a.x), "r"(a.y), "r"(b.x), "r"(b.y));
+#endif
+}
+
+/* Scale of block b of a raw Q8_0 row (word-aligned row start). */
+__device__ __forceinline__ __half2 q8d_scale(const uint32_t *row, int b) {
+    const int off = 34 * b;
+    const uint16_t s = (uint16_t)(row[off >> 2] >> ((off & 2) * 8));
+    return __half2half2(__ushort_as_half(s));
+}
+
+/* 4 int8 at byte offset off (even) of a raw row, as 4 halves times s2. */
+__device__ __forceinline__ uint2 q8d_frag(const uint32_t *row, int off, __half2 s2) {
+    const uint32_t w0 = row[off >> 2];
+    const uint32_t x = (off & 2) ? __byte_perm(w0, row[(off >> 2) + 1], 0x5432) : w0;
+    return make_uint2(uni_raw<1>::pair(x, 0x4140, s2), uni_raw<1>::pair(x, 0x4342, s2));
+}
+
+template <int D, int TK, int DS, int MINB>
+__global__ void __launch_bounds__(32 * DS, MINB)
+gqa_uni_q8dec_kernel(const uni_args a)
+{
+    typedef q8d_cfg<D, TK, DS> C;
+    constexpr int T = C::T, DD = C::DD, LDQ = C::LDQ, RBW = C::RBW, PW = C::PW;
+    constexpr int NW = C::NW, NWT = C::NWT, LDP = C::LDP, NS = C::NS;
+    static_assert(DD % 32 == 0 && TK % 16 == 0 && D % 64 == 0, "q8 decode shape");
+
+    extern __shared__ __align__(16) unsigned char uni_smem[];
+    __half (*q_sh)[LDQ] = (__half (*)[LDQ])uni_smem;
+    uint32_t *kr_sh = (uint32_t *)(uni_smem + (size_t)16 * LDQ * 2);   /* [TK][PW] raw K */
+    uint32_t *vr_sh = kr_sh + TK * PW;                                  /* [TK][PW] raw V */
+    __half *p_all = (__half *)(vr_sh + TK * PW);                        /* [DS][16][LDP] */
+    float *x_sh = (float *)(p_all + DS * 16 * LDP);                     /* [DS][NS][32] */
+
+    const int G = a.G, QT = 16 / G;
+    const int kv_h = blockIdx.x, q0 = blockIdx.y * QT, z = blockIdx.z;
+    const int tid = threadIdx.x, lane = tid & 31, ds = tid >> 5;
+    const int nq = min(QT, a.n_tokens - q0), nrows = nq * G;
+    __half (*p_sh)[LDP] = (__half (*)[LDP])(p_all + ds * 16 * LDP);
+
+    const int qp = (lane >> 2) & 3;
+    const int r = (lane & 3) + 4 * (lane >> 4);
+    const int arow = 8 * (qp & 1) + r;
+    int drow[2];
+#pragma unroll
+    for (int u = 0; u < 2; u++) drow[u] = 8 * (qp & 1) + (lane & 1) + 2 * u + 4 * (lane >> 4);
+    int dcol[4];
+#pragma unroll
+    for (int u = 0; u < 4; u++) dcol[u] = 8 * (qp >> 1) + (u & 1) + 2 * ((lane >> 1) & 1) + 4 * (u >> 1);
+#define UNI_COL(j) dcol[((j) & 1) | ((j) >> 2) << 1]
+
+    for (int i = tid; i < 16 * D / 4; i += T) {
+        const int row = i / (D / 4), d = 4 * (i % (D / 4));
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (row < nrows) {
+            const int qi = row / G, g = row - qi * G;
+            v = *(const float4 *)(a.q + ((size_t)(q0 + qi) * a.n_heads + kv_h * G + g) * D + d);
+        }
+        __half2 h0 = __floats2half2_rn(v.x, v.y), h1 = __floats2half2_rn(v.z, v.w);
+        *(uint2 *)&q_sh[row][d] = make_uint2(*(uint32_t *)&h0, *(uint32_t *)&h1);
+    }
+
+    const int total = a.start_pos + a.n_tokens;
+    const int pos_first = a.start_pos + q0, pos_last = a.start_pos + q0 + nq - 1;
+    const int hi = a.causal ? pos_last + 1 : total;
+    const int lo = (a.causal && a.n_swa > 0) ? max(0, pos_first - a.n_swa + 1) / TK * TK : 0;
+    const int ntiles = (hi - lo + TK - 1) / TK, per = (ntiles + a.n_split - 1) / a.n_split;
+    const int s_lo = lo + z * per * TK, s_hi = min(hi, s_lo + per * TK);
+    const int wq_first = pos_first, wq_last = pos_first + (nrows - 1) / G;
+    int qpos[2];
+#pragma unroll
+    for (int u = 0; u < 2; u++) qpos[u] = drow[u] < nrows ? pos_first + drow[u] / G : -0x40000000;
+
+    float o[DD / 16][8], m[2], l[2];
+#pragma unroll
+    for (int n = 0; n < DD / 16; n++)
+#pragma unroll
+        for (int j = 0; j < 8; j++) o[n][j] = 0.0f;
+    m[0] = m[1] = -INFINITY; l[0] = l[1] = 0.0f;
+
+    const uint8_t *kb = a.k + (size_t)kv_h * a.k_head, *vb = a.v + (size_t)kv_h * a.v_head;
+    uint32_t pk[NWT], pv[NWT];
+    /* Keys at or past s_hi load as zero words: value 0, scale 0 (never NaN). */
+    auto load = [&](int t0) {
+#pragma unroll
+        for (int j = 0; j < NWT; j++) {
+            const int i = tid + T * j, key = i / RBW, w = i - key * RBW;
+            const bool ok = (NW % T == 0 || i < NW) && t0 + key < s_hi;
+            pk[j] = ok ? *(const uint32_t *)(kb + (size_t)(t0 + key) * a.k_pos + 4 * w) : 0u;
+            pv[j] = ok ? *(const uint32_t *)(vb + (size_t)(t0 + key) * a.v_pos + 4 * w) : 0u;
+        }
+    };
+    auto store = [&]() {
+#pragma unroll
+        for (int j = 0; j < NWT; j++) {
+            const int i = tid + T * j, key = i / RBW, w = i - key * RBW;
+            if (NW % T == 0 || i < NW) { kr_sh[key * PW + w] = pk[j]; vr_sh[key * PW + w] = pv[j]; }
+        }
+    };
+
+    if (s_lo < s_hi) load(s_lo);
+    for (int t0 = s_lo; t0 < s_hi; t0 += TK) {
+        __syncthreads();               /* every warp is done with the last tile */
+        store();
+        __syncthreads();
+        if (t0 + TK < s_hi) load(t0 + TK);
+
+        /* This warp's part of Q.K^T: columns [ds * DD, ds * DD + DD). */
+        float s[TK / 16][8];
+#pragma unroll
+        for (int n = 0; n < TK / 16; n++)
+#pragma unroll
+            for (int j = 0; j < 8; j++) s[n][j] = 0.0f;
+#pragma unroll
+        for (int bb = 0; bb < DD / 32; bb++) {
+            const int b = ds * (DD / 32) + bb;
+            const uint32_t *krow[TK / 16];
+            __half2 sc[TK / 16];
+#pragma unroll
+            for (int n = 0; n < TK / 16; n++) {
+                krow[n] = kr_sh + (16 * n + 8 * (qp >> 1) + r) * PW;
+                sc[n] = q8d_scale(krow[n], b);
+            }
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                const uint2 qa = *(const uint2 *)&q_sh[arow][32 * b + 4 * j];
+#pragma unroll
+                for (int n = 0; n < TK / 16; n++) uni_mma(s[n], qa, q8d_frag(krow[n], 34 * b + 2 + 4 * j, sc[n]));
+            }
+        }
+        if (DS > 1) {                  /* sum the parts, in the same order in every warp */
+#pragma unroll
+            for (int i = 0; i < NS; i++) x_sh[(ds * NS + i) * 32 + lane] = s[i / 8][i % 8];
+            __syncthreads();
+#pragma unroll
+            for (int i = 0; i < NS; i++) {
+                float t = x_sh[i * 32 + lane];
+#pragma unroll
+                for (int e = 1; e < DS; e++) t += x_sh[(e * NS + i) * 32 + lane];
+                s[i / 8][i % 8] = t;
+            }
+        }
+
+        float mt[2] = {-INFINITY, -INFINITY};
+        if (a.cap_l2 > 0.0f) {
+#pragma unroll
+            for (int n = 0; n < TK / 16; n++)
+#pragma unroll
+                for (int j = 0; j < 8; j++) s[n][j] = a.cap_l2 * tanhf(s[n][j] * a.score_mul);
+        } else {
+#pragma unroll
+            for (int n = 0; n < TK / 16; n++)
+#pragma unroll
+                for (int j = 0; j < 8; j++) s[n][j] *= a.score_mul;
+        }
+        const bool full = t0 + TK <= s_hi && (!a.causal || (t0 + TK - 1 <= wq_first
+                          && (a.n_swa <= 0 || t0 >= wq_last - a.n_swa + 1)));
+        if (full) {
+#pragma unroll
+            for (int n = 0; n < TK / 16; n++)
+#pragma unroll
+                for (int j = 0; j < 8; j++) mt[(j >> 1) & 1] = fmaxf(mt[(j >> 1) & 1], s[n][j]);
+        } else {
+            int kmin[2], kmax[2];
+#pragma unroll
+            for (int u = 0; u < 2; u++) {
+                kmax[u] = a.causal ? min(qpos[u], s_hi - 1) : s_hi - 1;
+                kmin[u] = a.causal && a.n_swa > 0 ? qpos[u] - a.n_swa + 1 : 0;
+            }
+#pragma unroll
+            for (int n = 0; n < TK / 16; n++)
+#pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const int u = (j >> 1) & 1, key = t0 + 16 * n + UNI_COL(j);
+                    if (key > kmax[u] || key < kmin[u]) s[n][j] = -INFINITY;
+                    mt[u] = fmaxf(mt[u], s[n][j]);
+                }
+        }
+        float alpha[2], mn[2], ls[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int u = 0; u < 2; u++) {
+            mt[u] = fmaxf(mt[u], __shfl_xor_sync(0xFFFFFFFFu, mt[u], 2));
+            mt[u] = fmaxf(mt[u], __shfl_xor_sync(0xFFFFFFFFu, mt[u], 8));
+            mn[u] = fmaxf(m[u], mt[u]);
+            alpha[u] = mn[u] == -INFINITY ? 0.0f : exp2f(m[u] - mn[u]);
+            m[u] = mn[u];
+        }
+#pragma unroll
+        for (int n = 0; n < TK / 16; n++)
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                const int u = (j >> 1) & 1;
+                const float p = mn[u] == -INFINITY ? 0.0f : exp2f(s[n][j] - mn[u]);
+                ls[u] += p;
+                p_sh[drow[u]][16 * n + UNI_COL(j)] = __float2half(p);
+            }
+#pragma unroll
+        for (int u = 0; u < 2; u++) {
+            ls[u] += __shfl_xor_sync(0xFFFFFFFFu, ls[u], 2);
+            ls[u] += __shfl_xor_sync(0xFFFFFFFFu, ls[u], 8);
+            l[u] = l[u] * alpha[u] + ls[u];
+        }
+#pragma unroll
+        for (int n = 0; n < DD / 16; n++)
+#pragma unroll
+            for (int j = 0; j < 8; j++) o[n][j] *= alpha[(j >> 1) & 1];
+        __syncwarp();
+
+        /* P.V for this warp's columns: B = V rows (row-major operand). */
+#pragma unroll 4
+        for (int k = 0; k < TK; k += 4) {
+            const uint2 pa = *(const uint2 *)&p_sh[arow][k];
+            const uint32_t *vrow = vr_sh + (k + (lane & 3)) * PW;
+#pragma unroll
+            for (int n = 0; n < DD / 16; n += 2) {
+                const int b = (ds * DD + 16 * n) >> 5;   /* columns 16n .. 16n + 31 share a block */
+                const __half2 s2 = q8d_scale(vrow, b);
+#pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    const int dc = 16 * (n + e) + 8 * (qp >> 1) + 4 * (lane >> 4);   /* % 32 == (ds*DD + dc) % 32 */
+                    uni_mma_rr(o[n + e], pa, q8d_frag(vrow, 34 * b + 2 + (dc & 31), s2));
+                }
+            }
+        }
+        __syncwarp();
+    }
+
+#pragma unroll
+    for (int u = 0; u < 2; u++) {
+        const int row = drow[u];
+        if (row >= nrows) continue;
+        const int qi = row / G, g = row - qi * G, q = q0 + qi, h = kv_h * G + g;
+        float *dst;
+        float mul;
+        if (a.part_o) {
+            const size_t idx = ((size_t)z * a.n_tokens + q) * a.n_heads + h;
+            dst = a.part_o + idx * D;
+            mul = 1.0f;
+            if (ds == 0 && (lane & 0xA) == 0) a.part_ml[idx] = make_float2(m[u], l[u]);
+        } else {
+            dst = a.out + ((size_t)q * a.n_heads + h) * D;
+            mul = l[u] > 0.0f ? 1.0f / l[u] : 0.0f;
+        }
+#pragma unroll
+        for (int n = 0; n < DD / 16; n++)
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+                if (((j >> 1) & 1) == u) dst[ds * DD + 16 * n + UNI_COL(j)] = o[n][j] * mul;
+    }
+#undef UNI_COL
+}
+
 /* Merge n_slots partials per (token, head) row: one block per row. */
 __global__ void __launch_bounds__(128)
 gqa_uni_combine(float *out, const float *part_o, const float2 *part_ml, int n_slots, int n_rows, int D)
@@ -449,6 +749,8 @@ constexpr int MAX_SLOTS = 256;
 struct uni_variant {
     const void *fn;
     int D, R, KS, TKB, T;
+    int bps;              /* resident blocks per SM, for the split heuristic */
+    int min_tiles;        /* fewest key tiles per split piece */
     size_t smem;
 };
 
@@ -458,12 +760,38 @@ uni_variant variant_of() {
     uni_variant v;
     v.fn = (const void *)gqa_uni_kernel<KVT, D, RW, KS, DS, TK, MINB>;
     v.D = D; v.R = C::R; v.KS = KS; v.TKB = C::TKB; v.T = C::T; v.smem = C::SMEM;
+    v.bps = C::SMEM * 2 <= 96 * 1024 ? 2 : 1; v.min_tiles = 4;
     return v;
+}
+
+template <int D, int TK, int DS, int MINB>
+uni_variant q8dec_variant() {
+    typedef q8d_cfg<D, TK, DS> C;
+    uni_variant v;
+    v.fn = (const void *)gqa_uni_q8dec_kernel<D, TK, DS, MINB>;
+    v.D = D; v.R = 16; v.KS = 1; v.TKB = TK; v.T = C::T; v.smem = C::SMEM;
+    v.bps = (int)(96 * 1024 / C::SMEM) < MINB ? (int)(96 * 1024 / C::SMEM) : MINB;
+    v.min_tiles = 128 / TK;
+    return v;
+}
+
+/* Q8_0 decode shapes (keys per tile, head_dim warps, min blocks), the best
+ * of a sweep over tile size and warp split at 4K-32K context on a V100. */
+template <int KVT> uni_variant pick_q8dec(int D);
+template <> uni_variant pick_q8dec<0>(int) { return uni_variant(); }   /* never called */
+template <> uni_variant pick_q8dec<1>(int D) {
+    switch (D) {
+        case 64:  return q8dec_variant<64, 32, 2, 4>();
+        case 128: return q8dec_variant<128, 16, 4, 4>();
+        case 256: return q8dec_variant<256, 16, 4, 4>();
+        default:  return q8dec_variant<512, 16, 8, 2>();
+    }
 }
 
 /* Tile shapes. Prompt: 8 warps; 128 rows (64 for head_dim 512, two warps
  * per 16 rows); keys per tile 64 / 64 / 32 / 16. Decode: 16 rows, the tile's
- * keys split over 4 warps (2 key slices x 2 halves for head_dim 512). */
+ * keys split over 4 warps (2 key slices x 2 halves for head_dim 512); Q8_0
+ * decode uses gqa_uni_q8dec_kernel instead (pick_q8dec). */
 template <int KVT>
 uni_variant pick(int D, bool decode) {
     if (!decode) switch (D) {
@@ -472,6 +800,7 @@ uni_variant pick(int D, bool decode) {
         case 256: return variant_of<KVT, 256, 8, 1, 1, 32, 1>();
         default:  return variant_of<KVT, 512, 4, 1, 2, 16, 1>();
     }
+    if (KVT == 1) return pick_q8dec<KVT>(D);
     switch (D) {
         case 64:  return variant_of<KVT, 64, 1, 4, 1, 16, 3>();
         case 128: return variant_of<KVT, 128, 1, 4, 1, 16, 2>();
@@ -530,10 +859,10 @@ bool make_plan(const gqa_uni_params *p, size_t ws_cap, uni_plan *pl) {
         if (ns <= 0) {
             /* Split only when the grid does not fill the SMs once; then aim
              * at about two resident waves, at least 4 tiles per piece. */
-            const int sms = device_sms(), bps = pl->v.smem * 2 <= 96 * 1024 ? 2 : 1;
-            const int want = 2 * sms * bps;
+            const int sms = device_sms();
+            const int want = 2 * sms * pl->v.bps;
             ns = blocks >= sms ? 1 : (want + blocks - 1) / blocks;
-            if (ns > tiles / 4) ns = tiles / 4;
+            if (ns > tiles / pl->v.min_tiles) ns = tiles / pl->v.min_tiles;
         }
         if (ns > tiles) ns = tiles;
         if (ns < 1) ns = 1;

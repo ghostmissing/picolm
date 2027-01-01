@@ -369,6 +369,11 @@ int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "all";
     if (!strcmp(mode, "bench")) { bench(); return 0; }
     if (!strcmp(mode, "bench-decode")) { bench_decode(); return 0; }
+    if (!strcmp(mode, "bench-one") && argc >= 7) {   /* bench-one D n_heads n_kv start kvt [n_tokens] */
+        Case c = mk(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), argc > 7 ? atoi(argv[7]) : 1, atoi(argv[6]));
+        bench_one("one", c, 0);
+        return 0;
+    }
     if (!strcmp(mode, "small")) { small(); }
     else { sweep(); big(); }
     printf(n_fail ? "FAILED\n" : "all ok\n");
