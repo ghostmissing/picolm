@@ -58,6 +58,7 @@ help:
 	@echo "    make check-simd-diff    Cross-SIMD-tier differential comparison"
 	@echo "    make check-oracle       Compare against a reference implementation"
 	@echo "    make check-quant        Quantisation round-trip checks"
+	@echo "    make test-numa-pool     Experimental NUMA/L3 worker pool (NUMA_SAN=thread etc.)"
 	@echo ""
 	@echo "  Misc:"
 	@echo "    make viz            Build the visualiser"
@@ -630,6 +631,21 @@ test-kv-stream-mock: tests/kvstream_mock.cpp backend_gpu_kvstream.cuh backend_gp
 .PHONY: test-kv-watermark
 test-kv-watermark: tests/test_kv_watermark.c backend_kv_watermark.h
 	$(CC) -std=c99 -O2 -Wall -I. -o test_kv_watermark tests/test_kv_watermark.c
+
+# Standalone NUMA / L3-group worker pool (experimental/numa_pool.{h,c}, not used by
+# the main build): topology parsing on synthetic sysfs trees, pool / barrier /
+# parallel-for stress, node-bound allocation fallbacks. Also builds the MoE
+# bandwidth benchmark ./bench_numa_moe (run it by hand, --help). Sanitizers:
+# NUMA_SAN=address,undefined or NUMA_SAN=thread. NUMA_RUNS sets the stress length.
+NUMA_SAN ?=
+NUMA_RUNS ?= 3000
+NUMA_CFLAGS = -std=c11 -O2 -g -D_GNU_SOURCE -Wall -Wextra -Wpedantic -Werror -pthread \
+    $(if $(NUMA_SAN),-fsanitize=$(NUMA_SAN) -fno-sanitize-recover=all -fno-omit-frame-pointer)
+.PHONY: test-numa-pool
+test-numa-pool: tests/test_numa_pool.c experimental/numa_pool.c experimental/numa_pool.h experimental/bench_numa_moe.c
+	$(CC) $(NUMA_CFLAGS) -o tests/test_numa_pool tests/test_numa_pool.c experimental/numa_pool.c
+	$(CC) $(NUMA_CFLAGS) -o bench_numa_moe experimental/bench_numa_moe.c experimental/numa_pool.c -lm
+	./tests/test_numa_pool $(NUMA_RUNS)
 
 # Restructured chunked gated-delta-rule SSM prefill (backend_gpu_ssm_chunk2.cuh).
 # CPU emulation: executes the real kernels and checks them against a token-sequential double-precision
