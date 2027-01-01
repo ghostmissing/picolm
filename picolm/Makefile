@@ -460,6 +460,19 @@ tests/test_spec_rejection: tests/test_spec_rejection.c spec_decode.c spec_decode
 	$(CC) -std=c11 -O2 -g -D_GNU_SOURCE -Wall -Wextra -I. -o $@ \
 	    tests/test_spec_rejection.c spec_decode.c sampler.c -lm
 
+# Experimental MTP (nextn) draft head + exact speculative verification
+# (experimental/mtp_drafter.c, not linked into picolm). No model file:
+# reference forward pass, synthetic GGUF fixture, greedy/stochastic
+# verification with a chi-squared distribution check.
+# `tests/test_mtp_drafter inspect FILE.gguf` lists a real model's MTP tensors.
+.PHONY: test-mtp-drafter
+test-mtp-drafter: tests/test_mtp_drafter
+	./tests/test_mtp_drafter
+
+tests/test_mtp_drafter: tests/test_mtp_drafter.c experimental/mtp_drafter.c experimental/mtp_drafter.h
+	$(CC) -std=c11 -O2 -g -D_GNU_SOURCE -Wall -Wextra -I. -o $@ \
+	    tests/test_mtp_drafter.c experimental/mtp_drafter.c -lm
+
 # Experimental continuous-batching scheduler and paged prefix KV allocator
 # (experimental/, not linked into picolm). Stub-model tests: allocator units,
 # speculative accept/reject parity and a 64-client stress run, built with
