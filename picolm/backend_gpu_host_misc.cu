@@ -1025,7 +1025,7 @@ attn_decode_dispatch(float *xb_dev, const float *q_dev,
                 q_dev, g_kv_k_dev[device], g_kv_v_dev[device],
                 layer_ordinal, pos, n_heads, n_kv_heads, head_dim, max_seq_len,
                 kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_splits, chunk_size, n_swa, kv_type,
-                0, pos + 1, n_splits, 0, kv_pos_stride_v_bytes, kv_type_v)) {
+                t_start, pos + 1, n_splits, 0, kv_pos_stride_v_bytes, kv_type_v)) {
             picolm_gpu_prof_end(_ps_split);
             return 0;
         }
