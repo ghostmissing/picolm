@@ -479,6 +479,28 @@ tests/test_cont_batch_san: $(CONT_BATCH_DEPS)
 	$(CC) $(CONT_BATCH_CFLAGS) -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
 	    -fno-sanitize-recover=undefined -o $@ $(CONT_BATCH_SRCS)
 
+# --- picolm-quantize (experimental/): GGUF -> GGUF quantizer with importance
+# matrix and VRAM-budget planner. Links the model objects (not picolm.o or
+# server.o) and wraps matmul() so `picolm-quantize collect` can observe the
+# activations of picolm's own forward pass. Built with the same native flags
+# as `make all`, so the objects are shared with ./picolm.
+PQ_SRCS = experimental/picolm_quantize.c experimental/imatrix.c experimental/vram_planner.c
+PQ_DEPS = $(PQ_SRCS) experimental/picolm_quantize.h
+PQ_OBJS = $(filter-out picolm.o server.o,$(OBJS))
+PQ_NATIVE = $(NATIVE_MARCH) $(call simd_flags_for,$(NATIVE_MARCH)) $(call simd_defines_for,$(NATIVE_MARCH)) $(if $(filter 1,$(call _have_neon,$(NATIVE_MARCH))),-DPICOLM_NEON,) $(if $(filter 1,$(call _have_i8mm,$(NATIVE_MARCH))),-DPICOLM_I8MM,)
+PQ_LINK = -Wl,--wrap=matmul $(LDFLAGS) $(GPU_LIBS) -lstdc++
+.PHONY: picolm-quantize test-quantize-tool pq-bin
+picolm-quantize:
+	$(MAKE) pq-bin CFLAGS="$(CFLAGS) $(PQ_NATIVE)"
+pq-bin: $(PQ_DEPS) $(PQ_OBJS) $(GPU_OBJS)
+	$(CC) $(CFLAGS) -o picolm-quantize $(PQ_SRCS) $(PQ_OBJS) $(GPU_OBJS) $(PQ_LINK)
+
+test-quantize-tool:
+	$(MAKE) $(TARGET) pq-bin tests/test_quantize_tool CFLAGS="$(CFLAGS) $(PQ_NATIVE)"
+	./tests/test_quantize_tool
+tests/test_quantize_tool: tests/test_quantize_tool.c $(PQ_DEPS) $(PQ_OBJS) $(GPU_OBJS)
+	$(CC) $(CFLAGS) -DPQ_NO_MAIN -o $@ tests/test_quantize_tool.c $(PQ_SRCS) $(PQ_OBJS) $(GPU_OBJS) $(PQ_LINK)
+
 .PHONY: asan
 asan:
 	$(MAKE) $(TARGET) CFLAGS="-fsanitize=address -g -O2 $(NATIVE_MARCH) $(call simd_defines_for,$(NATIVE_MARCH)) -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wpedantic -fopenmp -Itools/q4probe -DPICOLM_SERVER" LDFLAGS="-lm -lpthread -fopenmp -fsanitize=address"
