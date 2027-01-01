@@ -79,6 +79,7 @@ picolm/test_g4_attn_gemm_gpu
 picolm/test_iq6k_gemm_gpu
 picolm/test_kq_gemm_gpu
 picolm/test_kq_gemv_mc_gpu
+picolm/test_iq_gemv_mc_gpu
 picolm/test_quant_matmul_gpu
 picolm/test_iq3s_gemm_gpu
 picolm.vulkan

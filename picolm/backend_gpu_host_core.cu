@@ -1818,6 +1818,48 @@ kquant_gemv_mc_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
     return ok && gpu_ok(gpuGetLastError(), "kquant gemv mc (dev)");
 }
 
+/* IQ2_XS / IQ3_XXS / IQ3_S / IQ4_NL with S = 2..PICOLM_KQ_GEMV_MC_MAX rows
+ * (speculative verify, short chunks): the decode GEMV over all rows in one
+ * weight pass instead of the fp16 dequant + GEMM. Each row's result equals
+ * the S=1 path on that row (same activation format: float for IQ2_XS /
+ * IQ3_XXS, Q8_K for IQ3_S, Q8_0 for IQ4_NL). Returns 0 to let the caller
+ * fall back. */
+static int
+iq_gemv_mc_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
+               const float *x_dev, int S, int I, int O, int ys, int x_stride) {
+    const int qt = (int)t->qtype;
+    if ((qt != GGUF_TYPE_IQ2_XS && qt != GGUF_TYPE_IQ3_XXS && qt != GGUF_TYPE_IQ3_S && qt != GGUF_TYPE_IQ4_NL) ||
+        S < 2 || S > PICOLM_KQ_GEMV_MC_MAX || O < 8 || picolm_gpu_no_gemv() || picolm_gpu_force_f32())
+        return 0;
+    const int xs = x_stride > 0 ? x_stride : I;
+    /* Check every launch condition before any quantize work, so a shape the
+     * kernels cannot take falls back without side effects. */
+    if (ys < O || (t->row_bytes & 1)) return 0;
+    if (qt == GGUF_TYPE_IQ2_XS || qt == GGUF_TYPE_IQ3_XXS) {
+        /* Float activations read as float4: rows must be 16-byte aligned. */
+        if (I % 256 != 0 || xs < I || (xs & 3) || ((uintptr_t)x_dev & 15)) return 0;
+    } else if (qt == GGUF_TYPE_IQ3_S) {
+        if (I % 256 != 0 || xs < I || !q8_K_quantize_rows(ctx, x_dev, S, I, x_stride)) return 0;
+    } else if (qt == GGUF_TYPE_IQ4_NL) {
+        /* The Q8_0 quantiser takes dense rows only. */
+        const int n_blocks = I / 32;
+        if (I % 32 != 0 || xs != I) return 0;
+        if (!reserve_i8(&ctx->q8_xq, &ctx->q8_xq_cap, (size_t)S * I) ||
+            !reserve(&ctx->q8_xd, &ctx->q8_xd_cap, (size_t)S * n_blocks * sizeof(float)))
+            return 0;
+        picolm_quantize_q8_0<<<dim3((unsigned)n_blocks, (unsigned)S), 32, 32 * sizeof(float), ctx->stream>>>(
+            ctx->q8_xq, ctx->q8_xd, x_dev, I, S);
+        if (!gpu_ok(gpuGetLastError(), "q8_0 quantize (iq gemv mc)")) return 0;
+    } else return 0;
+    gpu_dispatch_print("matmul_iq_gemv_mc_dev");
+    int _ps = picolm_gpu_prof_slot("gemv_mc_iq");
+    picolm_gpu_prof_begin(ctx->device);
+    const int ok = picolm_iq_gemv_mc_launch(qt, ctx->stream, y_dev, x_dev, xs, ctx->q8_xq, ctx->q8_xd,
+                                            t->weights, S, I, O, (int)t->row_bytes, ys);
+    picolm_gpu_prof_end(_ps);
+    return ok && gpu_ok(gpuGetLastError(), "iq gemv mc (dev)");
+}
+
 static int
 kquant_hmma_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
                const float *x_dev, int S, int I, int O, int ys, int x_stride) {
@@ -2107,6 +2149,9 @@ matmul_dev_impl(picolm_gpu_tensor_t *t, float *y_dev, const float *x_dev,
         gpu_dispatch_print("matmul_iq_gemv_dev");
         return gpu_ok(gpuGetLastError(), "iq gemv (dev)");
     }
+    /* 2..8 tokens through IQ2_XS / IQ3_XXS / IQ3_S / IQ4_NL: the GEMV over all rows. */
+    if (S >= 2 && S <= PICOLM_KQ_GEMV_MC_MAX && iq_gemv_mc_dev(ctx, t, y_dev, x_dev, S, I, O, ys, x_stride))
+        return 1;
 
     /* Volta prefill (has_hmma, S >= PICOLM_H16_MIN, default 128): the weights are
      * dequantised to fp16 once per call, the activations converted to fp16, and one
