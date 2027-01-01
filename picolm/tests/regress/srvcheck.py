@@ -26,6 +26,12 @@ Checks, all greedy (temperature 0, repeat_penalty 1, seed 42):
   dry              /completion with dry_multiplier > 0 returns text
   xtc              /completion with xtc_probability > 0 is accepted and returns
                    text (smoke test of request parsing only)
+  slot-file        (with --slots) the KV cache saved to a slot file and
+                   restored after an unrelated request, once through
+                   /slots?action=save|restore and once through a completion's
+                   "kv_cache_file", continues exactly as the live cache did;
+                   a missing kv_cache_file prefills fresh and is created; a
+                   kv_cache_file with a path is refused with HTTP 400
 
 Prints one line per check (PASS, WARN or FAIL); exit 0 if none failed, else 1.
 Standard library only.
@@ -78,6 +84,8 @@ def main():
     ap.add_argument("--cli-out", default="")
     ap.add_argument("--n", type=int, default=32)
     ap.add_argument("--json", default="")
+    ap.add_argument("--slots", action="store_true",
+                    help="the server runs with --slot-save-path: add the slot-file check")
     a = ap.parse_args()
 
     with open(a.prompt_file, encoding="utf-8") as f:
@@ -228,8 +236,54 @@ def main():
         text = r.get("content", "")
         check("xtc", st == 200 and text != "", "HTTP %d, %d chars" % (st, len(text)))
 
-    for name, fn in (("completion-cli", t_cli), ("completion-kv", t_kv), ("completion-same", t_same),
-                     ("chat-kv", t_chat), ("chat-stream", t_stream), ("dry", t_dry), ("xtc", t_xtc)):
+    def t_slot():
+        # Continuation parity: the live cache at prompt + answer, the same
+        # state restored by /slots and the same state restored by a
+        # completion's kv_cache_file must all continue with the same text,
+        # each after an unrelated request has replaced the cache.
+        # The restored reuse must equal the live one (an SSM hybrid reuses
+        # only up to its nearest state checkpoint, live or restored).
+        slots = a.url + "/slots"
+        unrelated = dict(greedy, prompt="Unrelated: a list of seven fruits", n_predict=8, cache_prompt=True)
+        _, r0 = post(comp, dict(greedy, prompt=prompt, cache_prompt=True))
+        p2 = prompt + r0.get("content", "")
+        _, sv = post(slots + "?action=save", {"filename": "srvcheck-a.bin"})
+        n_saved = int(sv.get("n_saved", 0))
+        _, live = post(comp, dict(greedy, prompt=p2, cache_prompt=True))
+        post(comp, unrelated)
+        _, rs = post(slots + "?action=restore", {"filename": "srvcheck-a.bin"})
+        n_restored = int(rs.get("n_restored", 0))
+        _, via_slots = post(comp, dict(greedy, prompt=p2, cache_prompt=True))
+        post(comp, unrelated)
+        _, via_file = post(comp, dict(greedy, prompt=p2, cache_prompt=True, kv_cache_file="srvcheck-a.bin"))
+        t_live, t_slots, t_file = (x.get("content", "") for x in (live, via_slots, via_file))
+        cn = lambda r: int((r.get("timings") or {}).get("cache_n", -1))
+        # A kv_cache_file that does not exist yet: fresh prefill, then saved.
+        post(comp, unrelated)
+        _, fresh = post(comp, dict(greedy, prompt=p2, cache_prompt=True, kv_cache_file="srvcheck-b.bin"))
+        post(comp, unrelated)
+        _, rb = post(slots + "?action=restore", {"filename": "srvcheck-b.bin"})
+        created = int(rb.get("n_restored", 0)) > 0
+        try:
+            st, _ = post(comp, dict(greedy, prompt="x", n_predict=1, kv_cache_file="../srvcheck-c.bin"))
+        except urllib.error.HTTPError as e:
+            st = e.code
+        ok = (t_live != "" and t_slots == t_live and t_file == t_live and n_saved > 0 and
+              n_restored == n_saved and cn(live) > 0 and cn(via_slots) == cn(live) and cn(via_file) == cn(live) and
+              fresh.get("content", "") != "" and created and st == 400)
+        check("slot-file", ok,
+              "saved %d, restored %d; live cache_n %d; /slots restore: cache_n %d, text %s; "
+              "kv_cache_file restore: cache_n %d, text %s; missing file: cache_n %d, created %s; path name: HTTP %d" %
+              (n_saved, n_restored, cn(live), cn(via_slots),
+               "identical" if t_slots == t_live else "split at char %d" % split_at(t_live, t_slots),
+               cn(via_file), "identical" if t_file == t_live else "split at char %d" % split_at(t_live, t_file),
+               cn(fresh), "yes" if created else "NO", st))
+
+    tests = [("completion-cli", t_cli), ("completion-kv", t_kv), ("completion-same", t_same),
+             ("chat-kv", t_chat), ("chat-stream", t_stream), ("dry", t_dry), ("xtc", t_xtc)]
+    if a.slots:
+        tests.append(("slot-file", t_slot))
+    for name, fn in tests:
         guarded(name, fn)
 
     if a.json:
