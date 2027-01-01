@@ -1,0 +1,11 @@
+Synthetic sysfs trees for tests/test_numa_pool.c (only the files the parser reads).
+
+sparse_2node: 8 logical CPUs, 4 cores x 2 SMT threads (siblings N and N+4),
+two NUMA nodes with sparse ids 0 and 2, one L3 per node found at cache/index2
+(no index3, as on some Arm parts), and cpu7 listed by its node but offline
+(absent from cpu/online), so it must be ignored.
+
+The larger layouts (1-socket 8-CCD Rome in NPS1 and NPS4, 2-socket, single
+node, no node/cache info) are written into a temporary directory by the test
+itself from compact descriptions, so the repository does not carry hundreds of
+one-line files. They go through exactly the same parsing code.
