@@ -756,6 +756,19 @@ test-iq6k-gemm-gpu: tests/test_iq6k_gemm_gpu.cu backend_gpu_kernels-cuda.o
 test-kq-gemm-gpu: tests/test_kq_gemm_gpu.cu backend_gpu_kernels-cuda.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_kq_gemm_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
 
+# GPU check (experimental/, not linked into picolm): Volta fused Q8_0/Q4_K/Q6_K
+# dequant + fp16 tensor-core GEMM against a CPU F32 oracle and bit for bit
+# against the dequantise + h16 GEMM path. `./test_volta_fused_gemm bench` times
+# it against that path and dequantise + cuBLAS (hence -lcublas).
+.PHONY: test-volta-fused-gemm
+test-volta-fused-gemm: test_volta_fused_gemm
+	./test_volta_fused_gemm
+
+test_volta_fused_gemm: tests/test_volta_fused_gemm.cu experimental/volta_fused_gemm.cu experimental/volta_fused_gemm.h backend_gpu_kernels-cuda.o quant.c quant.h
+	$(CC) -O2 -std=c11 -D_GNU_SOURCE -I. -c quant.c -o quant_ref_test.o
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o $@ tests/test_volta_fused_gemm.cu experimental/volta_fused_gemm.cu \
+	    backend_gpu_kernels-cuda.o quant_ref_test.o -I. -lcublas
+
 # GPU check: small-batch Q4_K/Q5_K/Q6_K GEMV equals the decode GEMV row by row.
 test-kq-gemv-mc-gpu: tests/test_kq_gemv_mc_gpu.cu backend_gpu_kernels-cuda.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_kq_gemv_mc_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
