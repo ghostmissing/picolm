@@ -2382,6 +2382,18 @@ void ssm_forward(model_t *m, run_state_t *s, float *x, float *residual,
         memcpy(conv_state + r * state_stride, conv_state + (r + 1) * state_stride, state_stride * sizeof(float));
     }
     memcpy(conv_state + (n_state_rows - 1) * state_stride, s->q, state_stride * sizeof(float));
+#ifdef PICOLM_GPU
+    /* While the device recurrence state is authoritative (the condition at the
+     * recurrence below), the GPU prefill and decode kernels read the DEVICE conv
+     * state. This host-side decode step updated the host copy only: push it back
+     * so a later GPU prefill chunk continues from this token. The host copy itself
+     * is refreshed from the device at the end of every GPU prefill
+     * (prefill_sync_host_ssm_conv). */
+    if (m->gpu.ssm_conv_state_dev[il] && m->gpu.ssm_state_dev[il] && m->gpu.kv_active &&
+        il < m->gpu.n_gpu_layers)
+        picolm_gpu_memcpy(m->gpu.ssm_conv_state_dev[il], conv_state,
+                          (size_t)n_state_rows * state_stride * sizeof(float), 1, m->gpu.device);
+#endif
 
     /* 6. Split into Q, K, V from conv_output (contiguous layout)
      * conv_output: [conv_dim] = [q_part + k_part + v_part]
@@ -7698,9 +7710,33 @@ after_qkv:
 /* Sync GPU KV cache to the host mirror up to pos_to for callers that may
  * switch to CPU decode or serialize the host cache. Only the device-owned
  * layers are flushed so partial-offload CPU tail rows are preserved. */
+/* Copy the SSM conv state of the GPU-resident layers to the host after a GPU
+ * prefill. The GPU prefill keeps it on the device only, but the host decode step
+ * (ssm_forward, used by the CPU-hybrid decode path PICOLM_GPU_PATH=0) convolves
+ * with the HOST copy, which still held the state from before the prefill (zeros
+ * on a fresh context): every hybrid decode token of a Qwen3.5 model was wrong
+ * from the first one on. It is a few rows of conv_dim floats per layer. The
+ * recurrence state needs no copy: ssm_forward uses the device one. */
+static void prefill_sync_host_ssm_conv(model_t *m) {
+    model_config_t *c = &m->config;
+    if (!c->has_ssm) return;
+    gpu_weights_t *gw = &m->gpu;
+    size_t sz = (size_t)(c->ssm_d_conv - 1) *
+                (size_t)(2 * c->ssm_d_state * c->ssm_n_group + c->ssm_d_inner) * sizeof(float);
+    int synced = 0;
+    for (int l = 0; l < c->n_layers && l < gw->n_gpu_layers; l++) {
+        if (m->weights.layers[l].is_attn_layer) continue;
+        if (!gw->ssm_conv_state_dev[l] || !gw->ssm_state_dev[l] || !m->state.ssm_conv_state[l]) continue;
+        if (!synced) { picolm_gpu_sync(gw->device); synced = 1; }
+        picolm_gpu_memcpy(m->state.ssm_conv_state[l], gw->ssm_conv_state_dev[l], sz, -1, gw->device);
+    }
+}
+
 static int prefill_sync_host_kv(model_t *m, int pos_to) {
     gpu_weights_t *gw = &m->gpu;
-    if (!gw->kv_active || getenv("PICOLM_NO_GPU_FLUSH")) return 1;
+    if (!gw->kv_active) return 1;
+    prefill_sync_host_ssm_conv(m);
+    if (getenv("PICOLM_NO_GPU_FLUSH")) return 1;
     model_config_t *c = &m->config;
     model_weights_t *w = &m->weights;
     run_state_t *s = &m->state;

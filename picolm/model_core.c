@@ -5296,13 +5296,20 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
              * per-dispatch sync floor) and silu*mul runs on the GPU. x and y
              * alias s->xb safely: expert_mlp memcpy()s x into device scratch
              * first. On miss (GPU off / a tensor not uploaded / OOM) fall
-             * through to the per-matmul path below. */
-            if (gpu_ok && gl->ffn_gate && gl->ffn_up && gl->ffn_down &&
+             * through to the per-matmul path below.
+             * It returns only the FFN output, so the residual add is done here:
+             * jumping to ffn_done without it dropped the whole FFN from every
+             * layer that took this path (F16/BF16/Q8_0 weights). Parallel-residual
+             * models feed the FFN from s->hb2, not s->xb: they keep the per-matmul
+             * path. */
+            if (gpu_ok && !c->use_parallel_residual &&
+                gl->ffn_gate && gl->ffn_up && gl->ffn_down &&
                 picolm_gpu_expert_mlp((picolm_gpu_tensor_t *)gl->ffn_gate,
                                       (picolm_gpu_tensor_t *)gl->ffn_up,
                                       (picolm_gpu_tensor_t *)gl->ffn_down,
                                       s->xb, s->xb, 1)) {
                 tensor_set_gpu_tensor(NULL, 0);
+                vec_add(s->x, s->xb, dim);
                 goto ffn_done;
             }
 #endif

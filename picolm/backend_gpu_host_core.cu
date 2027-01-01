@@ -3357,6 +3357,14 @@ int picolm_gpu_expert_mlp(picolm_gpu_tensor_t *gate, picolm_gpu_tensor_t *up,
     int is_q80 = (gate->qtype == GGUF_TYPE_Q8_0);
     if (!(is_f16 || is_q80)) return 0;
     if (gate->qtype != up->qtype || gate->qtype != down->qtype) return 0;
+    /* F16/BF16 weights only have the tiled kernels below. Without this check a
+     * short batch (S < F16_TILE_S, e.g. one decode token) or a wide row fell
+     * through into the Q8_0 path, which read the 16-bit weights as Q8_0 blocks
+     * and returned garbage. Decline instead: the caller runs its per-matmul path. */
+    if (is_f16 && !(S >= F16_TILE_S &&
+                    (int)gate->row_bytes + 2048 <= 49152 &&
+                    (int)up->row_bytes + 2048 <= 49152 &&
+                    (int)down->row_bytes + 2048 <= 49152)) return 0;
 
     gpu_device_ctx_t *ctx = find_ctx(gate->device);
     if (!select_ctx(ctx)) return 0;
