@@ -819,7 +819,7 @@ static int gpu_tensor_upload_impl(void **tensor,
     /* Native K-quant upload path. All K-quant types (Q2_K through Q6_K)
      * use native IMMA fast path when eligible. Fall back to scalar
      * dequant when IMMA cannot fire (small S/O, non-256-aligned I). */
-    if ((qtype == 10 || qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 141 || qtype == 139 || qtype == 18 || qtype == 23 || qtype == 138 || qtype == 137 || qtype == 21 || qtype == 17 || qtype == 16 || qtype == 19 || qtype == 22 || qtype == 20) && (I % 256) == 0 && O >= 8) {
+    if ((qtype == 10 || qtype == 11 || qtype == 12 || qtype == 13 || qtype == 14 || qtype == 141 || qtype == 139 || qtype == 140 || qtype == 18 || qtype == 23 || qtype == 138 || qtype == 137 || qtype == 21 || qtype == 17 || qtype == 16 || qtype == 19 || qtype == 22 || qtype == 20) && (I % 256) == 0 && O >= 8) {
         size_t blk_size = (qtype == 141) ? GPU_BLOCK_IQ6_K_SIZE :
                           (qtype == 139) ? 144 :
                           (qtype == 140) ? 176 :
