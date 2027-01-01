@@ -651,7 +651,7 @@ free_port() {
 
 server_model() {
     local mname; mname="$(basename "$MODEL" .gguf)"
-    local mdir="$WORK/$mname"; mkdir -p "$mdir"
+    local mdir="$WORK/$mname"; mkdir -p "$mdir/slots"
     local mfail=0 pf="$HERE/prompts/04_technical.txt" port="$SRV_PORT"
     log ""
     log "== $mname"
@@ -666,6 +666,7 @@ server_model() {
     # shellcheck disable=SC2086
     ${REGRESS_RUN_PREFIX:-} env -u PICOLM_GPU -u PICOLM_DUMP_LOGITS "${gpuenv[@]}" $BASE_ENV \
         "$BASE_BIN" --server "$MODEL" --host 127.0.0.1 --port "$port" -c "$CTX" \
+        --slot-save-path "$mdir/slots" \
         "${gpuargs[@]}" $THREADS $COMMON_ARGS > "$mdir/server.out" 2> "$mdir/server.err" &
     SRV_PID=$!
     local url="http://127.0.0.1:$port" t0=$SECONDS up=0
@@ -683,7 +684,7 @@ server_model() {
     fi
     log "  start      PASS  /health after $((SECONDS - t0)) s on a loopback port"
     "$PY" "$HERE/srvcheck.py" --url "$url" --prompt-file "$pf" --cli-out "$mdir/cli.out" \
-        --n "$SRV_N" --json "$mdir/srvcheck.json" 2>&1 | tee -a "$SUMMARY" || mfail=1
+        --n "$SRV_N" --slots --json "$mdir/srvcheck.json" 2>&1 | tee -a "$SUMMARY" || mfail=1
     if kill -0 "$SRV_PID" 2>/dev/null; then
         if srv_stop; then log "  shutdown   PASS  exited on SIGTERM"
         else log "  shutdown   FAIL  still running 20 s after SIGTERM (killed)"; mfail=1; fi

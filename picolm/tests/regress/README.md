@@ -57,6 +57,7 @@ runs `srvcheck.py` against it (greedy unless noted):
 | `chat-stream` | that request with `"stream": true`: the SSE `delta` contents join to the non-streamed text and the stream ends with `[DONE]` |
 | `dry` | a sampled `/completion` with `dry_multiplier` > 0 returns text |
 | `xtc` | a `/completion` with `xtc_probability` > 0 is accepted and returns text (request parsing only) |
+| `slot-file` | the server runs with `--slot-save-path` in the work dir: the cache at prompt + answer, saved and restored after an unrelated request (through `/slots?action=save\|restore`, and through a `/completion` with `kv_cache_file`), continues with exactly the text the live cache gave, from the restored positions; a `kv_cache_file` that does not exist yet prefills fresh and creates the file; a `kv_cache_file` with a path in it gets HTTP 400 |
 | `shutdown` | the server exits within 20 s of `SIGTERM`; it is also stopped when `run.sh` exits or is interrupted |
 
 `run.sh sanitize` builds CUDA unit-test targets in a scratch copy of the tree
