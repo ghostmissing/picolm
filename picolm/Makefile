@@ -458,6 +458,26 @@ tests/test_spec_rejection: tests/test_spec_rejection.c spec_decode.c spec_decode
 	$(CC) -std=c11 -O2 -g -D_GNU_SOURCE -Wall -Wextra -I. -o $@ \
 	    tests/test_spec_rejection.c spec_decode.c sampler.c -lm
 
+# Experimental continuous-batching scheduler and paged prefix KV allocator
+# (experimental/, not linked into picolm). Stub-model tests: allocator units,
+# speculative accept/reject parity and a 64-client stress run, built with
+# -Werror and run twice, plain and under ASan+UBSan (leak check on).
+CONT_BATCH_SRCS = tests/test_cont_batch.c experimental/cont_batch_engine.c experimental/prefix_kv_cache.c
+CONT_BATCH_DEPS = $(CONT_BATCH_SRCS) experimental/cont_batch_engine.h experimental/prefix_kv_cache.h
+CONT_BATCH_CFLAGS = -std=c11 -g -Wall -Wextra -Wpedantic -Werror
+.PHONY: test-cont-batch
+test-cont-batch: tests/test_cont_batch tests/test_cont_batch_san
+	./tests/test_cont_batch
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+	    ./tests/test_cont_batch_san
+
+tests/test_cont_batch: $(CONT_BATCH_DEPS)
+	$(CC) $(CONT_BATCH_CFLAGS) -O2 -o $@ $(CONT_BATCH_SRCS)
+
+tests/test_cont_batch_san: $(CONT_BATCH_DEPS)
+	$(CC) $(CONT_BATCH_CFLAGS) -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
+	    -fno-sanitize-recover=undefined -o $@ $(CONT_BATCH_SRCS)
+
 .PHONY: asan
 asan:
 	$(MAKE) $(TARGET) CFLAGS="-fsanitize=address -g -O2 $(NATIVE_MARCH) $(call simd_defines_for,$(NATIVE_MARCH)) -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wpedantic -fopenmp -Itools/q4probe -DPICOLM_SERVER" LDFLAGS="-lm -lpthread -fopenmp -fsanitize=address"
