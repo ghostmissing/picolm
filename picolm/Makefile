@@ -58,6 +58,8 @@ help:
 	@echo "    make check-simd-diff    Cross-SIMD-tier differential comparison"
 	@echo "    make check-oracle       Compare against a reference implementation"
 	@echo "    make check-quant        Quantisation round-trip checks"
+	@echo "    make test-numa-pool     Experimental NUMA/L3 worker pool (NUMA_SAN=thread etc.)"
+	@echo "    make fuzz-picolm        Differential fuzz of ./picolm on synthetic GGUFs (FUZZ_ARGS=)"
 	@echo ""
 	@echo "  Misc:"
 	@echo "    make viz            Build the visualiser"
@@ -458,6 +460,76 @@ tests/test_spec_rejection: tests/test_spec_rejection.c spec_decode.c spec_decode
 	$(CC) -std=c11 -O2 -g -D_GNU_SOURCE -Wall -Wextra -I. -o $@ \
 	    tests/test_spec_rejection.c spec_decode.c sampler.c -lm
 
+# Experimental continuous-batching scheduler and paged prefix KV allocator
+# (experimental/, not linked into picolm). Stub-model tests: allocator units,
+# speculative accept/reject parity and a 64-client stress run, built with
+# -Werror and run twice, plain and under ASan+UBSan (leak check on).
+CONT_BATCH_SRCS = tests/test_cont_batch.c experimental/cont_batch_engine.c experimental/prefix_kv_cache.c
+CONT_BATCH_DEPS = $(CONT_BATCH_SRCS) experimental/cont_batch_engine.h experimental/prefix_kv_cache.h
+CONT_BATCH_CFLAGS = -std=c11 -g -Wall -Wextra -Wpedantic -Werror
+.PHONY: test-cont-batch
+test-cont-batch: tests/test_cont_batch tests/test_cont_batch_san
+	./tests/test_cont_batch
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+	    ./tests/test_cont_batch_san
+
+tests/test_cont_batch: $(CONT_BATCH_DEPS)
+	$(CC) $(CONT_BATCH_CFLAGS) -O2 -o $@ $(CONT_BATCH_SRCS)
+
+tests/test_cont_batch_san: $(CONT_BATCH_DEPS)
+	$(CC) $(CONT_BATCH_CFLAGS) -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
+	    -fno-sanitize-recover=undefined -o $@ $(CONT_BATCH_SRCS)
+
+# --- picolm-quantize (experimental/): GGUF -> GGUF quantizer with importance
+# matrix and VRAM-budget planner. Links the model objects (not picolm.o or
+# server.o) and wraps matmul() so `picolm-quantize collect` can observe the
+# activations of picolm's own forward pass. Built with the same native flags
+# as `make all`, so the objects are shared with ./picolm.
+PQ_SRCS = experimental/picolm_quantize.c experimental/imatrix.c experimental/vram_planner.c
+PQ_DEPS = $(PQ_SRCS) experimental/picolm_quantize.h
+PQ_OBJS = $(filter-out picolm.o server.o,$(OBJS))
+PQ_NATIVE = $(NATIVE_MARCH) $(call simd_flags_for,$(NATIVE_MARCH)) $(call simd_defines_for,$(NATIVE_MARCH)) $(if $(filter 1,$(call _have_neon,$(NATIVE_MARCH))),-DPICOLM_NEON,) $(if $(filter 1,$(call _have_i8mm,$(NATIVE_MARCH))),-DPICOLM_I8MM,)
+PQ_LINK = -Wl,--wrap=matmul $(LDFLAGS) $(GPU_LIBS) -lstdc++
+.PHONY: picolm-quantize test-quantize-tool pq-bin
+picolm-quantize:
+	$(MAKE) pq-bin CFLAGS="$(CFLAGS) $(PQ_NATIVE)"
+pq-bin: $(PQ_DEPS) $(PQ_OBJS) $(GPU_OBJS)
+	$(CC) $(CFLAGS) -o picolm-quantize $(PQ_SRCS) $(PQ_OBJS) $(GPU_OBJS) $(PQ_LINK)
+
+test-quantize-tool:
+	$(MAKE) $(TARGET) pq-bin tests/test_quantize_tool CFLAGS="$(CFLAGS) $(PQ_NATIVE)"
+	./tests/test_quantize_tool
+tests/test_quantize_tool: tests/test_quantize_tool.c $(PQ_DEPS) $(PQ_OBJS) $(GPU_OBJS)
+	$(CC) $(CFLAGS) -DPQ_NO_MAIN -o $@ tests/test_quantize_tool.c $(PQ_SRCS) $(PQ_OBJS) $(GPU_OBJS) $(PQ_LINK)
+
+# Experimental standalone mmproj vision encoder (experimental/vision_*, not
+# linked into picolm). CPU F32 build by default; VISION_CUDA=1 adds the CUDA
+# FP16 encoder (uses NVCC / CUDA_ARCH / CUDAFLAGS from the CUDA section below).
+#   make picolm-vision [VISION_CUDA=1]        CLI: picolm-vision -m mmproj.gguf -i img.ppm
+#   make test-vision-encoder [VISION_CUDA=1]  synthetic-model unit tests (+ GPU vs CPU)
+# Both binaries are always rebuilt, so switching VISION_CUDA needs no clean.
+VISION_SRCS = experimental/vision_gguf.c experimental/vision_cpu.c
+VISION_CFLAGS = -std=c11 -O2 -g -Wall -Wextra -Werror -fopenmp
+VISION_CUDA ?= 0
+VISION_LIBS = -lm
+ifeq ($(VISION_CUDA),1)
+VISION_CU_OBJ = experimental/vision_gpu.o
+VISION_CFLAGS += -DPICOLM_VISION_CUDA=1
+VISION_LIBS += -L$(CUDA_LIB) -lcudart -lstdc++
+endif
+.PHONY: picolm-vision test-vision-encoder tests/test_vision_encoder $(VISION_CU_OBJ)
+picolm-vision: $(VISION_CU_OBJ)
+	$(CC) $(VISION_CFLAGS) -o $@ experimental/picolm_vision_cli.c $(VISION_SRCS) $(VISION_CU_OBJ) $(VISION_LIBS)
+
+test-vision-encoder: tests/test_vision_encoder
+	./tests/test_vision_encoder
+
+tests/test_vision_encoder: $(VISION_CU_OBJ)
+	$(CC) $(VISION_CFLAGS) -o $@ tests/test_vision_encoder.c $(VISION_SRCS) $(VISION_CU_OBJ) $(VISION_LIBS)
+
+experimental/vision_gpu.o:
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -c -o $@ experimental/vision_gpu.cu
+
 .PHONY: asan
 asan:
 	$(MAKE) $(TARGET) CFLAGS="-fsanitize=address -g -O2 $(NATIVE_MARCH) $(call simd_defines_for,$(NATIVE_MARCH)) -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wpedantic -fopenmp -Itools/q4probe -DPICOLM_SERVER" LDFLAGS="-lm -lpthread -fopenmp -fsanitize=address"
@@ -593,6 +665,17 @@ test-g4-attn-gemm-gpu: tests/test_g4_attn_gemm_gpu.cu $(CUDA_OBJS)
 test-attn-hmma-gpu: tests/test_attn_hmma_gpu.cu backend_gpu_kernels-cuda.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_attn_hmma_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
 
+# GPU check: experimental universal GQA attention (experimental/gqa_attn_universal.cu) against a
+# double CPU reference: head_dim 64-512, G 1-16, F16/Q8_0 KV. Builds and runs the sweep;
+# `./test_gqa_universal small` is the compute-sanitizer set, `./test_gqa_universal bench` the timings.
+.PHONY: test-gqa-universal
+test-gqa-universal: test_gqa_universal
+	./test_gqa_universal
+
+test_gqa_universal: tests/test_gqa_universal.cu experimental/gqa_attn_universal.cu experimental/gqa_attn_universal.h backend_gpu_kernels-cuda.o
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -Xcompiler -fopenmp -o $@ tests/test_gqa_universal.cu \
+	    experimental/gqa_attn_universal.cu backend_gpu_kernels-cuda.o -I. $(CUDA_CUBLAS_LIBS)
+
 # GPU check: FA3 (register-resident O, head_dim 256) agrees with the scalar warpgrp kernel.
 # Randomised check of the GPU KV host-mirror watermark (backend_kv_watermark.h), the exact logic the
 # backend runs: prefill / decode / rewind / decode-replay / bulk upload / clear / overflow, host == device
@@ -630,6 +713,21 @@ test-kv-stream-mock: tests/kvstream_mock.cpp backend_gpu_kvstream.cuh backend_gp
 .PHONY: test-kv-watermark
 test-kv-watermark: tests/test_kv_watermark.c backend_kv_watermark.h
 	$(CC) -std=c99 -O2 -Wall -I. -o test_kv_watermark tests/test_kv_watermark.c
+
+# Standalone NUMA / L3-group worker pool (experimental/numa_pool.{h,c}, not used by
+# the main build): topology parsing on synthetic sysfs trees, pool / barrier /
+# parallel-for stress, node-bound allocation fallbacks. Also builds the MoE
+# bandwidth benchmark ./bench_numa_moe (run it by hand, --help). Sanitizers:
+# NUMA_SAN=address,undefined or NUMA_SAN=thread. NUMA_RUNS sets the stress length.
+NUMA_SAN ?=
+NUMA_RUNS ?= 3000
+NUMA_CFLAGS = -std=c11 -O2 -g -D_GNU_SOURCE -Wall -Wextra -Wpedantic -Werror -pthread \
+    $(if $(NUMA_SAN),-fsanitize=$(NUMA_SAN) -fno-sanitize-recover=all -fno-omit-frame-pointer)
+.PHONY: test-numa-pool
+test-numa-pool: tests/test_numa_pool.c experimental/numa_pool.c experimental/numa_pool.h experimental/bench_numa_moe.c
+	$(CC) $(NUMA_CFLAGS) -o tests/test_numa_pool tests/test_numa_pool.c experimental/numa_pool.c
+	$(CC) $(NUMA_CFLAGS) -o bench_numa_moe experimental/bench_numa_moe.c experimental/numa_pool.c -lm
+	./tests/test_numa_pool $(NUMA_RUNS)
 
 # Restructured chunked gated-delta-rule SSM prefill (backend_gpu_ssm_chunk2.cuh).
 # CPU emulation: executes the real kernels and checks them against a token-sequential double-precision
@@ -708,6 +806,19 @@ test-iq6k-gemm-gpu: tests/test_iq6k_gemm_gpu.cu backend_gpu_kernels-cuda.o
 # GPU check: Volta tensor-core Q4_K/Q5_K/Q6_K GEMM against a CPU reference.
 test-kq-gemm-gpu: tests/test_kq_gemm_gpu.cu backend_gpu_kernels-cuda.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_kq_gemm_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
+
+# GPU check (experimental/, not linked into picolm): Volta fused Q8_0/Q4_K/Q6_K
+# dequant + fp16 tensor-core GEMM against a CPU F32 oracle and bit for bit
+# against the dequantise + h16 GEMM path. `./test_volta_fused_gemm bench` times
+# it against that path and dequantise + cuBLAS (hence -lcublas).
+.PHONY: test-volta-fused-gemm
+test-volta-fused-gemm: test_volta_fused_gemm
+	./test_volta_fused_gemm
+
+test_volta_fused_gemm: tests/test_volta_fused_gemm.cu experimental/volta_fused_gemm.cu experimental/volta_fused_gemm.h backend_gpu_kernels-cuda.o quant.c quant.h
+	$(CC) -O2 -std=c11 -D_GNU_SOURCE -I. -c quant.c -o quant_ref_test.o
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o $@ tests/test_volta_fused_gemm.cu experimental/volta_fused_gemm.cu \
+	    backend_gpu_kernels-cuda.o quant_ref_test.o -I. -lcublas
 
 # GPU check: small-batch Q4_K/Q5_K/Q6_K GEMV equals the decode GEMV row by row.
 test-kq-gemv-mc-gpu: tests/test_kq_gemv_mc_gpu.cu backend_gpu_kernels-cuda.o
@@ -1685,3 +1796,29 @@ msvc-selftest-gpu:
 
 msvc-clean:
 	@-del /q .msvc_cpu 2>NUL || true
+
+# --- Kernel autotuner (experimental/, standalone; changes no kernel) ---
+# picolm-autotune-cpu: sweeps the CPU matmul split/threshold knobs on this host
+# with picolm's own quant.c kernels. picolm-autotune-gpu: sweeps GEMV shapes and
+# the prefill GEMM crossovers on the local CUDA GPU (needs backend_gpu_kernels-cuda.o).
+# Feed both JSON files to experimental/autotune_emit.py for tune_report.json and
+# picolm_tuned_dispatch.h; tests/test_autotune.sh is the smoke test.
+picolm-autotune-cpu: experimental/autotune_cpu.c quant.c quant.h $(SGEMM_SRCS)
+	$(CC) $(TEST_NATIVE_CFLAGS) -I. -o $@ experimental/autotune_cpu.c quant.c $(SGEMM_SRCS) -lm -lpthread -fopenmp
+
+picolm-autotune-gpu: experimental/autotune_volta.cu backend_gpu_kernels-cuda.o
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o $@ experimental/autotune_volta.cu backend_gpu_kernels-cuda.o -I. $(CUDA_CUBLAS_LIBS)
+# Differential fuzz (tests/fuzz/README.md): synthetic random-weight GGUFs for
+# each supported architecture x quant type, run through several code paths of
+# an already built binary (batched vs chunked prefill, thread count, --spec,
+# optional sanitizer build, GPU vs CPU with FUZZ_ARGS="--gpu") and compared
+# logit by logit. Prints a pass/fail matrix; reproducers go under --out
+# (default: a picolm-fuzz dir in the system temp dir, outside the tree).
+# Standard-library Python only. Examples:
+#   make fuzz-picolm FUZZ_ARGS="--arch llama,qwen35 --quant Q4_K --seeds 1-3"
+#   make fuzz-picolm FUZZ_ARGS="--san-bin /path/to/asan-ubsan/picolm"
+FUZZ_BIN  ?= ./$(TARGET)
+FUZZ_ARGS ?=
+.PHONY: fuzz-picolm
+fuzz-picolm:
+	python3 tests/fuzz/run_fuzz.py --bin $(FUZZ_BIN) $(FUZZ_ARGS)
