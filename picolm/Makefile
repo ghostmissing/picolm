@@ -613,6 +613,17 @@ test-g4-attn-gemm-gpu: tests/test_g4_attn_gemm_gpu.cu $(CUDA_OBJS)
 test-attn-hmma-gpu: tests/test_attn_hmma_gpu.cu backend_gpu_kernels-cuda.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_attn_hmma_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
 
+# GPU check: experimental universal GQA attention (experimental/gqa_attn_universal.cu) against a
+# double CPU reference: head_dim 64-512, G 1-16, F16/Q8_0 KV. Builds and runs the sweep;
+# `./test_gqa_universal small` is the compute-sanitizer set, `./test_gqa_universal bench` the timings.
+.PHONY: test-gqa-universal
+test-gqa-universal: test_gqa_universal
+	./test_gqa_universal
+
+test_gqa_universal: tests/test_gqa_universal.cu experimental/gqa_attn_universal.cu experimental/gqa_attn_universal.h backend_gpu_kernels-cuda.o
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -Xcompiler -fopenmp -o $@ tests/test_gqa_universal.cu \
+	    experimental/gqa_attn_universal.cu backend_gpu_kernels-cuda.o -I. $(CUDA_CUBLAS_LIBS)
+
 # GPU check: FA3 (register-resident O, head_dim 256) agrees with the scalar warpgrp kernel.
 # Randomised check of the GPU KV host-mirror watermark (backend_kv_watermark.h), the exact logic the
 # backend runs: prefill / decode / rewind / decode-replay / bulk upload / clear / overflow, host == device
