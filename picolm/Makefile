@@ -826,6 +826,18 @@ test_volta_fused_gemm: tests/test_volta_fused_gemm.cu experimental/volta_fused_g
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o $@ tests/test_volta_fused_gemm.cu experimental/volta_fused_gemm.cu \
 	    backend_gpu_kernels-cuda.o quant_ref_test.o -I. -lcublas
 
+# GPU check (experimental/, not linked into picolm): CUDA-graph decode engine on a
+# synthetic multi-layer decode loop. Every replay mode (device-side position,
+# kernel-node argument patching, re-capture) bit-identical to the eager run;
+# kernels against a double CPU reference. `./test_cuda_graph_decode small` is the
+# compute-sanitizer set, `./test_cuda_graph_decode bench [depth] [tokens]` the timings.
+.PHONY: test-cuda-graph-decode
+test-cuda-graph-decode: test_cuda_graph_decode
+	./test_cuda_graph_decode
+
+test_cuda_graph_decode: tests/test_cuda_graph_decode.cu experimental/cuda_graph_decode.cu experimental/cuda_graph_decode.h
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -o $@ tests/test_cuda_graph_decode.cu experimental/cuda_graph_decode.cu -I.
+
 # GPU check: small-batch Q4_K/Q5_K/Q6_K GEMV equals the decode GEMV row by row.
 test-kq-gemv-mc-gpu: tests/test_kq_gemv_mc_gpu.cu backend_gpu_kernels-cuda.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_kq_gemv_mc_gpu $^ -I. $(CUDA_CUBLAS_LIBS)

@@ -83,3 +83,4 @@ picolm/test_iq_gemv_mc_gpu
 picolm/test_quant_matmul_gpu
 picolm/test_iq3s_gemm_gpu
 picolm.vulkan
+picolm/test_cuda_graph_decode
