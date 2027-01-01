@@ -255,7 +255,7 @@ static void picolm_gpu_kv_quant_store_kernel(MockCfg c, uint8_t *dst, const floa
 
 static int g_use_warp = 0, g_use_tile = 0;
 static int attn_decode_warp_ok(int, int, int, int) { return g_use_warp; }
-static int attn_decode_tile_ok(int, int, int, int) { return g_use_tile; }
+static int attn_decode_use_tile16(int, int, int, int, int) { return g_use_tile; }
 static int attn_decode_tile_keys(void) { return 64; }
 
 static void mock_decode_partials(float *pmax, float *psum, float *pacc, const float *q, const uint8_t *kb, const uint8_t *vb,

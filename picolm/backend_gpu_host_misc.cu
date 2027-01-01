@@ -873,19 +873,30 @@ static int attn_decode_warp_ok(int head_dim, int kv_mul, int kv_type, int kv_typ
 #endif
 }
 
-/* Tile decode attention (backend_gpu_attn_decode_tile.cuh): all KV types 0..4, head_dim 64/128/256, GQA group 1/2/3/4/6/8. It replaces both
- * the warp kernel (which cannot do TQ and runs a serial softmax chain per key) and the generic split kernel (~15 barriers per key).
- * PICOLM_ATTN_DECODE_TILE=0 restores the old kernels; PICOLM_ATTN_DECODE_TILE_KEYS=<n> sets the keys per split (default 128). */
+/* 16-key tile decode attention (backend_gpu_attn_decode_tile.cuh): all KV types 0..4, head_dim 64/128/256, GQA group
+ * 1/2/3/4/6/8/16, 128 keys per split. PICOLM_ATTN_DECODE_TILE=0 turns it off together with the 32-key tile kernel in the
+ * warp launcher. */
 static int attn_decode_tile_ok(int head_dim, int kv_mul, int kv_type, int kv_type_v) {
     static int off = -1;
     if (off < 0) { const char *e = getenv("PICOLM_ATTN_DECODE_TILE"); off = (e && e[0] == '0') ? 1 : 0; }
     return !off && kv_type >= 0 && kv_type <= 4 && kv_type_v >= 0 && kv_type_v <= 4 && (head_dim == 64 || head_dim == 128 || head_dim == 256)
         && (kv_mul == 1 || kv_mul == 2 || kv_mul == 3 || kv_mul == 4 || kv_mul == 6 || kv_mul == 8 || kv_mul == 16);
 }
-static int attn_decode_tile_keys(void) {
-    static int k = -1;
-    if (k < 0) { const char *e = getenv("PICOLM_ATTN_DECODE_TILE_KEYS"); k = e ? atoi(e) : 128; if (k < 16) k = 16; }   /* 16 = ADT_TK, one tile */
-    return k;
+static int attn_decode_tile_keys(void) { return 128; }   /* keys per split; 64..256 measured within a few % on a V100 */
+
+/* Which decode kernel wins, from a V100 head-to-head of the two tile kernels (tests/bench_attn_decode_tile.cu):
+ * - Q4_0/TQ3/TQ4 K or V: 16-key tile, 2-27x over the warp/split kernels they used before.
+ * - F16 K and V: the warp launcher (its 32-key tile kernel runs 2-3x faster from ~3K keys on, the warp kernel
+ *   wins below that).
+ * - Q8_0 (or Q8_0 K + F16 V): the warp launcher up to 2048 keys; past that the 16-key tile for mixed K/V and for
+ *   wide groups (G >= 6 or head_dim 256: 1.1-1.9x), the warp launcher for narrow ones (G <= 4 at head_dim <= 128). */
+static int attn_decode_use_tile16(int head_dim, int kv_mul, int kv_type, int kv_type_v, int total_kv) {
+    if (!attn_decode_tile_ok(head_dim, kv_mul, kv_type, kv_type_v)) return 0;
+    if (kv_type > 1 || kv_type_v > 1 || !attn_decode_warp_ok(head_dim, kv_mul, kv_type, kv_type_v)) return 1;
+    if (kv_type == 0 && kv_type_v == 0) return 0;
+    if (total_kv <= 2048) return 0;
+    if (kv_type == kv_type_v && kv_mul < 6 && head_dim < 256) return 0;
+    return 1;
 }
 
 #include "backend_gpu_kvstream.cuh"
@@ -943,7 +954,7 @@ attn_decode_dispatch(float *xb_dev, const float *q_dev,
         if (no_gpu_attn) return 0;
     }
     int warp_kernel = attn_decode_warp_ok(head_dim, kv_mul, kv_type, kv_type_v);
-    const int tile_kernel = attn_decode_tile_ok(head_dim, kv_mul, kv_type, kv_type_v);
+    const int tile_kernel = attn_decode_use_tile16(head_dim, kv_mul, kv_type, kv_type_v, total_kv);
     if (tile_kernel) warp_kernel = 0;
     if (warp_kernel) {
         /* ~384 blocks; keep at least 16 keys per split.

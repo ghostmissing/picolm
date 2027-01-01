@@ -802,6 +802,8 @@ test-moe-topk-nan-gpu: tests/test_moe_topk_nan_gpu.cu backend_gpu_kernels-cuda.o
 # GPU check: warp-per-key decode attention agrees with the split kernel.
 test-attn-decode-gpu: tests/test_attn_decode_gpu.cu backend_gpu_kernels-cuda.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_attn_decode_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
+bench-attn-decode-tile: tests/bench_attn_decode_tile.cu backend_gpu_kernels-cuda.o
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o bench_attn_decode_tile $^ -I. $(CUDA_CUBLAS_LIBS)
 
 # GPU check: Volta tensor-core IQ6_K GEMM against a CPU reference.
 test-iq6k-gemm-gpu: tests/test_iq6k_gemm_gpu.cu backend_gpu_kernels-cuda.o

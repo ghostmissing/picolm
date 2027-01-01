@@ -834,7 +834,7 @@ static int kvs_attn_decode(float *xb_dev, const float *q_dev, int ord, int pos, 
     static kvs_dec_t d;
     d.ctx = ctx; d.q = q_dev; d.ord = ord; d.pos = pos; d.n_heads = n_heads; d.n_kv = n_kv_heads; d.hd = head_dim;
     d.max_seq = st->max_seq; d.kt = kt; d.vt = vt; d.kps = kps; d.khs = khs; d.vps = vps; d.vhs = vhs;
-    d.tile = attn_decode_tile_ok(head_dim, kv_mul, kt, vt);
+    d.tile = attn_decode_use_tile16(head_dim, kv_mul, kt, vt, n);
     d.warp = d.tile ? 0 : attn_decode_warp_ok(head_dim, kv_mul, kt, vt);
 
     /* split budget: the same total the whole-history launch would use, shared out by span length */
