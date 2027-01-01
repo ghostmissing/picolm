@@ -137,6 +137,11 @@ int kvcache_save_ex(const model_t *m, const char *path, int n_pos, const int *to
     _kv_errno = 0;
     const model_config_t *c = &m->config;
     const run_state_t *s = &m->state;
+    if (c->is_gemma4) {   /* own per-layer cache (model_gemma4.c) */
+        int rc = gemma4_kv_save(m, path, n_pos, tokens, out_errno);
+        _kv_errno = out_errno ? *out_errno : 0;
+        return rc;
+    }
 
     if (n_pos <= 0 || n_pos > c->max_seq_len) return -1;
 
@@ -408,6 +413,7 @@ int kvcache_save(const model_t *m, const char *path, int n_pos, const int *token
 
 int kvcache_load(model_t *m, const char *path, int **tokens_out) {
     *tokens_out = NULL;
+    if (m->config.is_gemma4) return gemma4_kv_load(m, path, tokens_out);
     const model_config_t *c = &m->config;
     run_state_t *s = &m->state;
 

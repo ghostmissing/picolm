@@ -2624,7 +2624,8 @@ int main(int argc, char **argv) {
          * buffers, but the GPU side is unaware.  Without this upload the GPU
          * kernels would see whatever garbage was left from model init. */
 #ifdef PICOLM_GPU
-        if (cache_pos > 0 && model.gpu.kv_active && model.gpu.device >= 0) {
+        /* Gemma 4: gemma4_kv_load() already wrote its own (VRAM) cache. */
+        if (cache_pos > 0 && model.gpu.kv_active && model.gpu.device >= 0 && !model.config.is_gemma4) {
             /* No longer gated on F16. picolm_gpu_kv_upload_layer() derives the
              * row size from the cache's own layout, and the host cache that
              * kvcache_load() filled is already in that same format, so a q4_0
@@ -2974,6 +2975,13 @@ int main(int argc, char **argv) {
                 start_pos = 0;
             }
         } else {
+            /* Gemma 4: the sliding-window ring may no longer hold the keys
+             * before start_pos (a long generation after the cached prompt). */
+            if (start_pos > 0 && !model_kv_can_resume(&model, start_pos)) {
+                fprintf(stderr, "KV cache: %d/%d tokens match, but the cache cannot rewind there; "
+                                "re-prefilling\n", start_pos, n_prompt);
+                start_pos = 0;
+            }
             fprintf(stderr, "KV cache reuse: %d/%d prompt tokens match (%d new to prefill)\n",
                     start_pos, n_prompt, n_prompt - start_pos);
         }
@@ -3737,7 +3745,8 @@ int main(int argc, char **argv) {
          * device cache first (any KV type; only the layers the device holds), or the file contains
          * zeros for everything generated on the GPU and restoring it destroys the session. */
 #ifdef PICOLM_GPU
-        if (model.gpu.kv_active && model.gpu.device >= 0 && total_tokens > 0) {
+        /* Gemma 4: gemma4_kv_save() reads its own VRAM cache. */
+        if (model.gpu.kv_active && model.gpu.device >= 0 && total_tokens > 0 && !model.config.is_gemma4) {
             int n_attn_ord = model.gpu.gpu_kv_layers;
             if (n_attn_ord <= 0) n_attn_ord = picolm_count_attn_layers(&model);
             if (!kv_mirror_ensure(&model))
