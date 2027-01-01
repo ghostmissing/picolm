@@ -115,7 +115,7 @@ __global__ void picolm_q8_0_gemv_rows(picolm_gemv_rows_t rows, const int8_t *xq,
 /* Q8_0 GEMV over S = 2..PICOLM_Q8_GEMV_MC_MAX activation rows (one weight pass);
  * column c matches picolm_q8_0_gemv on row c bit for bit. Returns 0 (nothing
  * launched) outside that range. */
-#define PICOLM_Q8_GEMV_MC_MAX 8
+#define PICOLM_Q8_GEMV_MC_MAX 16
 int picolm_q8_0_gemv_mc_launch(gpuStream_t stream, float *y, const int8_t *xq, const float *xd,
                                const void *weights, int S, int I, int O, int row_bytes, int y_stride);
 

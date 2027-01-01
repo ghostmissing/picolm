@@ -1186,7 +1186,8 @@ int picolm_q8_0_gemv_mc_launch(gpuStream_t stream, float *y, const int8_t *xq, c
                                const void *weights, int S, int I, int O, int row_bytes, int y_stride) {
     if (S < 2 || S > PICOLM_Q8_GEMV_MC_MAX || I % 32 != 0 || O < 1) return 0;
     /* V100, 24B Q8_0, ms per pass at R = 1 / 2 / 4: S=2 38.5 / 40.2 / 40.6,
-     * S=4 42.8 / 41.5 / 45.2, S=8 63.3 / 52.6 / 66.4 (decode 32.8). */
+     * S=4 42.8 / 41.5 / 45.2, S=8 63.3 / 52.6 / 66.4 (decode 32.8). Up to S = 16 this
+ * still beats the split-K HMMA tile (24B Q8_0 prompt in 12-token batches: 77 -> 160 tok/s). */
     const int R = S >= 3 ? 2 : 1;
     switch (S) {
     case 2: q8_0_gemv_mc_go<2>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
@@ -1195,7 +1196,15 @@ int picolm_q8_0_gemv_mc_launch(gpuStream_t stream, float *y, const int8_t *xq, c
     case 5: q8_0_gemv_mc_go<5>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
     case 6: q8_0_gemv_mc_go<6>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
     case 7: q8_0_gemv_mc_go<7>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
-    default: q8_0_gemv_mc_go<8>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    case 8: q8_0_gemv_mc_go<8>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    case 9: q8_0_gemv_mc_go<9>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    case 10: q8_0_gemv_mc_go<10>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    case 11: q8_0_gemv_mc_go<11>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    case 12: q8_0_gemv_mc_go<12>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    case 13: q8_0_gemv_mc_go<13>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    case 14: q8_0_gemv_mc_go<14>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    case 15: q8_0_gemv_mc_go<15>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    default: q8_0_gemv_mc_go<16>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
     }
     return 1;
 }
