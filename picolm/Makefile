@@ -861,7 +861,7 @@ test-volta-fused-ops: test_volta_fused_ops
 
 test_volta_fused_ops: tests/test_volta_fused_ops.cu experimental/volta_fused_ops.cu experimental/volta_fused_ops.h backend_gpu_kernels-cuda.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o $@ tests/test_volta_fused_ops.cu experimental/volta_fused_ops.cu \
-	    backend_gpu_kernels-cuda.o -I.
+	    backend_gpu_kernels-cuda.o -I. $(CUDA_CUBLAS_LIBS)
 
 # GPU check: small-batch Q4_K/Q5_K/Q6_K GEMV equals the decode GEMV row by row.
 test-kq-gemv-mc-gpu: tests/test_kq_gemv_mc_gpu.cu backend_gpu_kernels-cuda.o
