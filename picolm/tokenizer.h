@@ -14,7 +14,8 @@ typedef struct {
     int32_t  eot_id;     /* end of turn (GGUF eot_token_id), -1 if none */
     int32_t  eom_id;     /* end of message (GGUF eom_token_id), -1 if none */
     int space_marker; /* 0=U+2581 (default), 1=U+0100 (smollm), 2=literal space (qwen35/gpt2), 3=qwen35 */
-    const int32_t *token_type;  /* token_type[i] = type of token i (3=control, 4=user_defined) */
+    const void *token_type;     /* raw GGUF int32 array (3=control, 4=user_defined); not
+                                 * 4-byte aligned in the mmap: read with memcpy */
     int n_token_type;           /* number of entries in token_type array */
     int add_space_prefix;       /* prepend space marker to input (from GGUF add_space_prefix) */
     /* Special tokens cache (for SPM partitioning) */

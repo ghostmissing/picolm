@@ -168,7 +168,7 @@ int tokenizer_load(tokenizer_t *t, const model_t *m) {
 
     /* Read token_type array (3=control, 4=user_defined) */
     if (m->tok_token_type_data && m->tok_n_token_type > 0) {
-        t->token_type = (const int32_t *)m->tok_token_type_data;
+        t->token_type = m->tok_token_type_data;
         t->n_token_type = (int)m->tok_n_token_type;
         if (t->n_token_type > vs) t->n_token_type = vs;
     }
@@ -190,14 +190,16 @@ int tokenizer_load(tokenizer_t *t, const model_t *m) {
         int nspec = 0;
         int nn = t->n_token_type;
         for (int i = 0; i < nn && i < vs; i++) {
-            int32_t ty = t->token_type[i];
+            int32_t ty;
+            memcpy(&ty, (const char *)t->token_type + 4 * (size_t)i, 4);
             if (ty == 3 || ty == 4 || ty == 5) nspec++;
         }
         if (nspec > 0) {
             t->special_tokens = (int *)malloc((size_t)nspec * sizeof(int));
             int idx = 0;
             for (int i = 0; i < nn && i < vs; i++) {
-                int32_t ty = t->token_type[i];
+                int32_t ty;
+                memcpy(&ty, (const char *)t->token_type + 4 * (size_t)i, 4);
                 if (ty == 3 || ty == 4 || ty == 5) {
                     t->special_tokens[idx++] = i;
                 }

@@ -5001,23 +5001,16 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
 
         /* QK-norm (Qwen3): per-head RMSNorm applied before RoPE */
         if (lw->attn_q_norm) {
+            /* On the CPU: s->q, k_tmp and the norm weights are pageable host
+             * memory, which a GPU kernel cannot read (picolm_gpu_rmsnorm_batched
+             * needs device-accessible x/out, and it does not sync before we
+             * read the result). */
             float *qnw = s->attn_q_norm_w[l];
             float *knw = s->attn_k_norm_w[l];
-            int qk_done = 0;
-#ifdef PICOLM_GPU
-            if (gpu_ok && m->gpu.active) {
-                if (picolm_gpu_rmsnorm_batched(s->q, s->q, qnw, head_dim, c->rms_norm_eps, n_heads, 0, m->gpu.device) &&
-                    picolm_gpu_rmsnorm_batched(k_tmp, k_tmp, knw, head_dim, c->rms_norm_eps, n_kv_heads, 0, m->gpu.device)) {
-                    qk_done = 1;
-                }
-            }
-#endif
-            if (!qk_done) {
-                for (int h = 0; h < n_heads; h++)
-                    rmsnorm(s->q + h * head_dim, s->q + h * head_dim, qnw, head_dim, c->rms_norm_eps);
-                for (int h = 0; h < n_kv_heads; h++)
-                    rmsnorm(k_tmp + h * head_dim, k_tmp + h * head_dim, knw, head_dim, c->rms_norm_eps);
-            }
+            for (int h = 0; h < n_heads; h++)
+                rmsnorm(s->q + h * head_dim, s->q + h * head_dim, qnw, head_dim, c->rms_norm_eps);
+            for (int h = 0; h < n_kv_heads; h++)
+                rmsnorm(k_tmp + h * head_dim, k_tmp + h * head_dim, knw, head_dim, c->rms_norm_eps);
         }
 
         /* Debug: dump K from KV cache during decode at pos=3 (first decode step) */
@@ -5303,13 +5296,20 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
              * per-dispatch sync floor) and silu*mul runs on the GPU. x and y
              * alias s->xb safely: expert_mlp memcpy()s x into device scratch
              * first. On miss (GPU off / a tensor not uploaded / OOM) fall
-             * through to the per-matmul path below. */
-            if (gpu_ok && gl->ffn_gate && gl->ffn_up && gl->ffn_down &&
+             * through to the per-matmul path below.
+             * It returns only the FFN output, so the residual add is done here:
+             * jumping to ffn_done without it dropped the whole FFN from every
+             * layer that took this path (F16/BF16/Q8_0 weights). Parallel-residual
+             * models feed the FFN from s->hb2, not s->xb: they keep the per-matmul
+             * path. */
+            if (gpu_ok && !c->use_parallel_residual &&
+                gl->ffn_gate && gl->ffn_up && gl->ffn_down &&
                 picolm_gpu_expert_mlp((picolm_gpu_tensor_t *)gl->ffn_gate,
                                       (picolm_gpu_tensor_t *)gl->ffn_up,
                                       (picolm_gpu_tensor_t *)gl->ffn_down,
                                       s->xb, s->xb, 1)) {
                 tensor_set_gpu_tensor(NULL, 0);
+                vec_add(s->x, s->xb, dim);
                 goto ffn_done;
             }
 #endif
@@ -7756,12 +7756,7 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
                  * using head_dim/2 reads past the correct table row. */
                 int rope_dim_pf = (c->rope_dim > 0) ? c->rope_dim : head_dim;
                 int rope_half_pf = rope_dim_pf / 2;
-                /* Parallel over tokens unless the GPU Q/K-norm path (per-token device calls) is active. */
-                int rk_par = n_tokens >= 8 && !(lw->attn_q_norm
-#ifdef PICOLM_GPU
-                                                && gpu_ok && m->gpu.active
-#endif
-                                                ) && !getenv("PICOLM_PREFILL_SERIAL_ROPE");
+                int rk_par = n_tokens >= 8 && !getenv("PICOLM_PREFILL_SERIAL_ROPE");
                 if (rk_par) {
                     batch_rope_kv_ctx_t rkc = { s, c, lw->attn_q_norm ? s->attn_q_norm_w[l] : NULL,
                                                 lw->attn_q_norm ? s->attn_k_norm_w[l] : NULL,
@@ -7780,23 +7775,14 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
 
                 /* QK-norm (Qwen3) */
                 if (lw->attn_q_norm) {
+                    /* On the CPU: q_batch/k_batch are pageable host memory
+                     * (see the decode QK-norm in model_forward_range). */
                     float *qnw = s->attn_q_norm_w[l];
                     float *knw = s->attn_k_norm_w[l];
-                    int qk_done = 0;
-#ifdef PICOLM_GPU
-                    if (gpu_ok && m->gpu.active) {
-                        if (picolm_gpu_rmsnorm_batched(q_pos, q_pos, qnw, head_dim, c->rms_norm_eps, n_heads, 0, m->gpu.device) &&
-                            picolm_gpu_rmsnorm_batched(k_pos, k_pos, knw, head_dim, c->rms_norm_eps, n_kv_heads, 0, m->gpu.device)) {
-                            qk_done = 1;
-                        }
-                    }
-#endif
-                    if (!qk_done) {
-                        for (int h = 0; h < n_heads; h++)
-                            rmsnorm(q_pos + h * head_dim, q_pos + h * head_dim, qnw, head_dim, c->rms_norm_eps);
-                        for (int h = 0; h < n_kv_heads; h++)
-                            rmsnorm(k_pos + h * head_dim, k_pos + h * head_dim, knw, head_dim, c->rms_norm_eps);
-                    }
+                    for (int h = 0; h < n_heads; h++)
+                        rmsnorm(q_pos + h * head_dim, q_pos + h * head_dim, qnw, head_dim, c->rms_norm_eps);
+                    for (int h = 0; h < n_kv_heads; h++)
+                        rmsnorm(k_pos + h * head_dim, k_pos + h * head_dim, knw, head_dim, c->rms_norm_eps);
                 }
 
                 rope(q_pos, k_pos, head_dim, n_heads, n_kv_heads, cos_pos, sin_pos, c->rope_type, rope_half_pf);
