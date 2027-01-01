@@ -479,17 +479,12 @@ picolm_gpu_kv_quant_store_kernel(uint8_t *dst_row, const float *src,
      * absmax) and their own transform, so they branch out before the absmax
      * butterfly. Everything else about the shape is identical: one warp per
      * block, one lane per value, and every output byte written exactly once. */
-#if defined(__CUDA_ARCH__)
     if (kv_type == 3 || kv_type == 4) {
         int is_tq4 = (kv_type == 4);
         uint8_t *b = dst_row + (size_t)blk * (is_tq4 ? 18 : 14);
         tq_quant_block_warp(x, lane, is_tq4, b);
         return;
     }
-#else
-    /* TODO(HIP): TQ3/TQ4 KV quant uses warp shuffles unavailable on HIP.
-     * Fall through to default path (wrong output). Fix: __builtin_amdgcn_ds_bpermute. */
-#endif
 
     /* Butterfly absmax across the 32 lanes of this warp. Every lane ends with
      * the same value, so no lane needs to read another lane's scratch. */
@@ -545,24 +540,16 @@ picolm_gpu_kv_quant_store_kernel(uint8_t *dst_row, const float *src,
  * The interesting half is the rms: a mismatch there means the warp reduction
  * is wrong, a mismatch only in the packed bytes means the WHT/codebook/pack
  * path is wrong. */
-#if defined(__HIP__) || !defined(__CUDA_ARCH__)
-/* HIP: no kernel body (uses shuffles). CUDA host pass: declare for visibility
- * so the launch syntax <<<...>>> is seen by the host compiler. The body
- * below is only compiled during the device pass. */
-__global__ void tq_selftest_kernel(const float *x, uint8_t *out);
-#else
 __global__ void
 tq_selftest_kernel(const float *x, uint8_t *out) {
     tq_quant_block_warp(x[threadIdx.x], (int)threadIdx.x, 0, out);
 }
-#endif
 
 /* quant.c, declared here so this CUDA TU does not include quant.h. */
 extern "C" void quantize_row_tq3(const float *x, void *dst, int n);
 
 extern "C" int
 picolm_gpu_tq_selftest(int device) {
-#ifndef __HIP__
     gpu_device_ctx_t *ctx = find_ctx(device);
     if (!ctx || !select_ctx(ctx)) return 0;
     float hx[32];
@@ -604,12 +591,6 @@ picolm_gpu_tq_selftest(int device) {
     for (size_t i = 0; i < TQ_SELFTEST_BLOCK_BYTES; i++) fprintf(stderr, " %02x", cref[i]);
     fprintf(stderr, "\n");
     return diff == 0;
-#else
-    /* TODO(HIP): TQ selftest requires warp shuffles not available on HIP. */
-    (void)device;
-    fprintf(stderr, "[TQ_SELFTEST] SKIPPED (HIP: warp shuffles not implemented)\n");
-    return 0;
-#endif
 }
 
 /* Device-native KV store: src_dev is pipe_k/pipe_v (F32, already on
@@ -858,19 +839,17 @@ static void kv_strides_for(int device, int is_k, int n_kv_heads, int head_dim,
  * n_kv_heads*n_splits + a merge pass) based on how many KV positions
  * there are to walk. xb_dev/q_dev must already be device pointers. */
 /* Decode attention on picolm_gpu_attention_decode_warp_kernel: F16, Q8_0 or Q4_0
- * KV cache, head_dim 64/128/256, kv_mul <= 8, CUDA (32-lane warps).
+ * KV cache, head_dim 64/128/256, kv_mul <= 8 (kv_mul <= 16 for head_dim <= 128),
+ * CUDA and HIP. The kernel is written for 32-lane warps (lane = tid & 31,
+ * warp = tid >> 5); on CDNA (wavefront 64) the gpuShfl*Sync wrappers' width=32
+ * default keeps each logical warp's reduction inside its own 32 lanes.
  * PICOLM_NO_ATTN_DECODE_WARP=1 keeps the single-pass/split kernels. */
 static int attn_decode_warp_ok(int head_dim, int kv_mul, int kv_type, int kv_type_v) {
-#ifdef __HIP__
-    (void)head_dim; (void)kv_mul; (void)kv_type; (void)kv_type_v;
-    return 0;
-#else
     static int off = -1;
     if (off < 0) off = getenv("PICOLM_NO_ATTN_DECODE_WARP") ? 1 : 0;
     return !off && kv_type >= 0 && kv_type <= 2 && kv_type_v >= 0 && kv_type_v <= 2
         && (head_dim == 64 || head_dim == 128 || head_dim == 256)
         && (kv_mul <= 8 || (kv_mul <= 16 && head_dim <= 128));
-#endif
 }
 
 /* 16-key tile decode attention (backend_gpu_attn_decode_tile.cuh): all KV types 0..4, head_dim 64/128/256, GQA group
