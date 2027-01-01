@@ -3,10 +3,16 @@
 #
 #   run.sh compare --base <bin|ref> --cand <bin|ref> --model <gguf> [...]
 #   run.sh build   [--src <dir>] [--tiers "native avx2 avx512 scalar cuda"]
+#   run.sh spec    --bin <bin|ref> --model <gguf> [...]
+#   run.sh server  --bin <bin|ref> --model <gguf> [...]
+#   run.sh sanitize [--src <dir>] [--targets "test-q8-gemm-gpu ..."]
 #
-# compare: greedy-decode token identity, logits A/B and a short perplexity
-#          check, candidate against baseline, on every --model given.
-# build:   compile the tree for each SIMD tier (and CUDA when nvcc exists).
+# compare:  greedy-decode token identity, logits A/B and a short perplexity
+#           check, candidate against baseline, on every --model given.
+# build:    compile the tree for each SIMD tier (and CUDA when nvcc exists).
+# spec:     plain greedy vs --spec ngram and --spec-verify-seq, one build.
+# server:   --server on a loopback port: CLI parity, KV reuse, chat, DRY/XTC.
+# sanitize: CUDA unit tests under compute-sanitizer (memcheck by default).
 #
 # Exit: 0 pass, 1 fail, 2 setup problem, 3 nothing checked (all models absent).
 # See tests/regress/README.md.
@@ -22,7 +28,7 @@ log()  { echo "$*" | tee -a "$SUMMARY"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 usage() {
-    sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     cat <<'EOF'
 
 compare options (env fallback in brackets):
@@ -55,6 +61,31 @@ build options:
   --cuda-args "..."     extra make args for the cuda tier [REGRESS_CUDA_MAKE]
   --out DIR             keep the binaries as DIR/picolm-<tier>
   -j N                  make jobs (default: nproc)
+
+spec and server options (one build, no baseline):
+  --bin X               picolm binary, or a git ref built with --make  [REGRESS_BIN]
+  --model, --gpu, --ngl, --args, --make, --work, --keep, -j, --timeout, --ctx  as for compare
+  --env "A=1 B=2"       extra environment for every run
+spec:
+  --quick               3 cases instead of 5;  --chat, --long-bytes as for compare
+  --spec-args "..."     extra arguments for the speculative runs (e.g. "--spec-draft 4")
+  --spec-n N            new tokens per case (default 64)
+  --allow-split         a batched --spec ngram text that differs from plain is WARN, not
+                        FAIL (near-tie rounding); --spec-verify-seq must always match
+server:
+  --port N              loopback port (default: a free one picked at start)
+  --srv-n N             new tokens per request (default 32)
+  --ready-timeout S     how long to wait for /health after the start (default 600)
+
+sanitize options:
+  --src DIR             source tree (default: this checkout's picolm/)
+  --targets "..."       CUDA unit-test make targets (default: test-q8-gemm-gpu
+                        test-attn-decode-gpu test-moe-topk-nan-gpu test-kq-gemv-mc-gpu
+                        test-iq-gemv-mc-gpu)
+  --tool T              compute-sanitizer tool (default memcheck; racecheck, initcheck,
+                        synccheck)
+  --cuda-args "..."     extra make args [REGRESS_CUDA_MAKE]
+  --timeout S           per test (default 1800);  --work DIR, -j N as for build
 EOF
 }
 
@@ -394,10 +425,323 @@ cmd_compare() {
     return $fail
 }
 
+# --------------------------------------------------------------------------
+# spec and server: one build, no baseline
+# --------------------------------------------------------------------------
+# Shared option parsing; sets the globals run_picolm reads, with the one
+# build in both BASE_BIN and CAND_BIN and all runs labelled "base".
+single_opts() {  # <mode> <args...>
+    local mode="$1"; shift
+    BIN_SPEC="${REGRESS_BIN:-}"
+    MODELS=()
+    if [ -n "${REGRESS_MODELS:-}" ]; then IFS=':' read -r -a MODELS <<< "$REGRESS_MODELS"; fi
+    GPU=0; NGL=-1; BASE_ENV=""; CAND_ENV=""; COMMON_ARGS=""; BASE_ARGS=""; CAND_ARGS=""
+    QUICK=0; CHAT=0; CTX=2048; LONG_BYTES=3000; THREADS=""; TIMEOUT=1200
+    MAKE_SPEC="${REGRESS_MAKE:-all}"; WORK="${REGRESS_WORK:-}"; KEEP=0
+    SPEC_ARGS=""; SPEC_N=64; ALLOW_SPLIT=0; SRV_PORT=""; SRV_N=32; READY_TIMEOUT=600
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --bin) BIN_SPEC="$2"; shift 2 ;;
+            --model) MODELS+=("$2"); shift 2 ;;
+            --gpu) GPU=1; shift ;;
+            --ngl) NGL="$2"; shift 2 ;;
+            --env) BASE_ENV="$2"; shift 2 ;;
+            --args) COMMON_ARGS="$2"; shift 2 ;;
+            --ctx) CTX="$2"; shift 2 ;;
+            -j) THREADS="-j $2"; shift 2 ;;
+            --timeout) TIMEOUT="$2"; shift 2 ;;
+            --make) MAKE_SPEC="$2"; shift 2 ;;
+            --work) WORK="$2"; shift 2 ;;
+            --keep) KEEP=1; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *)
+                case "$mode:$1" in
+                    spec:--quick) QUICK=1; shift ;;
+                    spec:--chat) CHAT=1; shift ;;
+                    spec:--long-bytes) LONG_BYTES="$2"; shift 2 ;;
+                    spec:--spec-args) SPEC_ARGS="$2"; shift 2 ;;
+                    spec:--spec-n) SPEC_N="$2"; shift 2 ;;
+                    spec:--allow-split) ALLOW_SPLIT=1; shift ;;
+                    server:--port) SRV_PORT="$2"; shift 2 ;;
+                    server:--srv-n) SRV_N="$2"; shift 2 ;;
+                    server:--ready-timeout) READY_TIMEOUT="$2"; shift 2 ;;
+                    *) die "$mode: unknown option $1 (see --help)" ;;
+                esac ;;
+        esac
+    done
+    [ -n "$BIN_SPEC" ] || die "$mode: --bin is required"
+    [ ${#MODELS[@]} -gt 0 ] || die "$mode: give at least one --model (or REGRESS_MODELS)"
+    have timeout || die "$mode: timeout(1) not found"
+    if [ -z "$WORK" ]; then WORK="$(mktemp -d "${TMPDIR:-/tmp}/picolm-$mode.XXXXXX")"; else mkdir -p "$WORK"; fi
+    WORK="$(cd "$WORK" && pwd)"
+    SUMMARY="$WORK/summary.txt"; : > "$SUMMARY"
+    BASE_BIN="$(resolve_bin "$BIN_SPEC" bin)" || exit 2
+    CAND_BIN="$BASE_BIN"
+    DUMPENV=()
+    log "picolm $mode check: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    log "  bin:  $BIN_SPEC -> $BASE_BIN ${BASE_ENV:+[env $BASE_ENV]}"
+    log "  mode: $([ "$GPU" = 1 ] && echo "GPU (PICOLM_GPU=1 -ngl $NGL)" || echo CPU)  ${COMMON_ARGS:+args [$COMMON_ARGS]}"
+    log "  work: $WORK"
+}
+
+# Run every readable model through <fn>; print the RESULT line and exit.
+for_models() {  # <fn>
+    local fail=0 checked=0 t0=$SECONDS m ms
+    for m in "${MODELS[@]}"; do
+        if [ ! -r "$m" ]; then log ""; log "== SKIP $m (not found)"; continue; fi
+        MODEL="$m"; checked=$((checked + 1)); ms=$SECONDS
+        "$1" || fail=1
+        log "   ($((SECONDS - ms)) s)"
+    done
+    log ""
+    if [ $checked = 0 ]; then log "RESULT: SKIP (no model found)  $((SECONDS - t0)) s"; exit 3; fi
+    log "RESULT: $([ $fail = 0 ] && echo PASS || echo FAIL)  ($checked model(s), $((SECONDS - t0)) s; summary $SUMMARY)"
+    return $fail
+}
+
+# Cases for spec: longer outputs than compare, so the drafter has something
+# to match. name | prompt file (or @long) | tokens (0 = --spec-n)
+SPEC_CASES_ALL=(
+    "list|05_list.txt|0"
+    "technical|04_technical.txt|0"
+    "long|@long|0"
+    "story|03_story.txt|0"
+    "short|01_short.txt|0"
+)
+SPEC_CASES_QUICK=(
+    "list|05_list.txt|0"
+    "technical|04_technical.txt|0"
+    "long|@long|0"
+)
+
+spec_stat() {  # <errfile> -> "accepted A/D (P%), T tok/fwd"
+    local l
+    l="$(grep -a '^spec\[' "$1" | head -n1)"
+    [ -n "$l" ] || { echo "-"; return; }
+    echo "$l" | sed -E 's/.*\(([0-9.]+) tok\/forward\).*drafted ([0-9]+), accepted ([0-9]+) \(([0-9.]+)%\).*/acc \3\/\2 (\4%) \1 tok\/fwd/'
+}
+
+gen_tps() {  # <errfile> -> generation tok/s or empty
+    grep -ao 'Generation: .*(\([0-9.]*\) tok/s' "$1" | grep -o '([0-9.]* tok/s' | head -n1 | tr -dc '0-9.'
+}
+
+spec_model() {
+    local mname; mname="$(basename "$MODEL" .gguf)"
+    local mdir="$WORK/$mname"; mkdir -p "$mdir"
+    local mfail=0 c name pf ntok
+    log ""
+    log "== $mname"
+    head -c "$LONG_BYTES" "$HERE/text/sample.txt" > "$mdir/long.txt"
+    for c in "${SPEC_CASES[@]}"; do
+        IFS='|' read -r name pf ntok <<< "$c"
+        [ "$ntok" = 0 ] && ntok="$SPEC_N"
+        [ "$pf" = "@long" ] && pf="$mdir/long.txt" || pf="$HERE/prompts/$pf"
+        local pargs=()
+        if [ "$CHAT" = 1 ]; then pargs=(-pf "$(cat "$pf")"); else pargs=(--prompt-file "$pf"); fi
+        local v rc bad=0
+        for v in plain ngram seq; do
+            local sargs=""
+            case "$v" in
+                ngram) sargs="--spec ngram $SPEC_ARGS" ;;
+                seq)   sargs="--spec ngram --spec-verify-seq $SPEC_ARGS" ;;
+            esac
+            # shellcheck disable=SC2086
+            run_picolm base "$mdir/$name.$v" "${pargs[@]}" -t 0 --repeat-penalty 1 -s 42 \
+                    -n "$ntok" -c "$CTX" $sargs; rc=$?
+            if [ $rc -ne 0 ]; then
+                log "  $(printf '%-10s' "$name") FAIL: $v run $([ $rc = 86 ] && echo "fell back to the CPU (GPU-FALLBACK)" || echo "exited $rc") (see $mdir/$name.$v.err)"
+                tail -n 3 "$mdir/$name.$v.err" | sed 's/^/      /' | tee -a "$SUMMARY"
+                bad=1; break
+            fi
+            # A drafter that switched itself off would "match" trivially.
+            if [ "$v" != plain ] && { grep -aq '^spec: disabled' "$mdir/$name.$v.err" || ! grep -aq '^spec\[' "$mdir/$name.$v.err"; }; then
+                log "  $(printf '%-10s' "$name") FAIL: $v run did not speculate: $(grep -a '^spec: disabled' "$mdir/$name.$v.err" | head -n1)"
+                bad=1; break
+            fi
+        done
+        if [ $bad = 1 ]; then mfail=1; continue; fi
+        local same_ng=no same_seq=no verdict=PASS
+        cmp -s "$mdir/$name.plain.out" "$mdir/$name.ngram.out" && same_ng=yes
+        cmp -s "$mdir/$name.plain.out" "$mdir/$name.seq.out" && same_seq=yes
+        [ $same_seq = no ] && verdict=FAIL
+        if [ $same_ng = no ]; then
+            if [ "$ALLOW_SPLIT" = 1 ] && [ $verdict = PASS ]; then verdict=WARN; else verdict=FAIL; fi
+        fi
+        [ $verdict = FAIL ] && mfail=1
+        local tp tn sp
+        tp="$(gen_tps "$mdir/$name.plain.err")"; tn="$(gen_tps "$mdir/$name.ngram.err")"
+        sp="$(awk -v a="$tp" -v b="$tn" 'BEGIN{ if (a+0 > 0 && b+0 > 0) printf "%.2fx", b/a; else print "-" }')"
+        log "  $(printf '%-10s' "$name") $verdict  ngram=plain:$same_ng  seq=plain:$same_seq  $(spec_stat "$mdir/$name.ngram.err")  gen tok/s plain ${tp:--} ngram ${tn:--} ($sp) seq $(gen_tps "$mdir/$name.seq.err")"
+        if [ $same_ng = no ] || [ $same_seq = no ]; then
+            echo "      plain: $(head -c 160 "$mdir/$name.plain.out" | tr '\n' ' ')" | tee -a "$SUMMARY"
+            [ $same_ng = no ] && echo "      ngram: $(head -c 160 "$mdir/$name.ngram.out" | tr '\n' ' ')" | tee -a "$SUMMARY"
+            [ $same_seq = no ] && echo "      seq:   $(head -c 160 "$mdir/$name.seq.out" | tr '\n' ' ')" | tee -a "$SUMMARY"
+        fi
+    done
+    log "== $mname: $([ $mfail = 0 ] && echo PASS || echo FAIL)"
+    return $mfail
+}
+
+cmd_spec() {
+    single_opts spec "$@"
+    if [ "$QUICK" = 1 ]; then SPEC_CASES=("${SPEC_CASES_QUICK[@]}"); else SPEC_CASES=("${SPEC_CASES_ALL[@]}"); fi
+    log "  spec: ${#SPEC_CASES[@]} cases, $SPEC_N tokens, greedy; plain vs --spec ngram vs --spec ngram --spec-verify-seq ${SPEC_ARGS:+[$SPEC_ARGS]}$([ "$ALLOW_SPLIT" = 1 ] && echo ", batched splits WARN")"
+    for_models spec_model
+}
+
+SRV_PID=""
+srv_stop() {  # stop our server; 0 if it exited within 20 s of SIGTERM
+    [ -n "$SRV_PID" ] || return 0
+    local i pid="$SRV_PID"; SRV_PID=""
+    kill -TERM "$pid" 2>/dev/null || { wait "$pid" 2>/dev/null; return 0; }
+    for i in $(seq 1 40); do
+        kill -0 "$pid" 2>/dev/null || { wait "$pid" 2>/dev/null; return 0; }
+        sleep 0.5
+    done
+    kill -KILL "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    return 1
+}
+
+free_port() {
+    "$PY" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
+}
+
+server_model() {
+    local mname; mname="$(basename "$MODEL" .gguf)"
+    local mdir="$WORK/$mname"; mkdir -p "$mdir"
+    local mfail=0 pf="$HERE/prompts/04_technical.txt" port="$SRV_PORT"
+    log ""
+    log "== $mname"
+    if ! run_picolm base "$mdir/cli" --prompt-file "$pf" -t 0 --repeat-penalty 1 -s 42 -n "$SRV_N" -c "$CTX"; then
+        log "  cli        FAIL: reference CLI run failed (see $mdir/cli.err)"
+        tail -n 3 "$mdir/cli.err" | sed 's/^/      /' | tee -a "$SUMMARY"
+        log "== $mname: FAIL"; return 1
+    fi
+    [ -n "$port" ] || port="$(free_port)" || { log "  FAIL: no free port"; return 1; }
+    local gpuenv=() gpuargs=()
+    if [ "$GPU" = 1 ]; then gpuenv=(PICOLM_GPU=1); gpuargs=(-ngl "$NGL"); fi
+    # shellcheck disable=SC2086
+    ${REGRESS_RUN_PREFIX:-} env -u PICOLM_GPU -u PICOLM_DUMP_LOGITS "${gpuenv[@]}" $BASE_ENV \
+        "$BASE_BIN" --server "$MODEL" --host 127.0.0.1 --port "$port" -c "$CTX" \
+        "${gpuargs[@]}" $THREADS $COMMON_ARGS > "$mdir/server.out" 2> "$mdir/server.err" &
+    SRV_PID=$!
+    local url="http://127.0.0.1:$port" t0=$SECONDS up=0
+    while [ $((SECONDS - t0)) -lt "$READY_TIMEOUT" ]; do
+        kill -0 "$SRV_PID" 2>/dev/null || break
+        if "$PY" -c 'import sys, urllib.request; urllib.request.urlopen(sys.argv[1] + "/health", timeout=5).read()' "$url" 2>/dev/null; then
+            up=1; break
+        fi
+        sleep 1
+    done
+    if [ $up = 0 ]; then
+        log "  start      FAIL: no /health on $url within ${READY_TIMEOUT}s (see $mdir/server.err)"
+        tail -n 3 "$mdir/server.err" | sed 's/^/      /' | tee -a "$SUMMARY"
+        srv_stop; log "== $mname: FAIL"; return 1
+    fi
+    log "  start      PASS  /health after $((SECONDS - t0)) s on a loopback port"
+    "$PY" "$HERE/srvcheck.py" --url "$url" --prompt-file "$pf" --cli-out "$mdir/cli.out" \
+        --n "$SRV_N" --json "$mdir/srvcheck.json" 2>&1 | tee -a "$SUMMARY" || mfail=1
+    if kill -0 "$SRV_PID" 2>/dev/null; then
+        if srv_stop; then log "  shutdown   PASS  exited on SIGTERM"
+        else log "  shutdown   FAIL  still running 20 s after SIGTERM (killed)"; mfail=1; fi
+    else
+        log "  shutdown   FAIL  server died during the checks (see $mdir/server.err)"
+        tail -n 3 "$mdir/server.err" | sed 's/^/      /' | tee -a "$SUMMARY"
+        SRV_PID=""; mfail=1
+    fi
+    if [ "$GPU" = 1 ] && ! gpu_check "$mdir/server.err"; then
+        log "  gpu        FAIL: the server did not (fully) run on the GPU (GPU-FALLBACK, see $mdir/server.err)"; mfail=1
+    fi
+    log "== $mname: $([ $mfail = 0 ] && echo PASS || echo FAIL)"
+    return $mfail
+}
+
+cmd_server() {
+    have "$PY" || die "server: $PY not found"
+    trap 'srv_stop' EXIT
+    trap 'srv_stop; exit 130' INT TERM
+    single_opts server "$@"
+    log "  server: greedy, $SRV_N tokens per request, context $CTX"
+    for_models server_model
+}
+
+# --------------------------------------------------------------------------
+# sanitize: CUDA unit tests under compute-sanitizer
+# --------------------------------------------------------------------------
+SANITIZE_TARGETS_DEFAULT="test-q8-gemm-gpu test-attn-decode-gpu test-moe-topk-nan-gpu test-kq-gemv-mc-gpu test-iq-gemv-mc-gpu"
+
+cmd_sanitize() {
+    local src="$SRC_DEFAULT" targets="$SANITIZE_TARGETS_DEFAULT" tool=memcheck work="" jobs tmo=1800
+    local cuda_args="${REGRESS_CUDA_MAKE:-}"
+    jobs="$(nproc 2>/dev/null || echo 4)"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --src) src="$2"; shift 2 ;;
+            --targets) targets="$2"; shift 2 ;;
+            --tool) tool="$2"; shift 2 ;;
+            --cuda-args) cuda_args="$2"; shift 2 ;;
+            --timeout) tmo="$2"; shift 2 ;;
+            --work) work="$2"; shift 2 ;;
+            -j) jobs="$2"; shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "sanitize: unknown option $1" ;;
+        esac
+    done
+    local san="${COMPUTE_SANITIZER:-compute-sanitizer}"
+    have "$san" || die "sanitize: $san not found (set COMPUTE_SANITIZER)"
+    have "${NVCC:-nvcc}" || die "sanitize: nvcc not found"
+    [ -f "$src/Makefile" ] || die "sanitize: no Makefile in $src"
+    if [ -z "$work" ]; then work="$(mktemp -d "${TMPDIR:-/tmp}/picolm-sanitize.XXXXXX")"; else mkdir -p "$work"; fi
+    work="$(cd "$work" && pwd)"
+    SUMMARY="$work/summary.txt"; : > "$SUMMARY"
+    local rev="not a git checkout"
+    if git -C "$src" rev-parse -q HEAD >/dev/null 2>&1; then
+        rev="$(git -C "$src" rev-parse --short HEAD)"
+        git -C "$src" diff --quiet HEAD -- . || rev="$rev + local changes"
+    fi
+    log "picolm sanitize: $(date -u +%Y-%m-%dT%H:%M:%SZ)  $src ($rev)"
+    log "  tool: $tool  targets: $targets"
+    log "  work: $work"
+    local d="$work/tree"
+    mkdir -p "$d"
+    (cd "$src" && tar --exclude='*.o' --exclude='./picolm' --exclude='./CVS' -cf - .) | (cd "$d" && tar -xf -)
+    local fail=0 t bin rc n t0
+    for t in $targets; do
+        t0=$SECONDS
+        # shellcheck disable=SC2086
+        if ! make -C "$d" -j"$jobs" "$t" $cuda_args > "$work/$t.build.log" 2>&1; then
+            log "  $(printf '%-24s' "$t") FAIL: build failed (see $work/$t.build.log)"
+            grep -E 'error|Error' "$work/$t.build.log" | head -n 5 | sed 's/^/      /' | tee -a "$SUMMARY"
+            fail=1; continue
+        fi
+        # Make targets are test-foo-gpu, the binaries test_foo_gpu.
+        bin="$d/$(echo "$t" | tr '-' '_')"
+        if [ ! -x "$bin" ]; then log "  $(printf '%-24s' "$t") FAIL: no binary $(basename "$bin")"; fail=1; continue; fi
+        # shellcheck disable=SC2086
+        (cd "$d" && ${REGRESS_RUN_PREFIX:-} timeout "$tmo" "$san" --tool "$tool" --error-exitcode 99 \
+            "$bin" > "$work/$t.log" 2>&1); rc=$?
+        n="$(grep -ao 'ERROR SUMMARY: [0-9]*' "$work/$t.log" | tail -n1 | tr -dc 0-9)"
+        local verdict=PASS why=""
+        if [ "$rc" = 99 ] || { [ -n "$n" ] && [ "$n" != 0 ]; }; then verdict=FAIL; why="sanitizer errors"
+        elif [ "$rc" = 124 ]; then verdict=FAIL; why="timeout after ${tmo}s"
+        elif [ "$rc" != 0 ]; then verdict=FAIL; why="test exited $rc"
+        elif [ -z "$n" ]; then verdict=FAIL; why="no ERROR SUMMARY line"; fi
+        [ $verdict = FAIL ] && fail=1
+        log "  $(printf '%-24s' "$t") $verdict  errors=${n:--}  rc=$rc  $((SECONDS - t0))s${why:+  ($why, see $work/$t.log)}"
+        [ $verdict = FAIL ] && grep -a '^=========' "$work/$t.log" | grep -v 'ERROR SUMMARY' | head -n 6 | sed 's/^/      /' | tee -a "$SUMMARY"
+    done
+    rm -rf "$d"
+    log "RESULT: $([ $fail = 0 ] && echo PASS || echo FAIL)  (summary $SUMMARY)"
+    return $fail
+}
+
 sub="${1:-}"; [ $# -gt 0 ] && shift
 case "$sub" in
-    compare) cmd_compare "$@" ;;
-    build)   cmd_build "$@" ;;
+    compare)  cmd_compare "$@" ;;
+    build)    cmd_build "$@" ;;
+    spec)     cmd_spec "$@" ;;
+    server)   cmd_server "$@" ;;
+    sanitize) cmd_sanitize "$@" ;;
     -h|--help|help|"") usage; [ -n "$sub" ] ;;
-    *) die "unknown command '$sub' (compare | build)" ;;
+    *) die "unknown command '$sub' (compare | build | spec | server | sanitize)" ;;
 esac

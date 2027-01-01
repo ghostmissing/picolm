@@ -33,6 +33,39 @@ so the AVX-512 paths compile on any x86-64 host), `scalar` (`make scalar`) and
 expected `-DPICOLM_*` define reached the compile lines and reports rc,
 warnings and error lines per tier.
 
+Three more modes check one build on its own (no baseline):
+
+`run.sh spec` runs every case three times with greedy decoding: plain,
+`--spec ngram`, and `--spec ngram --spec-verify-seq`. The `--spec-verify-seq`
+text must equal the plain text byte for byte, and so must the batched
+`--spec ngram` text, unless `--allow-split` turns a batched difference into a
+`WARN` (batched verify rounds differently from single-token decode and may
+flip a near-tie). A speculative run that reports `spec: disabled` or prints no
+`spec[...]` statistics fails, so a drafter that switched itself off cannot
+pass. Each line shows the drafter's acceptance, tokens per forward and the
+generation tok/s of the three runs.
+
+`run.sh server` starts `picolm --server` on `127.0.0.1` and a free port and
+runs `srvcheck.py` against it (greedy unless noted):
+
+| Check | Pass |
+| --- | --- |
+| `completion-cli` | `/completion` on a raw prompt returns the same text as the CLI with the same settings (the CLI prints one token more than `-n`; that one extra token is allowed) |
+| `completion-kv` | a follow-up `/completion` whose prompt extends the first prompt and answer reuses the cache (`timings.cache_n > 0`, only the new tail evaluated) |
+| `completion-same` | the first prompt again after an unrelated request (full re-prefill) gives the same text; twice more (fully cached) gives the same text both times. A fully cached text that splits from the prefilled one is a `WARN`: the last prompt token is re-evaluated by the single-token path, which can flip a near-tie |
+| `chat-kv` | two `/v1/chat/completions` turns both return text; turn 2's reuse of turn 1 is printed (templates that re-render earlier turns, and recurrent models without a nearby state checkpoint, reuse less); the same turn-2 request again evaluates at most 1 prompt token |
+| `chat-stream` | that request with `"stream": true`: the SSE `delta` contents join to the non-streamed text and the stream ends with `[DONE]` |
+| `dry` | a sampled `/completion` with `dry_multiplier` > 0 returns text |
+| `xtc` | a `/completion` with `xtc_probability` > 0 is accepted and returns text (request parsing only) |
+| `shutdown` | the server exits within 20 s of `SIGTERM`; it is also stopped when `run.sh` exits or is interrupted |
+
+`run.sh sanitize` builds CUDA unit-test targets in a scratch copy of the tree
+and runs each under `compute-sanitizer --tool memcheck` (`--tool` picks
+`racecheck`, `initcheck` or `synccheck`). A test passes when it exits 0 and
+the sanitizer reports `ERROR SUMMARY: 0 errors`. Default targets:
+`test-q8-gemm-gpu test-attn-decode-gpu test-moe-topk-nan-gpu
+test-kq-gemv-mc-gpu test-iq-gemv-mc-gpu`; set others with `--targets`.
+
 Exit status: `0` pass, `1` fail, `2` setup problem, `3` nothing checked (no
 model found).
 
@@ -66,6 +99,14 @@ Which mode to claim:
   precision): the default close mode, and paste the `lgcmp` lines and the PPL
   line. Add a WikiText-2 run (`--ppl-text .../wiki.test.raw --ppl-ctx 512
   --ppl-chunks 16`) for anything that touches a whole model's matmuls.
+
+Changes to speculative decoding, the server or CUDA kernels have their own
+modes (`--bin` also takes a git ref; `--gpu`, `--args`, `--env` work as above):
+
+    tests/regress/run.sh spec --bin ./picolm --model m.gguf [--gpu] [--quick]
+    tests/regress/run.sh server --bin ./picolm --model m.gguf [--gpu]
+    tests/regress/run.sh sanitize --cuda-args "CUDA_ARCH=sm_70" \
+        [--targets "test-attn-decode-gpu test-q8-gemm-gpu"]
 
 Paste the `summary.txt` from the work dir (its path is printed at the end) into
 the review request.
