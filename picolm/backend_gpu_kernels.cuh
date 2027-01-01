@@ -429,7 +429,7 @@ __global__ void picolm_gpu_attention_decode_merge_kernel( float *xb_out, const f
 __global__ void picolm_gpu_attention_prefill_f32kv_kernel( float *xb_out,  const float *q_dev,  const float *kv_k,  const float *kv_v,  int start_pos, int n_tokens, int n_heads, int n_kv_heads, int head_dim, int tile_q, int n_swa);
 
 
-__global__ void picolm_gpu_attention_prefill_kernel( float *xb_out,  const float *q_dev,  const uint16_t *kv_k,  const uint16_t *kv_v,  int layer_ordinal, int start_pos, int n_tokens, int n_heads, int n_kv_heads, int head_dim, int max_seq_len, size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int tile_q, int n_swa, int kv_type);
+__global__ void picolm_gpu_attention_prefill_kernel( float *xb_out,  const float *q_dev,  const uint16_t *kv_k,  const uint16_t *kv_v,  int layer_ordinal, int start_pos, int n_tokens, int n_heads, int n_kv_heads, int head_dim, int max_seq_len, size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int tile_q, int n_swa, int kv_type, size_t kv_pos_stride_v_bytes = 0, int kv_type_v = -1);
 
 /* Warp/wavefront-group scalar attention prefill: default scalar path on
  * both HIP and CUDA. Same algorithm and same bit-exact CPU-matching
@@ -440,23 +440,27 @@ __global__ void picolm_gpu_attention_prefill_kernel( float *xb_out,  const float
  * Legacy block-wide-reduce kernel available via PICOLM_ATTN_SLOW_SCALAR=1. */
 #define ATTN_WARPGRP_SIZE 32
 /* Volta tensor-core attention prefill: head_dim 128, F16/Q8_0/Q4_0 KV cache.
- * grid (n_heads, (n_tokens+63)/64), 128 threads, static shared memory. */
+ * grid (n_heads, (n_tokens+63)/64), 128 threads, static shared memory.
+ * The prefill kernels below take V's own row stride and format as the last two arguments (K and V may differ, e.g.
+ * -ctk q8_0 -ctv f16); the defaults 0 / -1 mean "same as K". */
 __global__ void picolm_gpu_attention_prefill_hmma_kernel(
     float *xb_out, const float *q_dev, const uint16_t *kv_k, const uint16_t *kv_v,
     int layer_ordinal, int start_pos, int n_tokens, int n_heads, int n_kv_heads, int max_seq_len,
-    size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int n_swa, int kv_type);
+    size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int n_swa, int kv_type,
+    size_t kv_pos_stride_v_bytes = 0, int kv_type_v = -1);
 template <int D>
 __global__ void picolm_gpu_attention_prefill_hmma_kernel_t(
     float *xb_out, const float *q_dev, const uint16_t *kv_k, const uint16_t *kv_v,
     int layer_ordinal, int start_pos, int n_tokens, int n_heads, int n_kv_heads, int max_seq_len,
-    size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int n_swa, int kv_type);
+    size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int n_swa, int kv_type,
+    size_t kv_pos_stride_v_bytes = 0, int kv_type_v = -1);
 extern "C" size_t picolm_attn_hmma_smem(int D);
 /* Volta GQA prompt attention (head_dim 128 or 256, one block per KV head); 0 = not applicable. */
 extern "C" int picolm_gpu_attention_prefill_gqa_launch(
     gpuStream_t stream, int device, float *xb_out, const float *q_dev, const uint16_t *kv_k, const uint16_t *kv_v,
     int layer_ordinal, int start_pos, int n_tokens, int n_heads, int n_kv_heads, int head_dim, int max_seq_len,
     size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int n_swa, int kv_type);
-__global__ void picolm_gpu_attention_prefill_warpgrp_kernel( float *xb_out,  const float *q_dev,  const uint16_t *kv_k,  const uint16_t *kv_v,  int layer_ordinal, int start_pos, int n_tokens, int n_heads, int n_kv_heads, int head_dim, int max_seq_len, size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int tile_q, int n_swa, int kv_type);
+__global__ void picolm_gpu_attention_prefill_warpgrp_kernel( float *xb_out,  const float *q_dev,  const uint16_t *kv_k,  const uint16_t *kv_v,  int layer_ordinal, int start_pos, int n_tokens, int n_heads, int n_kv_heads, int head_dim, int max_seq_len, size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int tile_q, int n_swa, int kv_type, size_t kv_pos_stride_v_bytes = 0, int kv_type_v = -1);
 
 /* dot2 variant: same signature, only defined when FAST_FP16_AVAILABLE
  * (see backend_gpu_common.cuh). Not bit-exact -- see kernel comment in
@@ -464,7 +468,7 @@ __global__ void picolm_gpu_attention_prefill_warpgrp_kernel( float *xb_out,  con
  * code compiles on all platforms; guard the *call site*, not this
  * declaration, with #ifdef GPU_FP16_DOT2_AVAILABLE. */
 /* Always declare for cudafe stub generation (body is conditional). */
-extern __global__ void picolm_gpu_attention_prefill_warpgrp_dot2_kernel( float *xb_out,  const float *q_dev,  const uint16_t *kv_k,  const uint16_t *kv_v,  int layer_ordinal, int start_pos, int n_tokens, int n_heads, int n_kv_heads, int head_dim, int max_seq_len, size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int tile_q, int n_swa, int kv_type);
+extern __global__ void picolm_gpu_attention_prefill_warpgrp_dot2_kernel( float *xb_out,  const float *q_dev,  const uint16_t *kv_k,  const uint16_t *kv_v,  int layer_ordinal, int start_pos, int n_tokens, int n_heads, int n_kv_heads, int head_dim, int max_seq_len, size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int tile_q, int n_swa, int kv_type, size_t kv_pos_stride_v_bytes = 0, int kv_type_v = -1);
 
 /* FP16 Tensor Core Flash Attention 2 Prefill kernel.
  * Uses mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 for Q@K scoring.
@@ -481,7 +485,8 @@ __global__ void picolm_gpu_attention_prefill_fa2_kernel(
     const uint16_t *kv_k, const uint16_t *kv_v,
     int layer_ordinal, int start_pos, int n_tokens,
     int n_heads, int n_kv_heads, int head_dim, int max_seq_len,
-    size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int n_swa, int kv_type);
+    size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int n_swa, int kv_type,
+    size_t kv_pos_stride_v_bytes = 0, int kv_type_v = -1);
 
 /* FA3 prefill attention: tensor-core QK^T and P@V, O accumulator in registers
  * (kernel + design notes in backend_gpu_attn_fa3.cuh). head_dim 64/128/256, KV

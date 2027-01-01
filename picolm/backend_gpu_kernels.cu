@@ -8705,8 +8705,11 @@ picolm_gpu_attention_prefill_kernel(
         int n_heads, int n_kv_heads, int head_dim, int max_seq_len,
         size_t kv_pos_stride_bytes,
         size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes,
-        int tile_q, int n_swa, int kv_type)
+        int tile_q, int n_swa, int kv_type,
+        size_t kv_pos_stride_v_bytes, int kv_type_v)
 {
+    if (kv_type_v < 0) kv_type_v = kv_type;                      /* V shares K's format */
+    if (kv_pos_stride_v_bytes == 0) kv_pos_stride_v_bytes = kv_pos_stride_bytes;
     int h = (int)gpuBlockIdx_x;       /* query head */
     int tile_q_idx = (int)gpuBlockIdx_y; /* tile of query tokens */
     int tid = gpuThreadIdx_x;
@@ -8714,8 +8717,9 @@ picolm_gpu_attention_prefill_kernel(
 
     int kv_h = h / (n_heads / n_kv_heads);
     float attn_scale = picolm_gpu_attn_scale(head_dim);
-    /* Layer base offset in uint16_t */
+    /* Layer base offsets in bytes (K and V rows may differ in size) */
     size_t layer_base = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes;
+    size_t layer_base_v = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_v_bytes;
 
     /* Which query tokens does this block handle? */
     int q_start = tile_q_idx * tile_q;
@@ -8766,9 +8770,10 @@ picolm_gpu_attention_prefill_kernel(
         /* Load K and V tile into shared memory */
         for (int d = tid; d < head_dim; d += n_threads) {
             for (int ti = 0; ti < tile_k_size; ti++) {
-                size_t row_off = layer_base + (size_t)kv_h * kv_head_stride_bytes + (size_t)(t0 + ti) * kv_pos_stride_bytes + d;
-                k_tile[ti * head_dim + d] = gpu_fp32_to_fp16(kv_row_dequant((const uint8_t *)kv_k, row_off - d, kv_type, d));
-                v_tile[ti * head_dim + d] = gpu_fp32_to_fp16(kv_row_dequant((const uint8_t *)kv_v, row_off - (size_t)kv_h * kv_head_stride_bytes + (size_t)kv_h * kv_head_stride_v_bytes, kv_type, d));
+                size_t row_off = layer_base + (size_t)kv_h * kv_head_stride_bytes + (size_t)(t0 + ti) * kv_pos_stride_bytes;
+                size_t v_off = layer_base_v + (size_t)kv_h * kv_head_stride_v_bytes + (size_t)(t0 + ti) * kv_pos_stride_v_bytes;
+                k_tile[ti * head_dim + d] = gpu_fp32_to_fp16(kv_row_dequant((const uint8_t *)kv_k, row_off, kv_type, d));
+                v_tile[ti * head_dim + d] = gpu_fp32_to_fp16(kv_row_dequant((const uint8_t *)kv_v, v_off, kv_type_v, d));
             }
         }
         gpuSyncthreads();
@@ -8888,6 +8893,22 @@ __device__ static inline void fav_mma(float *c, uint2 a, uint2 b) {
 #endif
 }
 
+/* Eight consecutive values d..d+7 of one cached K or V head row (ro = byte offset of the head in the cache) as fp16:
+ * F16 as one 16-byte load, Q8_0 with one scale and 16-bit loads, Q4_0/TQ through kv_row_dequant. */
+static __device__ __forceinline__ uint4 fav_kv_load8(const uint8_t *cache, size_t ro, int kv_type, int d) {
+    if (kv_type == 0) return *(const uint4 *)(cache + ro + (size_t)d * 2);
+    uint4 r;
+    __half *h = (__half *)&r;
+    if (kv_type == 1) {
+        float f[8];
+        q8kv_loadn<8>(f, cache + ro, d);
+        for (int e = 0; e < 8; e++) h[e] = __float2half(f[e]);
+    } else {
+        for (int e = 0; e < 8; e++) h[e] = __float2half(kv_row_dequant(cache, ro, kv_type, d + e));
+    }
+    return r;
+}
+
 __global__ void __launch_bounds__(128)
 picolm_gpu_attention_prefill_hmma_kernel(
         float *xb_out, const float *q_dev,
@@ -8895,8 +8916,10 @@ picolm_gpu_attention_prefill_hmma_kernel(
         int layer_ordinal, int start_pos, int n_tokens,
         int n_heads, int n_kv_heads, int max_seq_len,
         size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes,
-        int n_swa, int kv_type)
+        int n_swa, int kv_type, size_t kv_pos_stride_v_bytes, int kv_type_v)
 {
+    if (kv_type_v < 0) kv_type_v = kv_type;                      /* V shares K's format */
+    if (kv_pos_stride_v_bytes == 0) kv_pos_stride_v_bytes = kv_pos_stride_bytes;
     __shared__ __align__(16) __half q_sh[FAV_TQ][FAV_LDQ];
     __shared__ __align__(16) __half k_sh[FAV_TK][FAV_LDQ];
     __shared__ __align__(16) __half vt_sh[FAV_D][FAV_LDV];
@@ -8906,12 +8929,8 @@ picolm_gpu_attention_prefill_hmma_kernel(
     int tid = gpuThreadIdx_x, lane = tid & 31, warp = tid >> 5;
     int kv_h = h / (n_heads / n_kv_heads);
     float scale = picolm_gpu_attn_scale(FAV_D);
-    size_t layer_base = (size_t)layer_ordinal * max_seq_len * (kv_pos_stride_bytes / 2);
-    const uint16_t *kbase = kv_k + layer_base + (size_t)kv_h * (kv_head_stride_bytes / 2);
-    const uint16_t *vbase = kv_v + layer_base + (size_t)kv_h * (kv_head_stride_v_bytes / 2);
-    size_t pos_stride = kv_pos_stride_bytes / 2;
     size_t kbo = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes + (size_t)kv_h * kv_head_stride_bytes;
-    size_t vbo = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes + (size_t)kv_h * kv_head_stride_v_bytes;
+    size_t vbo = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_v_bytes + (size_t)kv_h * kv_head_stride_v_bytes;
 
     int qp = (lane >> 2) & 3;
     int r = (lane & 3) + 4 * (lane >> 4);                  /* A row / B col */
@@ -8942,23 +8961,9 @@ picolm_gpu_attention_prefill_hmma_kernel(
         for (int i = tid; i < FAV_TK * FAV_D / 8; i += 128) {
             int t = i / (FAV_D / 8), d = (i % (FAV_D / 8)) * 8;
             uint4 kq = make_uint4(0, 0, 0, 0), vq = kq;
-            if (t0 + t < kv_end && kv_type == 0) {
-                kq = *(const uint4 *)(kbase + (size_t)(t0 + t) * pos_stride + d);
-                vq = *(const uint4 *)(vbase + (size_t)(t0 + t) * pos_stride + d);
-            } else if (t0 + t < kv_end && kv_type == 1) {   /* Q8_0: one scale, 16-bit loads */
-                size_t ko = kbo + (size_t)(t0 + t) * kv_pos_stride_bytes, vo = vbo + (size_t)(t0 + t) * kv_pos_stride_bytes;
-                __half *kh = (__half *)&kq, *vh = (__half *)&vq;
-                float kf[8], vf[8];
-                q8kv_loadn<8>(kf, (const uint8_t *)kv_k + ko, d);
-                q8kv_loadn<8>(vf, (const uint8_t *)kv_v + vo, d);
-                for (int e = 0; e < 8; e++) { kh[e] = __float2half(kf[e]); vh[e] = __float2half(vf[e]); }
-            } else if (t0 + t < kv_end) {   /* Q4_0 */
-                size_t ko = kbo + (size_t)(t0 + t) * kv_pos_stride_bytes, vo = vbo + (size_t)(t0 + t) * kv_pos_stride_bytes;
-                __half *kh = (__half *)&kq, *vh = (__half *)&vq;
-                for (int e = 0; e < 8; e++) {
-                    kh[e] = __float2half(kv_row_dequant((const uint8_t *)kv_k, ko, kv_type, d + e));
-                    vh[e] = __float2half(kv_row_dequant((const uint8_t *)kv_v, vo, kv_type, d + e));
-                }
+            if (t0 + t < kv_end) {   /* K and V each in their own format and row stride */
+                kq = fav_kv_load8((const uint8_t *)kv_k, kbo + (size_t)(t0 + t) * kv_pos_stride_bytes, kv_type, d);
+                vq = fav_kv_load8((const uint8_t *)kv_v, vbo + (size_t)(t0 + t) * kv_pos_stride_v_bytes, kv_type_v, d);
             }
             *(uint2 *)&k_sh[t][d] = make_uint2(kq.x, kq.y);
             *(uint2 *)&k_sh[t][d + 4] = make_uint2(kq.z, kq.w);
@@ -9045,8 +9050,10 @@ picolm_gpu_attention_prefill_hmma_kernel_t(
         int layer_ordinal, int start_pos, int n_tokens,
         int n_heads, int n_kv_heads, int max_seq_len,
         size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes,
-        int n_swa, int kv_type)
+        int n_swa, int kv_type, size_t kv_pos_stride_v_bytes, int kv_type_v)
 {
+    if (kv_type_v < 0) kv_type_v = kv_type;                      /* V shares K's format */
+    if (kv_pos_stride_v_bytes == 0) kv_pos_stride_v_bytes = kv_pos_stride_bytes;
     /* dynamic shared memory: q_sh[FAV_TQ][D+4], k_sh[FAV_TK][D+4], vt_sh[D][FAV_LDV],
      * p_sh[4][16][FAV_LDV] (72 KB at D = 256, over the static 48 KB limit) */
     extern __shared__ __align__(16) __half fav_dyn[];
@@ -9061,12 +9068,8 @@ picolm_gpu_attention_prefill_hmma_kernel_t(
     int tid = gpuThreadIdx_x, lane = tid & 31, warp = tid >> 5;
     int kv_h = h / (n_heads / n_kv_heads);
     float scale = picolm_gpu_attn_scale(D);
-    size_t layer_base = (size_t)layer_ordinal * max_seq_len * (kv_pos_stride_bytes / 2);
-    const uint16_t *kbase = kv_k + layer_base + (size_t)kv_h * (kv_head_stride_bytes / 2);
-    const uint16_t *vbase = kv_v + layer_base + (size_t)kv_h * (kv_head_stride_v_bytes / 2);
-    size_t pos_stride = kv_pos_stride_bytes / 2;
     size_t kbo = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes + (size_t)kv_h * kv_head_stride_bytes;
-    size_t vbo = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes + (size_t)kv_h * kv_head_stride_v_bytes;
+    size_t vbo = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_v_bytes + (size_t)kv_h * kv_head_stride_v_bytes;
 
     int qp = (lane >> 2) & 3;
     int r = (lane & 3) + 4 * (lane >> 4);                  /* A row / B col */
@@ -9097,23 +9100,9 @@ picolm_gpu_attention_prefill_hmma_kernel_t(
         for (int i = tid; i < FAV_TK * D / 8; i += 128) {
             int t = i / (D / 8), d = (i % (D / 8)) * 8;
             uint4 kq = make_uint4(0, 0, 0, 0), vq = kq;
-            if (t0 + t < kv_end && kv_type == 0) {
-                kq = *(const uint4 *)(kbase + (size_t)(t0 + t) * pos_stride + d);
-                vq = *(const uint4 *)(vbase + (size_t)(t0 + t) * pos_stride + d);
-            } else if (t0 + t < kv_end && kv_type == 1) {   /* Q8_0: one scale, 16-bit loads */
-                size_t ko = kbo + (size_t)(t0 + t) * kv_pos_stride_bytes, vo = vbo + (size_t)(t0 + t) * kv_pos_stride_bytes;
-                __half *kh = (__half *)&kq, *vh = (__half *)&vq;
-                float kf[8], vf[8];
-                q8kv_loadn<8>(kf, (const uint8_t *)kv_k + ko, d);
-                q8kv_loadn<8>(vf, (const uint8_t *)kv_v + vo, d);
-                for (int e = 0; e < 8; e++) { kh[e] = __float2half(kf[e]); vh[e] = __float2half(vf[e]); }
-            } else if (t0 + t < kv_end) {   /* Q4_0 */
-                size_t ko = kbo + (size_t)(t0 + t) * kv_pos_stride_bytes, vo = vbo + (size_t)(t0 + t) * kv_pos_stride_bytes;
-                __half *kh = (__half *)&kq, *vh = (__half *)&vq;
-                for (int e = 0; e < 8; e++) {
-                    kh[e] = __float2half(kv_row_dequant((const uint8_t *)kv_k, ko, kv_type, d + e));
-                    vh[e] = __float2half(kv_row_dequant((const uint8_t *)kv_v, vo, kv_type, d + e));
-                }
+            if (t0 + t < kv_end) {   /* K and V each in their own format and row stride */
+                kq = fav_kv_load8((const uint8_t *)kv_k, kbo + (size_t)(t0 + t) * kv_pos_stride_bytes, kv_type, d);
+                vq = fav_kv_load8((const uint8_t *)kv_v, vbo + (size_t)(t0 + t) * kv_pos_stride_v_bytes, kv_type_v, d);
             }
             *(uint2 *)&k_sh[t][d] = make_uint2(kq.x, kq.y);
             *(uint2 *)&k_sh[t][d + 4] = make_uint2(kq.z, kq.w);
@@ -9192,7 +9181,7 @@ picolm_gpu_attention_prefill_hmma_kernel_t(
 }
 template __global__ void picolm_gpu_attention_prefill_hmma_kernel_t<256>(
         float *, const float *, const uint16_t *, const uint16_t *, int, int, int, int, int, int,
-        size_t, size_t, size_t, int, int);
+        size_t, size_t, size_t, int, int, size_t, int);
 
 /* Shared memory of picolm_gpu_attention_prefill_hmma_kernel_t<D>. */
 extern "C" size_t picolm_attn_hmma_smem(int D) {
@@ -9599,8 +9588,11 @@ picolm_gpu_attention_prefill_warpgrp_kernel(
         int n_heads, int n_kv_heads, int head_dim, int max_seq_len,
         size_t kv_pos_stride_bytes,
         size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes,
-        int tile_q, int n_swa, int kv_type)
+        int tile_q, int n_swa, int kv_type,
+        size_t kv_pos_stride_v_bytes, int kv_type_v)
 {
+    if (kv_type_v < 0) kv_type_v = kv_type;                      /* V shares K's format */
+    if (kv_pos_stride_v_bytes == 0) kv_pos_stride_v_bytes = kv_pos_stride_bytes;
     const int GRP = ATTN_WARPGRP_SIZE;
     int h = (int)gpuBlockIdx_x;
     int tile_q_idx = (int)gpuBlockIdx_y;
@@ -9613,6 +9605,7 @@ picolm_gpu_attention_prefill_warpgrp_kernel(
     int kv_h = h / (n_heads / n_kv_heads);
     float attn_scale = picolm_gpu_attn_scale(head_dim);
     size_t layer_base = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes;
+    size_t layer_base_v = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_v_bytes;
 
     int q_start = tile_q_idx * tile_q;
     int q_end = min(q_start + tile_q, n_tokens);
@@ -9662,7 +9655,7 @@ picolm_gpu_attention_prefill_warpgrp_kernel(
          * which is what uint4 (8-element) alignment needs. Device
          * allocations are at minimum 256B-aligned, so the base pointer
          * itself is never the constraint. */
-        if (kv_type == 0 && (head_dim & 7) == 0) {   /* F16-only fast path */
+        if (kv_type == 0 && kv_type_v == 0 && (head_dim & 7) == 0) {   /* F16-only fast path */
             int vec_elems = head_dim >> 3;
             for (int ti = 0; ti < tile_k_size; ti++) {
                 /* layer_base is a BYTE offset; halve it back to uint16
@@ -9671,8 +9664,10 @@ picolm_gpu_attention_prefill_warpgrp_kernel(
                  * same address it computed before). */
                 size_t base_off = layer_base / 2 + (size_t)kv_h * (kv_head_stride_bytes / 2)
                     + (size_t)(t0 + ti) * (kv_pos_stride_bytes / 2);
+                size_t v_base_off = layer_base_v / 2 + (size_t)kv_h * (kv_head_stride_v_bytes / 2)
+                    + (size_t)(t0 + ti) * (kv_pos_stride_v_bytes / 2);
                 const uint4 *k_src = (const uint4 *)(kv_k + base_off);
-                const uint4 *v_src = (const uint4 *)(kv_v + base_off);
+                const uint4 *v_src = (const uint4 *)(kv_v + v_base_off);
                 uint4 *k_dst = (uint4 *)(k_tile + ti * head_dim);
                 uint4 *v_dst = (uint4 *)(v_tile + ti * head_dim);
                 for (int vd = tid; vd < vec_elems; vd += n_threads) {
@@ -9686,8 +9681,9 @@ picolm_gpu_attention_prefill_warpgrp_kernel(
                     size_t head_off = layer_base + (size_t)kv_h * kv_head_stride_bytes
                         + (size_t)(t0 + ti) * kv_pos_stride_bytes;
                     k_tile[ti * head_dim + d] = gpu_fp32_to_fp16(kv_row_dequant((const uint8_t *)kv_k, head_off, kv_type, d));
-                    size_t v_head_off = head_off - (size_t)kv_h * kv_head_stride_bytes + (size_t)kv_h * kv_head_stride_v_bytes;
-                    v_tile[ti * head_dim + d] = gpu_fp32_to_fp16(kv_row_dequant((const uint8_t *)kv_v, v_head_off, kv_type, d));
+                    size_t v_head_off = layer_base_v + (size_t)kv_h * kv_head_stride_v_bytes
+                        + (size_t)(t0 + ti) * kv_pos_stride_v_bytes;
+                    v_tile[ti * head_dim + d] = gpu_fp32_to_fp16(kv_row_dequant((const uint8_t *)kv_v, v_head_off, kv_type_v, d));
                 }
             }
         }
@@ -9817,8 +9813,11 @@ picolm_gpu_attention_prefill_warpgrp_dot2_kernel(
         int n_heads, int n_kv_heads, int head_dim, int max_seq_len,
         size_t kv_pos_stride_bytes,
         size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes,
-        int tile_q, int n_swa, int kv_type)
+        int tile_q, int n_swa, int kv_type,
+        size_t kv_pos_stride_v_bytes, int kv_type_v)
 {
+    if (kv_type_v < 0) kv_type_v = kv_type;                      /* V shares K's format */
+    if (kv_pos_stride_v_bytes == 0) kv_pos_stride_v_bytes = kv_pos_stride_bytes;
     const int GRP = ATTN_WARPGRP_SIZE;
     int h = (int)gpuBlockIdx_x;
     int tile_q_idx = (int)gpuBlockIdx_y;
@@ -9831,6 +9830,7 @@ picolm_gpu_attention_prefill_warpgrp_dot2_kernel(
     int kv_h = h / (n_heads / n_kv_heads);
     float attn_scale = picolm_gpu_attn_scale(head_dim);
     size_t layer_base = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes;
+    size_t layer_base_v = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_v_bytes;
 
     int q_start = tile_q_idx * tile_q;
     int q_end = min(q_start + tile_q, n_tokens);
@@ -9874,7 +9874,7 @@ picolm_gpu_attention_prefill_warpgrp_dot2_kernel(
         int t_end = min(t0 + ATTN_TILE_K, block_kv_limit);
         int tile_k_size = t_end - t0;
 
-        if (kv_type == 0 && (head_dim & 7) == 0) {   /* F16-only fast path */
+        if (kv_type == 0 && kv_type_v == 0 && (head_dim & 7) == 0) {   /* F16-only fast path */
             int vec_elems = head_dim >> 3;
             for (int ti = 0; ti < tile_k_size; ti++) {
                 /* layer_base is a BYTE offset; halve it back to uint16
@@ -9883,8 +9883,10 @@ picolm_gpu_attention_prefill_warpgrp_dot2_kernel(
                  * same address it computed before). */
                 size_t base_off = layer_base / 2 + (size_t)kv_h * (kv_head_stride_bytes / 2)
                     + (size_t)(t0 + ti) * (kv_pos_stride_bytes / 2);
+                size_t v_base_off = layer_base_v / 2 + (size_t)kv_h * (kv_head_stride_v_bytes / 2)
+                    + (size_t)(t0 + ti) * (kv_pos_stride_v_bytes / 2);
                 const uint4 *k_src = (const uint4 *)(kv_k + base_off);
-                const uint4 *v_src = (const uint4 *)(kv_v + base_off);
+                const uint4 *v_src = (const uint4 *)(kv_v + v_base_off);
                 uint4 *k_dst = (uint4 *)(k_tile + ti * head_dim);
                 uint4 *v_dst = (uint4 *)(v_tile + ti * head_dim);
                 for (int vd = tid; vd < vec_elems; vd += n_threads) {
@@ -9898,8 +9900,9 @@ picolm_gpu_attention_prefill_warpgrp_dot2_kernel(
                     size_t head_off = layer_base + (size_t)kv_h * kv_head_stride_bytes
                         + (size_t)(t0 + ti) * kv_pos_stride_bytes;
                     k_tile[ti * head_dim + d] = gpu_fp32_to_fp16(kv_row_dequant((const uint8_t *)kv_k, head_off, kv_type, d));
-                    size_t v_head_off = head_off - (size_t)kv_h * kv_head_stride_bytes + (size_t)kv_h * kv_head_stride_v_bytes;
-                    v_tile[ti * head_dim + d] = gpu_fp32_to_fp16(kv_row_dequant((const uint8_t *)kv_v, v_head_off, kv_type, d));
+                    size_t v_head_off = layer_base_v + (size_t)kv_h * kv_head_stride_v_bytes
+                        + (size_t)(t0 + ti) * kv_pos_stride_v_bytes;
+                    v_tile[ti * head_dim + d] = gpu_fp32_to_fp16(kv_row_dequant((const uint8_t *)kv_v, v_head_off, kv_type_v, d));
                 }
             }
         }
@@ -11055,8 +11058,11 @@ picolm_gpu_attention_prefill_fa2_kernel(
     const uint16_t *kv_k, const uint16_t *kv_v,
     int layer_ordinal, int start_pos, int n_tokens,
     int n_heads, int n_kv_heads, int head_dim, int max_seq_len,
-    size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int n_swa, int kv_type)
+    size_t kv_pos_stride_bytes, size_t kv_head_stride_bytes, size_t kv_head_stride_v_bytes, int n_swa, int kv_type,
+    size_t kv_pos_stride_v_bytes, int kv_type_v)
 {
+    if (kv_type_v < 0) kv_type_v = kv_type;                      /* V shares K's format */
+    if (kv_pos_stride_v_bytes == 0) kv_pos_stride_v_bytes = kv_pos_stride_bytes;
     int q_h = gpuBlockIdx_x;        /* query head 0..n_heads-1 */
     int q_tile_idx = gpuBlockIdx_y;
     int t = gpuThreadIdx_x;
@@ -11067,6 +11073,7 @@ picolm_gpu_attention_prefill_fa2_kernel(
 
     float attn_scale = picolm_gpu_attn_scale(head_dim);
     size_t layer_base = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes;
+    size_t layer_base_v = (size_t)layer_ordinal * max_seq_len * kv_pos_stride_v_bytes;
     int n_total_kv = start_pos + n_tokens;
     int n_k16 = head_dim / 16;
     int row_stride32 = head_dim / 2;
@@ -11119,7 +11126,8 @@ picolm_gpu_attention_prefill_fa2_kernel(
                 size_t head_off = layer_base + (size_t)kv_h * kv_head_stride_bytes
                     + (size_t)(t0 + ti) * kv_pos_stride_bytes;
                 k_tile_sh[ti * head_dim + dim] = gpu_fp32_to_fp16(kv_row_dequant((const uint8_t *)kv_k, head_off, kv_type, dim));
-                v_tile_sh[ti * head_dim + dim] = gpu_fp32_to_fp16(kv_row_dequant((const uint8_t *)kv_v, head_off - (size_t)kv_h * kv_head_stride_bytes + (size_t)kv_h * kv_head_stride_v_bytes, kv_type, dim));
+                size_t v_off = layer_base_v + (size_t)kv_h * kv_head_stride_v_bytes + (size_t)(t0 + ti) * kv_pos_stride_v_bytes;
+                v_tile_sh[ti * head_dim + dim] = gpu_fp32_to_fp16(kv_row_dequant((const uint8_t *)kv_v, v_off, kv_type_v, dim));
             }
         }
         gpuSyncthreads();

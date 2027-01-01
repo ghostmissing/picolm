@@ -90,6 +90,8 @@ static float kv_el(const uint8_t *row, int kvt, int d) {
 }
 static int run_span(int pos, int n_heads, int n_kv, int D, int kt, int vt, int warp) {
     int max_seq = pos + 8, kv_mul = n_heads / n_kv;
+    /* the tile16 launcher has G = 1/2/3/4/6/8/16 instances only (the dispatch never sends it others) */
+    if (warp == 2 && !(kv_mul <= 4 || kv_mul == 6 || kv_mul == 8 || kv_mul == 16)) return 0;
     size_t khs = kv_row_bytes(kt, D), vhs = kv_row_bytes(vt, D), kps = (size_t)n_kv * khs, vps = (size_t)n_kv * vhs;
     size_t kvn = (size_t)max_seq * n_kv * D;
     uint8_t *hk = (uint8_t *)malloc((size_t)max_seq * kps), *hv = (uint8_t *)malloc((size_t)max_seq * vps);
@@ -131,7 +133,9 @@ static int run_span(int pos, int n_heads, int n_kv, int D, int kt, int vt, int w
         int lo = bnd[i], hi = bnd[i + 1], chunk = (hi - lo + cnt[i] - 1) / cnt[i];
         /* shifted base: base + (ord*max_seq + key)*pos_stride == span row (key - lo)  (ord = 0) */
         const uint16_t *kb = (const uint16_t *)((uintptr_t)sk[i] - (size_t)lo * kps), *vb = (const uint16_t *)((uintptr_t)sv[i] - (size_t)lo * vps);
-        if (warp) picolm_gpu_attention_decode_warp_launch(dim3(n_kv, cnt[i]), 0, pm, psum, pacc, dq, kb, vb, 0, pos, n_heads, n_kv, D, max_seq,
+        if (warp == 2) picolm_gpu_attention_decode_tile_launch(dim3(n_kv, cnt[i]), 0, pm, psum, pacc, dq, kb, vb, 0, pos, n_heads, n_kv, D, max_seq,
+                      kps, khs, vhs, cnt[i], chunk, 0, kt, lo, hi, total, off[i], vps, vt);
+        else if (warp) picolm_gpu_attention_decode_warp_launch(dim3(n_kv, cnt[i]), 0, pm, psum, pacc, dq, kb, vb, 0, pos, n_heads, n_kv, D, max_seq,
                       kps, khs, vhs, cnt[i], chunk, 0, kt, lo, hi, total, off[i], vps, vt);
         else picolm_gpu_attention_decode_split_kernel<<<dim3(n_kv, cnt[i]), 256, sh>>>(pm, psum, pacc, dq, kb, vb, 0, pos, n_heads, n_kv, D, max_seq,
                       kps, khs, vhs, cnt[i], chunk, 0, kt, lo, hi, total, off[i], vps, vt);
@@ -142,7 +146,7 @@ static int run_span(int pos, int n_heads, int n_kv, int D, int kt, int vt, int w
     double mx = 0; for (size_t i = 0; i < qn; i++) { double e = fabs(oy[i] - ref[i]); if (!(e <= mx)) mx = e; }
     int fail = err != cudaSuccess || !(mx < 2e-3);
     printf("span  kt=%d vt=%d pos=%-6d heads=%d/%d D=%-3d spans=%d splits=%-3d %s  max_abs_diff_vs_cpu %.1e %s\n", kt, vt, pos, n_heads, n_kv, D, nsp, total,
-           warp ? "warp " : "split", mx, err != cudaSuccess ? cudaGetErrorString(err) : fail ? "FAIL" : "ok");
+           warp == 2 ? "tile " : warp ? "warp " : "split", mx, err != cudaSuccess ? cudaGetErrorString(err) : fail ? "FAIL" : "ok");
     for (int i = 0; i < nsp; i++) { cudaFree(sk[i]); cudaFree(sv[i]); }
     cudaFree(dq); cudaFree(dy); cudaFree(part); free(hk); free(hv); free(hq); free(oy); free(ref);
     return fail;
@@ -170,7 +174,8 @@ int main(void) {
     for (int kvt = 0; kvt < 3; kvt++) f |= run(4095, 32, 2, 128, 1024, 32, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(4095, 32, 2, 128, 1023, 32, kvt);
     /* spans in separate allocations via shifted bases, incl. mixed K/V formats (q8_0 K + q4_0 V is the production shape) */
-    for (int warp = 0; warp < 2; warp++) {
+    /* warp: 0 split kernel, 1 warp launcher (32-key tile for F16/Q8_0 pairs), 2 tile16 launcher */
+    for (int warp = 0; warp < 3; warp++) {
         f |= run_span(2900, 32, 8, 128, 0, 0, warp);
         f |= run_span(2900, 32, 8, 128, 1, 2, warp);
         f |= run_span(2900, 32, 8, 128, 2, 0, warp);
@@ -180,6 +185,14 @@ int main(void) {
         f |= run_span(2900, 96, 8, 128, 0, 0, warp);
         f |= run_span(2900, 96, 8, 128, 1, 1, warp);
         f |= run_span(2900, 48, 4, 128, 1, 2, warp);
+        /* every other ordered pair of F16/Q8_0/Q4_0, D = 128 and 256, G = 4/6/8 */
+        f |= run_span(2900, 32, 8, 128, 1, 0, warp);
+        f |= run_span(2900, 32, 8, 128, 0, 2, warp);
+        f |= run_span(2900, 32, 8, 128, 2, 1, warp);
+        f |= run_span(1700, 24, 4, 256, 1, 0, warp);
+        f |= run_span(1700, 24, 4, 256, 0, 1, warp);
+        f |= run_span(1700, 16, 2, 256, 2, 1, warp);
+        f |= run_span(1700, 16, 2, 256, 0, 2, warp);
     }
     printf(f ? "FAILED\n" : "all ok\n");
     return f;
