@@ -1832,9 +1832,16 @@ iq_gemv_mc_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
         S < 2 || S > PICOLM_KQ_GEMV_MC_MAX || O < 8 || picolm_gpu_no_gemv() || picolm_gpu_force_f32())
         return 0;
     const int xs = x_stride > 0 ? x_stride : I;
-    if (qt == GGUF_TYPE_IQ3_S) {
+    /* Check every launch condition before any quantize work, so a shape the
+     * kernels cannot take falls back without side effects. */
+    if (ys < O || (t->row_bytes & 1)) return 0;
+    if (qt == GGUF_TYPE_IQ2_XS || qt == GGUF_TYPE_IQ3_XXS) {
+        /* Float activations read as float4: rows must be 16-byte aligned. */
+        if (I % 256 != 0 || xs < I || (xs & 3) || ((uintptr_t)x_dev & 15)) return 0;
+    } else if (qt == GGUF_TYPE_IQ3_S) {
         if (I % 256 != 0 || xs < I || !q8_K_quantize_rows(ctx, x_dev, S, I, x_stride)) return 0;
-    } else {
+    } else if (qt == GGUF_TYPE_IQ4_NL) {
+        /* The Q8_0 quantiser takes dense rows only. */
         const int n_blocks = I / 32;
         if (I % 32 != 0 || xs != I) return 0;
         if (!reserve_i8(&ctx->q8_xq, &ctx->q8_xq_cap, (size_t)S * I) ||
@@ -1843,7 +1850,7 @@ iq_gemv_mc_dev(gpu_device_ctx_t *ctx, picolm_gpu_tensor_t *t, float *y_dev,
         picolm_quantize_q8_0<<<dim3((unsigned)n_blocks, (unsigned)S), 32, 32 * sizeof(float), ctx->stream>>>(
             ctx->q8_xq, ctx->q8_xd, x_dev, I, S);
         if (!gpu_ok(gpuGetLastError(), "q8_0 quantize (iq gemv mc)")) return 0;
-    }
+    } else return 0;
     gpu_dispatch_print("matmul_iq_gemv_mc_dev");
     int _ps = picolm_gpu_prof_slot("gemv_mc_iq");
     picolm_gpu_prof_begin(ctx->device);
