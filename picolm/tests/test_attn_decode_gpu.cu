@@ -161,6 +161,14 @@ int main(void) {
     for (int kvt = 0; kvt < 3; kvt++) f |= run(400, 8, 8, 128, 0, 24, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(5999, 32, 2, 128, 0, 40, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(5999, 32, 2, 128, 2048, 32, kvt);
+    /* GQA 12:1 (G=12 tile/warp instances) and 16:1 (two G=8 blocks, grid.z=2),
+     * plain and sliding window; pos 4095 with window 1024 over 32 splits puts the
+     * window start exactly on a split boundary */
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(5999, 96, 8, 128, 0, 40, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(5999, 48, 4, 128, 2048, 40, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(4095, 96, 8, 128, 1024, 32, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(4095, 32, 2, 128, 1024, 32, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(4095, 32, 2, 128, 1023, 32, kvt);
     /* spans in separate allocations via shifted bases, incl. mixed K/V formats (q8_0 K + q4_0 V is the production shape) */
     for (int warp = 0; warp < 2; warp++) {
         f |= run_span(2900, 32, 8, 128, 0, 0, warp);
@@ -169,6 +177,9 @@ int main(void) {
         f |= run_span(3500, 16, 4, 256, 1, 2, warp);
         f |= run_span(1500, 12, 4, 64, 0, 1, warp);
         f |= run_span(2900, 32, 2, 128, 1, 1, warp);
+        f |= run_span(2900, 96, 8, 128, 0, 0, warp);
+        f |= run_span(2900, 96, 8, 128, 1, 1, warp);
+        f |= run_span(2900, 48, 4, 128, 1, 2, warp);
     }
     printf(f ? "FAILED\n" : "all ok\n");
     return f;
