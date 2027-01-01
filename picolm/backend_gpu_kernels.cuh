@@ -187,6 +187,15 @@ int picolm_iq4nl_gemv_launch(gpuStream_t stream, float *y,
                              const int8_t *xq, const float *xd, const void *weights,
                              int I, int O, int row_bytes);
 
+/* IQ GEMV over S = 2..PICOLM_KQ_GEMV_MC_MAX activation rows (one weight
+ * pass), y[c * ys + o]; column c matches the decode GEMV on row c bit for
+ * bit. Activations as in decode: qt 17 IQ2_XS / 18 IQ3_XXS float rows x +
+ * c * xs (picolm_iq_gemv_launch, float); 21 IQ3_S Q8_K xq/xd (picolm_iq3_s_gemv);
+ * 20 IQ4_NL Q8_0 xq/xd (picolm_iq4nl_gemv_launch), packed rows of I.
+ * Returns 0 (nothing launched) for any other type or shape. */
+int picolm_iq_gemv_mc_launch(int qt, gpuStream_t stream, float *y, const float *x, int xs, const int8_t *xq,
+                             const float *xd, const void *weights, int S, int I, int O, int row_bytes, int ys);
+
 /* Number of sequence positions per tile in the tiled Q8_0 matmul.
  * Shared memory usage (row_bytes, up to ~15KB for a 14336-wide FFN row)
  * doesn't depend on this constant -- positions are handled in an inner
