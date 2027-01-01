@@ -873,6 +873,32 @@ static int attn_decode_warp_ok(int head_dim, int kv_mul, int kv_type, int kv_typ
 #endif
 }
 
+/* 16-key tile decode attention (backend_gpu_attn_decode_tile.cuh): all KV types 0..4, head_dim 64/128/256, GQA group
+ * 1/2/3/4/6/8/16, 128 keys per split. PICOLM_ATTN_DECODE_TILE=0 turns it off together with the 32-key tile kernel in the
+ * warp launcher. */
+static int attn_decode_tile_ok(int head_dim, int kv_mul, int kv_type, int kv_type_v) {
+    static int off = -1;
+    if (off < 0) { const char *e = getenv("PICOLM_ATTN_DECODE_TILE"); off = (e && e[0] == '0') ? 1 : 0; }
+    return !off && kv_type >= 0 && kv_type <= 4 && kv_type_v >= 0 && kv_type_v <= 4 && (head_dim == 64 || head_dim == 128 || head_dim == 256)
+        && (kv_mul == 1 || kv_mul == 2 || kv_mul == 3 || kv_mul == 4 || kv_mul == 6 || kv_mul == 8 || kv_mul == 16);
+}
+static int attn_decode_tile_keys(void) { return 128; }   /* keys per split; 64..256 measured within a few % on a V100 */
+
+/* Which decode kernel wins, from a V100 head-to-head of the two tile kernels (tests/bench_attn_decode_tile.cu):
+ * - Q4_0/TQ3/TQ4 K or V: 16-key tile, 2-27x over the warp/split kernels they used before.
+ * - F16 K and V: the warp launcher (its 32-key tile kernel runs 2-3x faster from ~3K keys on, the warp kernel
+ *   wins below that).
+ * - Q8_0 (or Q8_0 K + F16 V): the warp launcher up to 2048 keys; past that the 16-key tile for mixed K/V and for
+ *   wide groups (G >= 6 or head_dim 256: 1.1-1.9x), the warp launcher for narrow ones (G <= 4 at head_dim <= 128). */
+static int attn_decode_use_tile16(int head_dim, int kv_mul, int kv_type, int kv_type_v, int total_kv) {
+    if (!attn_decode_tile_ok(head_dim, kv_mul, kv_type, kv_type_v)) return 0;
+    if (kv_type > 1 || kv_type_v > 1 || !attn_decode_warp_ok(head_dim, kv_mul, kv_type, kv_type_v)) return 1;
+    if (kv_type == 0 && kv_type_v == 0) return 0;
+    if (total_kv <= 2048) return 0;
+    if (kv_type == kv_type_v && kv_mul < 6 && head_dim < 256) return 0;
+    return 1;
+}
+
 #include "backend_gpu_kvstream.cuh"
 
 static int
@@ -928,6 +954,8 @@ attn_decode_dispatch(float *xb_dev, const float *q_dev,
         if (no_gpu_attn) return 0;
     }
     int warp_kernel = attn_decode_warp_ok(head_dim, kv_mul, kv_type, kv_type_v);
+    const int tile_kernel = attn_decode_use_tile16(head_dim, kv_mul, kv_type, kv_type_v, total_kv);
+    if (tile_kernel) warp_kernel = 0;
     if (warp_kernel) {
         /* ~384 blocks; keep at least 16 keys per split.
          *
@@ -943,13 +971,21 @@ attn_decode_dispatch(float *xb_dev, const float *q_dev,
         if (n_splits < 1) n_splits = 1;
     }
 
+    if (tile_kernel) {
+        /* The tile kernel is cheap per key, so use many short splits (>= 128 keys each by default), up to the merge kernel's limit. */
+        const int tk = attn_decode_tile_keys();
+        n_splits = (total_kv + tk - 1) / tk;
+        if (n_splits > ATTN_DECODE_MAX_SPLITS) n_splits = ATTN_DECODE_MAX_SPLITS;
+        if (n_splits < 1) n_splits = 1;
+    }
+
     size_t shared_bytes = 2 * head_dim * sizeof(uint16_t) + 256 * sizeof(float)
                          + (size_t)kv_mul * head_dim * sizeof(float)
                          + (size_t)kv_mul * sizeof(float)
                          + (size_t)kv_mul * sizeof(float)
                          + 2 * sizeof(float); /* rescale_sh + weight_sh */
 
-    if (n_splits <= 1 && !warp_kernel && kv_type == kv_type_v) {
+    if (n_splits <= 1 && !warp_kernel && !tile_kernel && kv_type == kv_type_v) {
         gpu_dispatch_print("attn_decode");
         int _ps = picolm_gpu_prof_slot("attn_decode");
         picolm_gpu_prof_begin(device);
@@ -974,15 +1010,26 @@ attn_decode_dispatch(float *xb_dev, const float *q_dev,
     float *partial_sum = partial_max + (size_t)n_heads * n_splits;
     float *partial_acc = partial_sum + (size_t)n_heads * n_splits;
 
-    if (!warp_kernel) gpu_dispatch_print("attn_decode_split");
+    if (!warp_kernel && !tile_kernel) gpu_dispatch_print("attn_decode_split");
     /* The split-K path had NO prof slot, so every time context grew past
      * ATTN_DECODE_MIN_CHUNK the decode attention's cost simply left the
      * accounting and inflated the "unexplained" gap. That is precisely the
      * cost that scales with context, so it must be measured. */
-    int _ps_split = picolm_gpu_prof_slot("attn_decode_split");
+    int _ps_split = picolm_gpu_prof_slot(tile_kernel ? "attn_decode_tile" : "attn_decode_split");
     picolm_gpu_prof_begin(device);
     dim3 grid_split((unsigned)n_kv_heads, (unsigned)n_splits, 1);
-    if (warp_kernel) {
+    if (tile_kernel) {
+        gpu_dispatch_print("attn_decode_tile");
+        if (!picolm_gpu_attention_decode_tile_launch(grid_split, ctx->stream,
+                partial_max, partial_sum, partial_acc,
+                q_dev, g_kv_k_dev[device], g_kv_v_dev[device],
+                layer_ordinal, pos, n_heads, n_kv_heads, head_dim, max_seq_len,
+                kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_splits, chunk_size, n_swa, kv_type,
+                t_start, pos + 1, n_splits, 0, kv_pos_stride_v_bytes, kv_type_v)) {
+            picolm_gpu_prof_end(_ps_split);
+            return 0;
+        }
+    } else if (warp_kernel) {
         gpu_dispatch_print("attn_decode_warp");
         /* 0: no kernel case for this kv_mul/head_dim (attn_decode_warp_ok
          * should have ruled that out); nothing was launched. */
