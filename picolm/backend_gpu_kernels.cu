@@ -2182,8 +2182,9 @@ __device__ static inline void iqg_iq4_k(const uint8_t *wb, int g, int8_t *w, flo
 
 
 /* IQ5_K (140, 176 B): d@0, extra u16@2 (LUT-half select, 1 bit per 16-value
- * group), scales_h[4]@4 (2 bits per scale), scales_l[8]@12 (4-bit magnitudes),
- * qs[128]@20 (4-bit low values), qh[32]@148 (1-bit high values).
+ * group), scales_h[4]@4 (2 bits per scale), scales_l[8]@8 (4-bit magnitudes),
+ * qs[128]@16 (4-bit low values), qh[32]@144 (1-bit high values, one array
+ * for all four sub-blocks: bit pair 2*ib64).
  * Group g (0..15): ib64 = g>>2 (64-value sub-block), p = g&3 (position in
  * it). dl = d * (6-bit scale - 32): the scale's low nibble comes from
  * scales_l[2*ib64 + (p>>1)] (nibble p&1) and its 2-bit extension from
@@ -2194,7 +2195,7 @@ __device__ static inline void iqg_iq5_k(const uint8_t *wb, int g, int8_t *w, flo
     const float d = gpu_fp16_to_fp32((uint16_t)(wb[0] | ((uint16_t)wb[1] << 8)));
     const uint16_t extra = (uint16_t)(wb[2] | ((uint16_t)wb[3] << 8));
     const int ib64 = g >> 2, p = g & 3;
-    const uint8_t slb = wb[12 + 2 * ib64 + (p >> 1)];
+    const uint8_t slb = wb[8 + 2 * ib64 + (p >> 1)];
     const uint8_t shb = wb[4 + ib64];
     const int ext = (p == 0) ? ((shb << 4) & 0x30) : (p == 1) ? ((shb << 2) & 0x30)
                 : (p == 2) ? (shb & 0x30) : ((shb >> 2) & 0x30);
@@ -2203,8 +2204,8 @@ __device__ static inline void iqg_iq5_k(const uint8_t *wb, int g, int8_t *w, flo
     *dc = 0.0f;
     const int tbl = (int)((extra >> g) & 1u) * 32;
     const int shift = 2 * (ib64 & 3);
-    const uint8_t *qs = wb + 20 + 32 * ib64;
-    const uint8_t *qh = wb + 148 + 32 * (ib64 >> 1);
+    const uint8_t *qs = wb + 16 + 32 * ib64;
+    const uint8_t *qh = wb + 144;
     for (int j = 0; j < 16; j++) {
         int idx;
         if (p == 0)      idx = (qs[j]      & 0x0F) | (((qh[j] >> shift) & 1) << 4);
@@ -2472,7 +2473,7 @@ picolm_iq_gemv(float *y, const int8_t *xq, const float *xd, const int16_t *xbsum
     const int n_super = I / 256;
     /* Block size is a per-type constant; the compiler folds the switch away
      * (WTYPE is a template parameter). Sizes from gguf_block_size(). */
-    const int bsz = WTYPE == 139 ? 144 : WTYPE == 23 ? 136 : WTYPE == 18 ? 98
+    const int bsz = WTYPE == 140 ? 176 : WTYPE == 139 ? 144 : WTYPE == 23 ? 136 : WTYPE == 18 ? 98
                   : WTYPE == 138 ? 110 : WTYPE == 137 ? 76 : WTYPE == 21 ? 110
                   : WTYPE == 17 ? 74 : WTYPE == 22 ? 82 : WTYPE == 16 ? 66
                   : 50;  /* IQ1_S */
