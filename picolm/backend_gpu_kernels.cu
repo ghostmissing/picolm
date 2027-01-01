@@ -9192,10 +9192,14 @@ extern "C" size_t picolm_attn_hmma_smem(int D) {
 
 /* ---- Volta tensor-core prompt attention, one block per KV head (GQA) ----
  *
- * head_dim 128 or 256, F16 or Q8_0 KV cache, G = n_heads / n_kv_heads in {1,2,4,8}.
- * A thread block is one KV head x QT = 128/G queries, so its 8 warps cover the
- * G query heads that read that KV head (16 rows each: one head, 16 queries)
- * and every K/V tile is loaded and converted once for all of them. Tiles are
+ * head_dim 128 or 256, F16 or Q8_0 KV cache, G = n_heads / n_kv_heads <= 8.
+ * A thread block is one KV head x QT queries, QT = 128/G rounded down to a
+ * multiple of 16 (gqa_qt), so its warps cover the G query heads that read
+ * that KV head (16 rows each: one head, 16 queries) and every K/V tile is
+ * loaded and converted once for all of them. For G in {1,2,4,8} that is all 8
+ * warps; otherwise G * QT < 128 and the last warps only help load and convert
+ * the tiles (G = 6, Qwen3.5/3.6 27B's 24 query heads on 4 KV heads: QT = 16,
+ * 6 warps compute; G = 3: QT = 32, 6 warps). Tiles are
  * 64 keys; the next tile's raw K/V is loaded into registers while the warps
  * compute on the current one. V is stored transposed as half2 pairs of keys,
  * which is free of bank conflicts. Softmax in base 2 (scale folded with
@@ -9221,6 +9225,9 @@ template <int D> struct gqa_cfg {
     static constexpr int KV_HALVES = SHARE ? (TK * LDQ > D * LDV ? TK * LDQ : D * LDV) : TK * LDQ + D * LDV;
     static constexpr size_t SMEM = (size_t)(128 * LDQ + KV_HALVES + 8 * 16 * LDV) * 2;
 };
+
+/* Queries per block: G * QT rows of 16-row warps fill at most the block's 128. */
+__host__ __device__ static inline int gqa_qt(int G) { return 128 / G / 16 * 16; }
 
 __device__ static inline void gqa_mma(float *c, uint2 a, uint2 b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(__HIP__)
@@ -9281,10 +9288,11 @@ picolm_gpu_attention_prefill_gqa_kernel(
     __half (*vt_sh)[LDV] = (__half (*)[LDV])(C::SHARE ? (__half *)k_sh : (__half *)(k_sh + TK));
     __half (*p_sh)[LDV] = (__half (*)[LDV])((__half *)gqa_smem + 128 * LDQ + C::KV_HALVES);  /* [warp * 16 + row] */
 
-    const int G = n_heads / n_kv_heads, QT = 128 / G;
+    const int G = n_heads / n_kv_heads, QT = gqa_qt(G);
     const int kv_h = gpuBlockIdx_x, q0 = gpuBlockIdx_y * QT;
     const int tid = gpuThreadIdx_x, lane = tid & 31, warp = tid >> 5;
     const int wrow = warp * 16, wg = wrow / QT, wq = wrow % QT;   /* this warp: head kv_h*G+wg, queries q0+wq.. */
+    const bool wcomp = wg < G;       /* false: rows past G * QT, this warp only loads tiles */
     const float scale2 = picolm_gpu_attn_scale(D) * 1.4426950408889634f;   /* log2(e) * model scale */
     const uint8_t *kb = (const uint8_t *)kv_k + (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes
                         + (size_t)kv_h * kv_head_stride_bytes;
@@ -9302,7 +9310,7 @@ picolm_gpu_attention_prefill_gqa_kernel(
 
     for (int i = tid; i < 128 * D; i += 256) {
         const int row = i / D, d = i % D, g = row / QT, q = q0 + row % QT;
-        const float v = q < n_tokens ? q_dev[((size_t)q * n_heads + kv_h * G + g) * D + d] : 0.0f;
+        const float v = g < G && q < n_tokens ? q_dev[((size_t)q * n_heads + kv_h * G + g) * D + d] : 0.0f;
         q_sh[row][d] = __float2half(v);
     }
 
@@ -9368,7 +9376,7 @@ picolm_gpu_attention_prefill_gqa_kernel(
     for (int t0 = kv_begin; t0 < kv_end; t0 += TK) {
         const bool next = t0 + TK < kv_end;
         /* Whole tile after this warp's queries, or (sliding window) before them. */
-        const bool act = !(t0 > wq_last || (n_swa > 0 && t0 + TK - 1 < wq_first - n_swa + 1));
+        const bool act = wcomp && !(t0 > wq_last || (n_swa > 0 && t0 + TK - 1 < wq_first - n_swa + 1));
         gpuSyncthreads();            /* the last tile's k_sh / vt_sh reads are done */
         store_k();
         if (!C::SHARE) store_v();
@@ -9450,7 +9458,7 @@ picolm_gpu_attention_prefill_gqa_kernel(
     const int h = kv_h * G + wg;
     for (int u = 0; u < 2; u++) {
         const int q = q0 + wq + drow[u];
-        if (q >= n_tokens) continue;
+        if (!wcomp || q >= n_tokens) continue;
         const float inv = l[u] > 0.0f ? 1.0f / l[u] : 0.0f;
         float *out = xb_out + ((size_t)q * n_heads + h) * D;
 #pragma unroll
@@ -9463,7 +9471,7 @@ picolm_gpu_attention_prefill_gqa_kernel(
 }
 
 /* Launch picolm_gpu_attention_prefill_gqa_kernel; 0 when it does not apply
- * (caller then runs the per-head kernel): head_dim 128 or 256, G in {1,2,4,8},
+ * (caller then runs the per-head kernel): head_dim 128 or 256, G <= 8,
  * F16 or Q8_0 KV, a context of 256+ positions. */
 template <int KVT, int D>
 static int gqa_launch_t(gpuStream_t stream, int d, float *xb_out, const float *q_dev,
@@ -9477,7 +9485,7 @@ static int gqa_launch_t(gpuStream_t stream, int d, float *xb_out, const float *q
         if (cfg[d] < 0) (void)gpuGetLastError();
     }
     if (cfg[d] < 0) return 0;
-    const int QT = 128 / (n_heads / n_kv_heads);
+    const int QT = gqa_qt(n_heads / n_kv_heads);
     dim3 grid((unsigned)n_kv_heads, (unsigned)((n_tokens + QT - 1) / QT), 1);
     picolm_gpu_attention_prefill_gqa_kernel<KVT, D><<<grid, 256, gqa_cfg<D>::SMEM, stream>>>(xb_out, q_dev, kv_k, kv_v,
         layer_ordinal, start_pos, n_tokens, n_heads, n_kv_heads, max_seq_len,
@@ -9496,7 +9504,7 @@ extern "C" int picolm_gpu_attention_prefill_gqa_launch(
     if (off || n_kv_heads <= 0 || n_heads % n_kv_heads || (kv_type != 0 && kv_type != 1)) return 0;
     if (head_dim != 128 && head_dim != 256) return 0;
     const int G = n_heads / n_kv_heads;
-    if (G != 1 && G != 2 && G != 4 && G != 8) return 0;
+    if (G > 8) return 0;
     if (start_pos + n_tokens < 256 || n_tokens < 1) return 0;
     const int d = device >= 0 && device < PICOLM_GPU_MAX_DEVICES ? device : 0;
 #define GQA_LAUNCH(KVT, D) gqa_launch_t<KVT, D>(stream, d, xb_out, q_dev, kv_k, kv_v, layer_ordinal, start_pos, \
