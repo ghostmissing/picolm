@@ -5001,23 +5001,16 @@ float *model_forward_range(model_t *m, int token, int pos, int l_lo, int l_hi,
 
         /* QK-norm (Qwen3): per-head RMSNorm applied before RoPE */
         if (lw->attn_q_norm) {
+            /* On the CPU: s->q, k_tmp and the norm weights are pageable host
+             * memory, which a GPU kernel cannot read (picolm_gpu_rmsnorm_batched
+             * needs device-accessible x/out, and it does not sync before we
+             * read the result). */
             float *qnw = s->attn_q_norm_w[l];
             float *knw = s->attn_k_norm_w[l];
-            int qk_done = 0;
-#ifdef PICOLM_GPU
-            if (gpu_ok && m->gpu.active) {
-                if (picolm_gpu_rmsnorm_batched(s->q, s->q, qnw, head_dim, c->rms_norm_eps, n_heads, 0, m->gpu.device) &&
-                    picolm_gpu_rmsnorm_batched(k_tmp, k_tmp, knw, head_dim, c->rms_norm_eps, n_kv_heads, 0, m->gpu.device)) {
-                    qk_done = 1;
-                }
-            }
-#endif
-            if (!qk_done) {
-                for (int h = 0; h < n_heads; h++)
-                    rmsnorm(s->q + h * head_dim, s->q + h * head_dim, qnw, head_dim, c->rms_norm_eps);
-                for (int h = 0; h < n_kv_heads; h++)
-                    rmsnorm(k_tmp + h * head_dim, k_tmp + h * head_dim, knw, head_dim, c->rms_norm_eps);
-            }
+            for (int h = 0; h < n_heads; h++)
+                rmsnorm(s->q + h * head_dim, s->q + h * head_dim, qnw, head_dim, c->rms_norm_eps);
+            for (int h = 0; h < n_kv_heads; h++)
+                rmsnorm(k_tmp + h * head_dim, k_tmp + h * head_dim, knw, head_dim, c->rms_norm_eps);
         }
 
         /* Debug: dump K from KV cache during decode at pos=3 (first decode step) */
@@ -7756,12 +7749,7 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
                  * using head_dim/2 reads past the correct table row. */
                 int rope_dim_pf = (c->rope_dim > 0) ? c->rope_dim : head_dim;
                 int rope_half_pf = rope_dim_pf / 2;
-                /* Parallel over tokens unless the GPU Q/K-norm path (per-token device calls) is active. */
-                int rk_par = n_tokens >= 8 && !(lw->attn_q_norm
-#ifdef PICOLM_GPU
-                                                && gpu_ok && m->gpu.active
-#endif
-                                                ) && !getenv("PICOLM_PREFILL_SERIAL_ROPE");
+                int rk_par = n_tokens >= 8 && !getenv("PICOLM_PREFILL_SERIAL_ROPE");
                 if (rk_par) {
                     batch_rope_kv_ctx_t rkc = { s, c, lw->attn_q_norm ? s->attn_q_norm_w[l] : NULL,
                                                 lw->attn_q_norm ? s->attn_k_norm_w[l] : NULL,
@@ -7780,23 +7768,14 @@ float *model_forward_prefill_range(model_t *m, const int *tokens, int n_tokens, 
 
                 /* QK-norm (Qwen3) */
                 if (lw->attn_q_norm) {
+                    /* On the CPU: q_batch/k_batch are pageable host memory
+                     * (see the decode QK-norm in model_forward_range). */
                     float *qnw = s->attn_q_norm_w[l];
                     float *knw = s->attn_k_norm_w[l];
-                    int qk_done = 0;
-#ifdef PICOLM_GPU
-                    if (gpu_ok && m->gpu.active) {
-                        if (picolm_gpu_rmsnorm_batched(q_pos, q_pos, qnw, head_dim, c->rms_norm_eps, n_heads, 0, m->gpu.device) &&
-                            picolm_gpu_rmsnorm_batched(k_pos, k_pos, knw, head_dim, c->rms_norm_eps, n_kv_heads, 0, m->gpu.device)) {
-                            qk_done = 1;
-                        }
-                    }
-#endif
-                    if (!qk_done) {
-                        for (int h = 0; h < n_heads; h++)
-                            rmsnorm(q_pos + h * head_dim, q_pos + h * head_dim, qnw, head_dim, c->rms_norm_eps);
-                        for (int h = 0; h < n_kv_heads; h++)
-                            rmsnorm(k_pos + h * head_dim, k_pos + h * head_dim, knw, head_dim, c->rms_norm_eps);
-                    }
+                    for (int h = 0; h < n_heads; h++)
+                        rmsnorm(q_pos + h * head_dim, q_pos + h * head_dim, qnw, head_dim, c->rms_norm_eps);
+                    for (int h = 0; h < n_kv_heads; h++)
+                        rmsnorm(k_pos + h * head_dim, k_pos + h * head_dim, knw, head_dim, c->rms_norm_eps);
                 }
 
                 rope(q_pos, k_pos, head_dim, n_heads, n_kv_heads, cos_pos, sin_pos, c->rope_type, rope_half_pf);
