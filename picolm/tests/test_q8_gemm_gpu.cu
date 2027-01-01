@@ -3,7 +3,8 @@
  * double-precision CPU reference). On Volta, picolm_q8_q8_matmul_hmma must
  * be within 1e-6 of that reference (relative to the sum of |terms|). Random Q8_0 weights and activations over
  * shapes that hit every tail: K not a multiple of 1024, K > 8192 (slots with
- * two terms), O and S not multiples of the tiles.
+ * two terms), O and S not multiples of the tiles. picolm_q8_0_gemv_mc_launch
+ * (S = 2..PICOLM_Q8_GEMV_MC_MAX) must match picolm_q8_0_gemv row by row, bit for bit.
  *
  *   make test-q8-gemm-gpu && ./test_q8_gemm_gpu */
 #include "backend_gpu_kernels.cuh"
@@ -101,6 +102,49 @@ static int run(int S, int I, int O) {
     return fail;
 }
 
+/* GEMV over S rows in one weight pass vs one picolm_q8_0_gemv per row. */
+static int run_mc(int S, int I, int O) {
+    int nb = I / 32, row_bytes = nb * GPU_BLOCK_Q8_0_SIZE;
+    size_t wn = (size_t)O * row_bytes;
+    uint8_t *w = (uint8_t *)malloc(wn);
+    int8_t *xq = (int8_t *)malloc((size_t)S * I);
+    float *xd = (float *)malloc((size_t)S * nb * sizeof(float));
+    float *ya = (float *)malloc((size_t)S * O * sizeof(float));
+    float *yb = (float *)malloc((size_t)S * O * sizeof(float));
+    for (int o = 0; o < O; o++)
+        for (int b = 0; b < nb; b++) {
+            uint8_t *p = w + (size_t)o * row_bytes + (size_t)b * GPU_BLOCK_Q8_0_SIZE;
+            uint16_t d = f32_to_f16((float)(rnd() % 1000 + 1) / 4096.0f);
+            p[0] = d & 0xFF; p[1] = d >> 8;
+            for (int i = 0; i < 32; i++) p[2 + i] = (uint8_t)(rnd() % 255 - 127);
+        }
+    for (size_t i = 0; i < (size_t)S * I; i++) xq[i] = (int8_t)(rnd() % 255 - 127);
+    for (size_t i = 0; i < (size_t)S * nb; i++) xd[i] = (float)(rnd() % 100000 + 1) / 1e7f;
+    void *dw; int8_t *dxq; float *dxd, *dy;
+    cudaMalloc(&dw, wn); cudaMalloc(&dxq, (size_t)S * I);
+    cudaMalloc(&dxd, (size_t)S * nb * sizeof(float)); cudaMalloc(&dy, (size_t)S * O * sizeof(float));
+    cudaMemcpy(dw, w, wn, cudaMemcpyHostToDevice);
+    cudaMemcpy(dxq, xq, (size_t)S * I, cudaMemcpyHostToDevice);
+    cudaMemcpy(dxd, xd, (size_t)S * nb * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemset(dy, 0xFF, (size_t)S * O * sizeof(float));
+    int launched = picolm_q8_0_gemv_mc_launch(0, dy, dxq, dxd, dw, S, I, O, row_bytes, O);
+    cudaMemcpy(ya, dy, (size_t)S * O * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemset(dy, 0xFF, (size_t)S * O * sizeof(float));
+    for (int c = 0; c < S; c++)
+        picolm_q8_0_gemv<<<dim3((unsigned)O), 32 * GEMV_WARPS>>>(dy + (size_t)c * O, dxq + (size_t)c * I,
+                                                                 dxd + (size_t)c * nb, dw, I, O, row_bytes, O);
+    cudaMemcpy(yb, dy, (size_t)S * O * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaError_t err = cudaDeviceSynchronize();
+    int diff = 0;
+    for (size_t k = 0; k < (size_t)S * O; k++) diff += memcmp(&ya[k], &yb[k], 4) != 0;
+    int fail = err != cudaSuccess || !launched || diff;
+    printf("gemv_mc S=%-3d I=%-6d O=%-5d  differing=%d/%d  %s\n", S, I, O, diff, S * O,
+           err != cudaSuccess ? cudaGetErrorString(err) : fail ? "FAIL" : "ok");
+    cudaFree(dw); cudaFree(dxq); cudaFree(dxd); cudaFree(dy);
+    free(w); free(xq); free(xd); free(ya); free(yb);
+    return fail;
+}
+
 int main(void) {
     static const int shapes[][3] = {   /* S, I, O */
         {1, 32, 1}, {5, 96, 7}, {33, 4096, 13}, {64, 4096, 256}, {37, 5120, 129},
@@ -112,6 +156,8 @@ int main(void) {
     int fail = 0;
     for (size_t i = 0; i < sizeof shapes / sizeof shapes[0]; i++)
         fail |= run(shapes[i][0], shapes[i][1], shapes[i][2]);
+    for (int S = 2; S <= PICOLM_Q8_GEMV_MC_MAX; S++)
+        fail |= run_mc(S, S & 1 ? 5120 : 4096 + 160, S < 9 ? 257 : 1031);
     printf(fail ? "FAILED\n" : g_hmma ? "all bit-identical, hmma within 1e-6\n" : "all bit-identical\n");
     return fail;
 }
