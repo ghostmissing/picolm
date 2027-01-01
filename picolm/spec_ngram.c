@@ -69,6 +69,11 @@ static int ng_draft(spec_drafter_t *d, const int *hist, int n_hist, int *out, in
     return 0;
 }
 
+static void ng_forget(spec_drafter_t *d) {
+    ngram_ctx_t *g = (ngram_ctx_t *)d->ctx;
+    if (g->n_indexed > 0) ng_reset(g);
+}
+
 static void ng_destroy(spec_drafter_t *d) {
     if (!d) return;
     ngram_ctx_t *g = (ngram_ctx_t *)d->ctx;
@@ -92,6 +97,7 @@ spec_drafter_t *spec_drafter_ngram_create(int n_min, int n_max) {
     d->name = "ngram";
     d->draft = ng_draft;
     d->destroy = ng_destroy;
+    d->reset = ng_forget;
     d->ctx = g;
     for (int n = n_min; n <= n_max; n++) {
         g->table[n] = (int *)calloc(NG_SLOTS, sizeof(int));

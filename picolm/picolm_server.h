@@ -41,6 +41,7 @@ typedef struct {
     int spec_draft;                /* --spec-draft: max drafted tokens per batch */
     int spec_ng_min, spec_ng_max;  /* --spec-ngram MIN[:MAX] */
     float spec_p_min;              /* --spec-p-min */
+    int spec_seq_verify;           /* --spec-verify-seq (debug) */
 } server_config_t;
 
 /* Start the HTTP server. Blocks until interrupted.

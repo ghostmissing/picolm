@@ -5636,6 +5636,7 @@ int server_main(server_config_t *sc) {
         }
         if (srv.spec) {
             spec_set_gpu(srv.spec, gpu);
+            spec_set_seq_verify(srv.spec, sc->spec_seq_verify);
             fprintf(stderr, "[server] spec: %s drafter, up to %d drafted tokens, for greedy requests without a grammar\n",
                     sc->spec_mode, sc->spec_draft);
         } else {

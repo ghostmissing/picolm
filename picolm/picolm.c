@@ -2285,6 +2285,7 @@ int main(int argc, char **argv) {
         sc.spec_ng_min = spec_ng_min;
         sc.spec_ng_max = spec_ng_max;
         sc.spec_p_min = spec_p_min;
+        sc.spec_seq_verify = spec_seq_verify;
         #ifdef PICOLM_SERVER
         return server_main(&sc);
 #else

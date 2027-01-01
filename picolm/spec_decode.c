@@ -194,6 +194,7 @@ static int hist_push(spec_engine_t *e, int tok) {
 }
 
 void spec_set_history(spec_engine_t *e, const int *tokens, int n) {
+    if (e->drafter->reset) e->drafter->reset(e->drafter);
     e->n_hist = 0;
     e->n_draft = 0;
     e->cur = 0;
