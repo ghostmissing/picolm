@@ -20,6 +20,7 @@
 #include "cJSON.h"
 #include "qwen_tokenize.h"
 #include "http_body.h"
+#include "spec_decode.h"
 #ifdef PICOLM_VIZ
 #include "viz.h"
 #endif
@@ -512,7 +513,7 @@ static float *server_dump_logits(model_t *model, float *logits, int pos) {
     return logits;
 }
 
-static float *server_model_forward(model_t *model, int token, int pos) {
+static int server_gpu_path(void) {
     static int gpu_path = -1;
     if (gpu_path < 0) {
         const char *gp = getenv("PICOLM_GPU_PATH");
@@ -523,11 +524,18 @@ static float *server_model_forward(model_t *model, int token, int pos) {
             gpu_path = PICOLM_SERVER_DEFAULT_GPU_PATH;
         }
     }
+    return gpu_path;
+}
+
+static float *server_model_forward(model_t *model, int token, int pos) {
+    const int gpu_path = server_gpu_path();
 #ifdef PICOLM_GPU
     if (gpu_path == 1 && model->gpu.kv_active) {
         float *logits = model_forward_gpu(model, token, pos);
         if (logits) return server_dump_logits(model, logits, pos);
     }
+#else
+    (void)gpu_path;
 #endif
     return server_dump_logits(model, model_forward(model, token, pos), pos);
 }
@@ -703,10 +711,23 @@ static struct _server_state {
     char *grammar_str;                    /* grammar file contents, owned by us */
     char *grammar_root;                   /* root rule name, owned by us */
 
+    /* Speculative decoding (--spec), created once at startup. Used by
+     * greedy requests without a grammar; the others decode as before. */
+    spec_engine_t *spec;
+
 #ifdef PICOLM_VIZ
     int viz_initialized;                  /* 1 if viz_init succeeded */
 #endif
 } srv;
+
+/* --spec on a recurrent model: after a partly rejected batch the state is
+ * ahead of the committed tokens. Bring it back before the state is saved or
+ * reused. A no-op when nothing is pending (attention-only models, and
+ * everywhere outside a speculative generation loop). */
+static void server_spec_sync(void) {
+    if (srv.spec && spec_sync_state(srv.spec))
+        fprintf(stderr, "[server] WARNING: spec: could not roll the recurrent state back to the generated text\n");
+}
 
 /* Parse HTTP request line: "METHOD /path HTTP/1.1" */
 /* Ensure recv_buf has at least 'need' bytes allocated. Returns 0 on success. */
@@ -1000,6 +1021,7 @@ static void checkpoint_save(int n_tokens) {
     if (!cp->data) { free(cp); return; }
 
     /* Save SSM state */
+    server_spec_sync();
     size_t written = model_recurrent_state_save(&srv.model, cp->data, srv.checkpoint_snapshot_size);
     if (written == 0) {
         free(cp->data);
@@ -1083,6 +1105,7 @@ static void checkpoint_rolling_update(int n_tokens) {
     if (now - srv.rolling_checkpoint_last_ms < (double)srv.checkpoint_rolling_interval) return;
 
     double t_create_start = get_time_ms();
+    server_spec_sync();
     size_t written = model_recurrent_state_save(&srv.model, srv.rolling_checkpoint_data, srv.checkpoint_snapshot_size);
     if (written == 0) return;
 
@@ -1785,6 +1808,11 @@ static int server_init(const char *model_path, int num_threads, int do_prefault,
 }
 
 static void server_free(void) {
+    if (srv.spec) {
+        spec_print_stats(srv.spec, stderr);
+        spec_free(srv.spec);
+        srv.spec = NULL;
+    }
     checkpoint_clear();
     free(srv.rolling_checkpoint_data);
     srv.rolling_checkpoint_data = NULL;
@@ -3648,6 +3676,24 @@ static void server_gbnf_free(server_gbnf_t *sg) {
     memset(sg, 0, sizeof(*sg));
 }
 
+/* --spec: decode this request speculatively? Greedy requests without a
+ * grammar on a supported model; everything else keeps plain decoding.
+ * Seeds the drafter's history with the prompt. */
+static int server_spec_begin(const sampling_params_t *sp, const server_gbnf_t *sg,
+                             const int *ptokens, int n_prompt) {
+    if (!srv.spec || sg->active) return 0;
+    if (!spec_supported(&srv.model, sp->temperature, NULL, 0)) return 0;
+    spec_set_history(srv.spec, ptokens, n_prompt);
+    return 1;
+}
+
+/* One generation step: server_model_forward(), or spec_advance() for a
+ * speculative request. max_pos bounds the drafted rows (exclusive). */
+static float *server_gen_forward(model_t *model, int use_spec, int token, int pos, int max_pos) {
+    if (!use_spec) return server_model_forward(model, token, pos);
+    return server_dump_logits(model, spec_advance(srv.spec, token, pos, max_pos), pos);
+}
+
 /* ---- DRY request fields (llama.cpp names) ---- */
 
 /* llama.cpp's default sequence breakers. */
@@ -4096,6 +4142,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
         }
         /* else: logits already computed by prefill for last prompt token */
 
+        int use_spec = server_spec_begin(&sparams, &sg, ptokens, n_prompt);
         int token = ptokens[n_prompt - 1];
         for (int pos = n_prompt; pos < n_prompt + max_tokens && logits; pos++) {
             if (!client_alive(sock)) break;
@@ -4184,9 +4231,10 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
 
             if (stopped || tokenizer_is_eog(tokenizer, next) || server_gbnf_done(&sg)) break;
             token = next;
-            logits = server_model_forward(model, token, pos);
+            logits = server_gen_forward(model, use_spec, token, pos, n_prompt + max_tokens);
             gen_written++;                      /* see KV_WRITTEN above */
         }
+        server_spec_sync();
 
         /* Rolling checkpoint stays VALID across the request boundary.
          *
@@ -4368,6 +4416,7 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
                 logits_ns = server_model_forward(model, token, n_prompt);
             }
 
+            int use_spec = server_spec_begin(&sparams, &sg, ptokens, n_prompt);
             int token = ptokens[n_prompt - 1];
             for (int pos = n_prompt; pos < n_prompt + max_tokens && logits_ns; pos++) {
                 if (!client_alive(sock)) {
@@ -4414,9 +4463,10 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
                 if (gen_count >= max_tokens) { finish_reason = "length"; break; }
                 token = next;
                 gen_count_ns++;
-                logits_ns = server_model_forward(model, token, pos);
+                logits_ns = server_gen_forward(model, use_spec, token, pos, n_prompt + max_tokens);
                 gen_written_cs++;               /* see KV_WRITTEN */
             }
+            server_spec_sync();
             /* Rolling checkpoint deliberately NOT cleared here; see the note
              * at the first generation loop in handle_completion(). */
             total_generation_tokens += gen_count;
@@ -4915,6 +4965,7 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
          * break WITHOUT forwarding the sampled token, so the KV cache ends one
          * row earlier than gen_count claims. */
         int gen_written = 0;
+        int use_spec = server_spec_begin(&sparams, &sg_llama, ptokens, n_prompt);
         token = ptokens[n_prompt - 1];
         for (int pos = n_prompt; pos < n_prompt + n_predict && logits; pos++) {
             if (!client_alive(sock)) {
@@ -4998,9 +5049,10 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
                 break;
             }
             token = next;
-            logits = server_model_forward(model, token, pos);
+            logits = server_gen_forward(model, use_spec, token, pos, n_prompt + n_predict);
             gen_written++;                      /* see KV_WRITTEN */
         }
+        server_spec_sync();
 
         /* Rolling checkpoint deliberately NOT cleared here; see the note
          * at the first generation loop in handle_completion(). */
@@ -5146,6 +5198,7 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
             logits_ns2 = server_model_forward(model, token, n_prompt);
         }
 
+        int use_spec = server_spec_begin(&sparams, &sg_llama, ptokens, n_prompt);
         token = ptokens[n_prompt - 1];
         for (int pos = n_prompt; pos < n_prompt + n_predict && logits_ns2; pos++) {
             if (!client_alive(sock)) {
@@ -5198,11 +5251,12 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
             if (server_gbnf_done(&sg_llama)) { stop_type = "stop"; break; }
             if (gen_count >= n_predict) { stop_type = "limit"; break; }
             token = next;
-            logits_ns2 = server_model_forward(model, token, pos);
+            logits_ns2 = server_gen_forward(model, use_spec, token, pos, n_prompt + n_predict);
             gen_written_cn++;                   /* see KV_WRITTEN */
             if (getenv("PICOLM_LOGITS_DUMP"))
                 dump_top_logits("LOGITS", logits_ns2, model->config.vocab_size, pos, 5);
         }
+        server_spec_sync();
 
         /* Rolling checkpoint deliberately NOT cleared here; see the note
          * at the first generation loop in handle_completion(). */
@@ -5555,6 +5609,39 @@ int server_main(server_config_t *sc) {
                     sc->viz_port, sc->viz_width, sc->viz_height,
                     sc->grammar_file, sc->grammar_root) != 0) {
         return -1;
+    }
+
+    /* --spec: one drafter for the whole server (a --spec draft worker stays
+     * alive across requests). Before the listening socket exists, so the
+     * worker process does not inherit it. Falls back to plain decoding. */
+    if (sc->spec_mode) {
+        model_t *m = &srv.model;
+        char why[160] = "out of memory";
+        int ok = spec_supported(m, 0.0f, why, sizeof(why));
+        int gpu = 0;
+#ifdef PICOLM_GPU
+        gpu = m->gpu.kv_active && server_gpu_path() == 1;
+        if (ok && m->gpu.kv_active && !gpu) {
+            snprintf(why, sizeof(why), "needs the full-GPU decode path (PICOLM_GPU_PATH=1)");
+            ok = 0;
+        }
+#endif
+        if (ok) {
+            spec_drafter_t *d = !strcmp(sc->spec_mode, "draft")
+                ? spec_drafter_model_create(sc->spec_model_path, m->config.max_seq_len, sc->num_threads,
+                                            m->config.vocab_size, sc->spec_p_min, why, sizeof(why))
+                : spec_drafter_ngram_create(sc->spec_ng_min, sc->spec_ng_max);
+            if (d) srv.spec = spec_create(m, d, sc->spec_draft);
+            if (d && !srv.spec) snprintf(why, sizeof(why), "out of memory");
+        }
+        if (srv.spec) {
+            spec_set_gpu(srv.spec, gpu);
+            spec_set_seq_verify(srv.spec, sc->spec_seq_verify);
+            fprintf(stderr, "[server] spec: %s drafter, up to %d drafted tokens, for greedy requests without a grammar\n",
+                    sc->spec_mode, sc->spec_draft);
+        } else {
+            fprintf(stderr, "[server] spec: disabled, %s\n", why);
+        }
     }
 
     /* Install benchmark callback if --benchmark-live was specified */

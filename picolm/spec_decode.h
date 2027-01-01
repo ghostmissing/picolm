@@ -42,6 +42,10 @@ typedef struct spec_drafter {
     int  (*draft)(struct spec_drafter *d, const int *hist, int n_hist,
                   int *out, int max_draft);
     void (*destroy)(struct spec_drafter *d);
+    /* Optional: forget everything derived from earlier histories. Called
+     * by spec_set_history(), whose history may replace the old one while
+     * keeping its first tokens and growing longer (a server's next request). */
+    void (*reset)(struct spec_drafter *d);
     void *ctx;
 } spec_drafter_t;
 

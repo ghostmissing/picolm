@@ -327,7 +327,7 @@ tokenizer.o: tokenizer.c tokenizer.h
 sampler.o: sampler.c sampler.h
 grammar.o: grammar.c grammar.h
 gbnf.o:   gbnf.c   gbnf.h
-server.o: server.c model.h backend_gpu.h tensor.h tokenizer.h sampler.h gbnf.h cJSON.h qwen_tokenize.h http_body.h picolm_server.h viz.h
+server.o: server.c model.h backend_gpu.h tensor.h tokenizer.h sampler.h gbnf.h cJSON.h qwen_tokenize.h http_body.h picolm_server.h viz.h spec_decode.h
 
 # --- Static build for single-binary deployment ---
 # Uses SSE2 (not -march=native) so the binary runs on any x86-64, not just the build machine.

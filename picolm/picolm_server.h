@@ -36,6 +36,12 @@ typedef struct {
     const char *grammar_file;      /* --grammar <file> for the server */
     const char *grammar_root;      /* --grammar-root <rule> for the server */
     int ngl;                       /* -ngl: GPU layer count (0=unset) */
+    const char *spec_mode;         /* --spec ngram|draft (NULL: off) */
+    const char *spec_model_path;   /* --spec-model: draft GGUF for --spec draft */
+    int spec_draft;                /* --spec-draft: max drafted tokens per batch */
+    int spec_ng_min, spec_ng_max;  /* --spec-ngram MIN[:MAX] */
+    float spec_p_min;              /* --spec-p-min */
+    int spec_seq_verify;           /* --spec-verify-seq (debug) */
 } server_config_t;
 
 /* Start the HTTP server. Blocks until interrupted.

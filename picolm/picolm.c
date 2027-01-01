@@ -432,6 +432,7 @@ static void usage(const char *prog) {
     fprintf(stderr, "                 CPU or full-GPU path, attention and SSM-hybrid models. Output matches plain\n");
     fprintf(stderr, "                 decoding except at rare near-ties (batched rounding); the GPU\n");
     fprintf(stderr, "                 speedup applies to Q8_0, Q4_K, Q5_K and Q6_K weights\n");
+    fprintf(stderr, "                 With --server: used for greedy requests without a grammar\n");
     fprintf(stderr, "  --spec-draft <N>  Max drafted tokens per batch (default: 7)\n");
     fprintf(stderr, "  --spec-ngram <MIN[:MAX]>  N-gram sizes the drafter matches, 1..8 (default: 2:5)\n");
     fprintf(stderr, "  --spec draft   Speculative decoding with a small draft model (--spec-model)\n");
@@ -2217,6 +2218,11 @@ int main(int argc, char **argv) {
      * --cache is used (SSM checkpoints are appended to the cache file). */
     if (!server_mode && !cache_file) checkpoint_max = 0;
 
+    if (spec_mode && !strcmp(spec_mode, "draft") && !spec_model_path) {
+        fprintf(stderr, "ERROR: --spec draft needs --spec-model <draft.gguf>\n");
+        return 1;
+    }
+
     /* Server mode: start HTTP server (no prompt needed) */
     if (server_mode) {
         /* Daemonize if requested (Unix-only) */
@@ -2273,6 +2279,13 @@ int main(int argc, char **argv) {
         sc.grammar_file = grammar_file;
         sc.grammar_root = grammar_root;
         sc.ngl = cli_ngl;
+        sc.spec_mode = spec_mode;
+        sc.spec_model_path = spec_model_path;
+        sc.spec_draft = spec_draft;
+        sc.spec_ng_min = spec_ng_min;
+        sc.spec_ng_max = spec_ng_max;
+        sc.spec_p_min = spec_p_min;
+        sc.spec_seq_verify = spec_seq_verify;
         #ifdef PICOLM_SERVER
         return server_main(&sc);
 #else
@@ -2281,10 +2294,6 @@ int main(int argc, char **argv) {
 #endif
     }
 
-    if (spec_mode && !strcmp(spec_mode, "draft") && !spec_model_path) {
-        fprintf(stderr, "ERROR: --spec draft needs --spec-model <draft.gguf>\n");
-        return 1;
-    }
     if (!prompt && !raw_tokens_spec && !spec_worker_fds) {
         fprintf(stderr, "No prompt provided. Use -p, --tokens, or pipe via stdin.\n");
         usage(argv[0]);
