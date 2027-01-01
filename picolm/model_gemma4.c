@@ -1020,6 +1020,13 @@ void gemma4_gpu_free(model_t *m) {
 
 int gemma4_gpu_init(model_t *m) {
     gemma4_t *g = m->gemma4;
+    for (int l = 0; l < g->n_layer; l++) {
+        if (!g4gpu_attn_shape_ok(g->n_head, g->L[l].nkv, g->L[l].hd)) {
+            fprintf(stderr, "gemma4: no GPU attention kernel for head dim %d with %d/%d heads (layer %d), "
+                            "running on the CPU\n", g->L[l].hd, g->n_head, g->L[l].nkv, l);
+            return -1;
+        }
+    }
     if (picolm_gpu_device_count() <= 0) {
         const char *dev_env = getenv("PICOLM_GPU_DEVICE");
         int device = dev_env ? atoi(dev_env) : 0;

@@ -72,6 +72,8 @@ int g4gpu_attn_gemm(float *out, const void *qh, const void *kc, const void *vc, 
                     int HD, int slots, int n_swa, void *scratch, size_t scratch_bytes, int device);
 int g4gpu_attn_decode(float *out, const float *q, const void *kc, const void *vc, int pos,
                       int H, int nkv, int HD, int slots, int n_swa, float *scratch, size_t scratch_floats, int device);
+/* 1 if the GPU prefill and decode attention kernels exist for this head dim and GQA ratio */
+int g4gpu_attn_shape_ok(int H, int nkv, int HD);
 int g4gpu_router(float *logits, const float *xr, const float *Wr, int S, int D, int E, int device);
 int g4gpu_topk(int *ids, float *wts, const float *logits, const float *escale, int S, int E, int K, int device);
 int g4gpu_moe_decode(float *y, const float *x, const void *Wgu, size_t gu_row_bytes, const void *Wd, size_t d_row_bytes,

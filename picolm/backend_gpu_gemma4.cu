@@ -1025,6 +1025,16 @@ int g4gpu_attn_gemm(float *out, const void *qh, const void *kc, const void *vc, 
     return gpu_ok(gpuGetLastError(), "g4 attn gemm");
 }
 
+/* The attention kernels are instantiated only for these shapes: g4gpu_attn_prefill
+ * for HD 256/512, g4gpu_attn_decode for HD 256/512 x G 1/2/4/8. Checked once at
+ * GPU setup, before the KV cache moves to the device. */
+int g4gpu_attn_shape_ok(int H, int nkv, int HD) {
+    if (HD != 256 && HD != 512) return 0;
+    if (nkv <= 0 || H % nkv) return 0;
+    const int G = H / nkv;
+    return G == 1 || G == 2 || G == 4 || G == 8;
+}
+
 /* scratch for the decode partials: [H][nsplit] m, l and [H][nsplit][HD] acc */
 int g4gpu_attn_decode(float *out, const float *q, const void *kc, const void *vc, int pos,
                       int H, int nkv, int HD, int slots, int n_swa, float *scratch, size_t scratch_floats,
