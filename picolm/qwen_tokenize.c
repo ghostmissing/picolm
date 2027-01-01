@@ -1083,15 +1083,22 @@ int qwen_tokenize_init(qwen_enc_t *enc, const model_t *m) {
      * the tail (e.g. DeepSeek V3 has 818, so <｜User｜>/<｜Assistant｜> at
      * id 128803/128804 were never matched and got BPE'd to garbage). */
     if (m->tok_token_type_data) {
-        const int32_t *ty = (const int32_t *)m->tok_token_type_data;
+        /* GGUF aligns only tensor data, so this KV array is often not
+         * 4-byte aligned in the mmap: read each element with memcpy. */
+        const char *ty = (const char *)m->tok_token_type_data;
         uint64_t n = m->tok_n_token_type;
         if ((int)n > enc->vocab_size) n = (uint64_t)enc->vocab_size;
         int nspec = 0;
-        for (int id = 0; id < (int)n; id++)
-            if (ty[id] == 3 || ty[id] == 4) nspec++;
+        for (int id = 0; id < (int)n; id++) {
+            int32_t t;
+            memcpy(&t, ty + 4 * (size_t)id, 4);
+            if (t == 3 || t == 4) nspec++;
+        }
         enc->spec = (int *)malloc(sizeof(int) * (size_t)(nspec + 2));
         for (int id = 0; id < (int)n && enc->n_spec < nspec; id++) {
-            if (ty[id] == 3 || ty[id] == 4) enc->spec[enc->n_spec++] = id;
+            int32_t t;
+            memcpy(&t, ty + 4 * (size_t)id, 4);
+            if (t == 3 || t == 4) enc->spec[enc->n_spec++] = id;
         }
     }
     /* For GPT-2 models, explicitly add BOS/EOS as special tokens */
