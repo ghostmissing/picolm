@@ -428,11 +428,11 @@ static void usage(const char *prog) {
     fprintf(stderr, "  --grammar <f>  GBNF grammar file; output is constrained to it\n");
     fprintf(stderr, "  --grammar-root <rule>  Start rule for --grammar (default: root)\n");
     fprintf(stderr, "  --spec ngram   Speculative decoding with an n-gram lookup drafter: drafted\n");
-    fprintf(stderr, "                 tokens are verified in one batched forward. Greedy (-t 0),\n");
+    fprintf(stderr, "                 tokens are verified in one batched forward. Greedy or sampled,\n");
     fprintf(stderr, "                 CPU or full-GPU path, attention and SSM-hybrid models. Output matches plain\n");
-    fprintf(stderr, "                 decoding except at rare near-ties (batched rounding); the GPU\n");
-    fprintf(stderr, "                 speedup applies to Q8_0, Q4_K, Q5_K and Q6_K weights\n");
-    fprintf(stderr, "                 With --server: used for greedy requests without a grammar\n");
+    fprintf(stderr, "                 decoding with the same seed except at rare near-ties (batched\n");
+    fprintf(stderr, "                 rounding); the GPU speedup applies to Q8_0, Q4_K, Q5_K and Q6_K weights\n");
+    fprintf(stderr, "                 With --server: used for requests without a grammar\n");
     fprintf(stderr, "  --spec-draft <N>  Max drafted tokens per batch (default: 7)\n");
     fprintf(stderr, "  --spec-ngram <MIN[:MAX]>  N-gram sizes the drafter matches, 1..8 (default: 2:5)\n");
     fprintf(stderr, "  --spec draft   Speculative decoding with a small draft model (--spec-model)\n");
