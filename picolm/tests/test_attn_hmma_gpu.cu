@@ -3,7 +3,8 @@
  * fp16 rounding (max abs diff < 1e-2 on outputs of magnitude ~1; observed
  * ~3e-4), over GQA, sliding window, start_pos > 0, ragged tails and
  * F16/Q8_0/Q4_0 KV caches. The GQA kernel (picolm_gpu_attention_prefill_gqa_launch,
- * F16/Q8_0, contexts of 256+) is checked the same way where it applies.
+ * head_dim 128 and 256, F16/Q8_0, contexts of 256+) is checked the same way
+ * where it applies.
  *
  *   make test-attn-hmma-gpu && ./test_attn_hmma_gpu */
 #include "backend_gpu_kernels.cuh"
@@ -77,11 +78,11 @@ static int run(int start_pos, int n_tokens, int n_heads, int n_kv, int n_swa, in
     int fail = err != cudaSuccess || !(max_abs < 1e-2);
     /* The GQA kernel (one block per KV head), where it applies. */
     char gq[96] = "";
-    if (D == 128 && kvt <= 1) {
+    if (kvt <= 1) {
         cudaMemset(dy, 0xFF, qn * 4);
         cudaEventRecord(a);
         int used = picolm_gpu_attention_prefill_gqa_launch(0, 0, dy, dq, dk, dv, 0, start_pos, n_tokens, n_heads, n_kv,
-            max_seq, pos_stride, head_stride, head_stride, n_swa, kvt);
+            D, max_seq, pos_stride, head_stride, head_stride, n_swa, kvt);
         cudaEventRecord(b); cudaEventSynchronize(b);
         if (used) {
             float ms2; cudaEventElapsedTime(&ms2, a, b);
@@ -131,6 +132,17 @@ for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 64, 4, 2, 0, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 1585, 16, 2, 0, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(2048, 27, 16, 2, 0, kvt);
     for (int kvt = 0; kvt < 3; kvt++) f |= run(500, 129, 8, 8, 100, kvt);
+    /* head_dim 256 GQA kernel shapes: G = 1/2/4/8, sliding window (Gemma 4),
+     * ragged tails, long prompts and short batches at depth */
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 4000, 16, 2, 0, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(300, 333, 16, 16, 0, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(300, 333, 16, 4, 50, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 1000, 16, 8, 0, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(4000, 700, 32, 16, 1024, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(0, 2100, 16, 8, 512, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(6000, 3, 16, 2, 0, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(6000, 33, 16, 2, 0, kvt);
+    for (int kvt = 0; kvt < 3; kvt++) f |= run(200, 61, 16, 2, 0, kvt);
     printf(f ? "FAILED\n" : "all ok\n");
     return f;
 }
