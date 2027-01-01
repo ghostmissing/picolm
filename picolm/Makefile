@@ -501,6 +501,34 @@ test-quantize-tool:
 tests/test_quantize_tool: tests/test_quantize_tool.c $(PQ_DEPS) $(PQ_OBJS) $(GPU_OBJS)
 	$(CC) $(CFLAGS) -DPQ_NO_MAIN -o $@ tests/test_quantize_tool.c $(PQ_SRCS) $(PQ_OBJS) $(GPU_OBJS) $(PQ_LINK)
 
+# Experimental standalone mmproj vision encoder (experimental/vision_*, not
+# linked into picolm). CPU F32 build by default; VISION_CUDA=1 adds the CUDA
+# FP16 encoder (uses NVCC / CUDA_ARCH / CUDAFLAGS from the CUDA section below).
+#   make picolm-vision [VISION_CUDA=1]        CLI: picolm-vision -m mmproj.gguf -i img.ppm
+#   make test-vision-encoder [VISION_CUDA=1]  synthetic-model unit tests (+ GPU vs CPU)
+# Both binaries are always rebuilt, so switching VISION_CUDA needs no clean.
+VISION_SRCS = experimental/vision_gguf.c experimental/vision_cpu.c
+VISION_CFLAGS = -std=c11 -O2 -g -Wall -Wextra -Werror -fopenmp
+VISION_CUDA ?= 0
+VISION_LIBS = -lm
+ifeq ($(VISION_CUDA),1)
+VISION_CU_OBJ = experimental/vision_gpu.o
+VISION_CFLAGS += -DPICOLM_VISION_CUDA=1
+VISION_LIBS += -L$(CUDA_LIB) -lcudart -lstdc++
+endif
+.PHONY: picolm-vision test-vision-encoder tests/test_vision_encoder $(VISION_CU_OBJ)
+picolm-vision: $(VISION_CU_OBJ)
+	$(CC) $(VISION_CFLAGS) -o $@ experimental/picolm_vision_cli.c $(VISION_SRCS) $(VISION_CU_OBJ) $(VISION_LIBS)
+
+test-vision-encoder: tests/test_vision_encoder
+	./tests/test_vision_encoder
+
+tests/test_vision_encoder: $(VISION_CU_OBJ)
+	$(CC) $(VISION_CFLAGS) -o $@ tests/test_vision_encoder.c $(VISION_SRCS) $(VISION_CU_OBJ) $(VISION_LIBS)
+
+experimental/vision_gpu.o:
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -c -o $@ experimental/vision_gpu.cu
+
 .PHONY: asan
 asan:
 	$(MAKE) $(TARGET) CFLAGS="-fsanitize=address -g -O2 $(NATIVE_MARCH) $(call simd_defines_for,$(NATIVE_MARCH)) -std=c11 -D_GNU_SOURCE -Wall -Wextra -Wpedantic -fopenmp -Itools/q4probe -DPICOLM_SERVER" LDFLAGS="-lm -lpthread -fopenmp -fsanitize=address"
