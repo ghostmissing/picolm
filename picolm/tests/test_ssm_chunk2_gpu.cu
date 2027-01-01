@@ -118,6 +118,9 @@ int main(void) {
     cudaDeviceProp prop; cudaGetDeviceProperties(&prop, 0);
     printf("device: %s (sm_%d%d, %d SMs), max opt-in smem/block %zu B\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount, prop.sharedMemPerBlockOptin);
     int f = 0;
+    f |= run(1,    -0.4f, "one token", 0);
+    f |= run(5,    -0.4f, "short batch (5)", 0);
+    f |= run(49,   -0.4f, "short batch (49)", 0);
     f |= run(64,   -0.4f, "one chunk", 0);
     f |= run(150,  -0.4f, "partial tail", 0);
     f |= run(512,  -0.4f, "ubatch of 512", 1);

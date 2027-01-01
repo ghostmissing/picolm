@@ -3116,7 +3116,14 @@ int picolm_gpu_ssm_chunked_recurrence_dev(const float *conv_dev, const float *al
     SSMCR_RET(0);
 #else
     if(d_state!=head_v_dim) SSMCR_RET(0);
-    if(cs<=0) cs=64; if(cs>n_tokens) cs=n_tokens;
+    if(cs<=0) cs=64;
+    /* The chunk2 check uses the chunk size as requested, before it is clamped to
+     * n_tokens below: chunk2 pads a partial chunk itself. Clamping first sent every
+     * call shorter than 64 tokens to the old pipeline, which sums in a different
+     * order, so a prompt prefilled in ubatches whose last one is under 64 tokens
+     * rounded differently from the same prompt in one ubatch. */
+    const int cs_req = cs;
+    if(cs>n_tokens) cs=n_tokens;
     int nc=(n_tokens+cs-1)/cs; if(nc<1) nc=1;
     int d=d_state, qk_dim=d_state*n_k_heads;
     gpu_device_ctx_t *ctx = find_ctx(device);
@@ -3128,7 +3135,7 @@ int picolm_gpu_ssm_chunked_recurrence_dev(const float *conv_dev, const float *al
     {
         static int ssm_chunk2 = -1;
         if (ssm_chunk2 < 0) { const char *e = getenv("PICOLM_SSM_CHUNK2"); ssm_chunk2 = (!e || atoi(e)) ? 1 : 0; }
-        if (ssm_chunk2 && cs == SSM2_CS &&
+        if (ssm_chunk2 && cs_req == SSM2_CS &&
             ssm2_chunked_dev(ctx, conv_dev, alpha_dev, beta_dev, state_dev, xb2_dev, n_tokens, xb2_stride,
                              d_state, n_k_heads, n_v_heads, head_v_dim, repeat, device)) {
             picolm_gpu_prof_end(_ssmps);
