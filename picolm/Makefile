@@ -851,6 +851,18 @@ test-cuda-graph-decode: test_cuda_graph_decode
 test_cuda_graph_decode: tests/test_cuda_graph_decode.cu experimental/cuda_graph_decode.cu experimental/cuda_graph_decode.h
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -o $@ tests/test_cuda_graph_decode.cu experimental/cuda_graph_decode.cu -I.
 
+# GPU check (experimental/, not linked into picolm): fused rmsnorm / residual add
+# + rmsnorm / SwiGLU (+ fp16 cast) and Q/K norm + RoPE + KV store, bit for bit
+# against the separate engine kernels and against a double CPU reference.
+# `./test_volta_fused_ops small` is the compute-sanitizer set, `bench` the timings.
+.PHONY: test-volta-fused-ops
+test-volta-fused-ops: test_volta_fused_ops
+	./test_volta_fused_ops
+
+test_volta_fused_ops: tests/test_volta_fused_ops.cu experimental/volta_fused_ops.cu experimental/volta_fused_ops.h backend_gpu_kernels-cuda.o
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o $@ tests/test_volta_fused_ops.cu experimental/volta_fused_ops.cu \
+	    backend_gpu_kernels-cuda.o -I.
+
 # GPU check: small-batch Q4_K/Q5_K/Q6_K GEMV equals the decode GEMV row by row.
 test-kq-gemv-mc-gpu: tests/test_kq_gemv_mc_gpu.cu backend_gpu_kernels-cuda.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_kq_gemv_mc_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
