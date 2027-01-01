@@ -291,12 +291,14 @@ static int q8mm_launch(q8mm_kind_t kind, gpu_device_ctx_t *ctx,
         gpu_dispatch_print("matmul_hmma");
         dim3 grid((unsigned)((O + 63) / 64), (unsigned)((S + 127) / 128));
         /* A short chunk (one 128-token tile) leaves O/64 blocks, too few
-         * for the card: split I across ~320 blocks, >= 16 Q8_0 blocks each.
-         * Cydonia-24B, 27 tokens: the matmuls ran at ~110 GB/s. */
+         * for the card: split I across ~640 blocks, >= 16 Q8_0 blocks each.
+         * Cydonia-24B, 27 tokens: the matmuls ran at ~110 GB/s. 640 rather
+         * than 320 (8 vs 4 blocks per SM on 80 SMs): 24B Q8_0 prompt in
+         * 32 / 64-token batches 193 -> 221 / 319 -> 364 tok/s. */
         int splits = 1;
         const unsigned nb = grid.x * grid.y;
-        if (nb < 320) {
-            splits = (int)((320 + nb - 1) / nb);
+        if (nb < 640) {
+            splits = (int)((640 + nb - 1) / nb);
             if (splits > I / 32 / 16) splits = I / 32 / 16;
             if (splits < 1) splits = 1;
         }
