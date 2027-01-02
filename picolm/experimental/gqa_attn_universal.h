@@ -5,7 +5,9 @@
  * and 512, F16 or Q8_0 KV cache, causal or full attention, sliding window,
  * logit softcapping and an arbitrary logit scale.
  *
- * Experimental: not called by the engine yet. Build and check it with
+ * The engine uses the Q8_0 decode kernel (n_tokens * G <= 16, Q8_0 K and V) for
+ * Volta decode attention (attn_decode_use_q8uni, backend_gpu_host_misc.cu); the
+ * rest is not called by the engine yet. Build and check it with
  * `make test-gqa-universal` on a CUDA box.
  *
  * Layouts (same as the engine's KV cache):

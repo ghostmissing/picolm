@@ -876,6 +876,24 @@ static int attn_decode_use_tile16(int head_dim, int kv_mul, int kv_type, int kv_
 
 #include "backend_gpu_kvstream.cuh"
 
+#if !defined(__HIPCC__)
+#include "experimental/gqa_attn_universal.h"
+#include <string.h>
+extern "C" float picolm_gpu_attn_scale_host(void);
+/* Volta Q8_0 decode kernel (experimental/gqa_attn_universal.cu, gqa_uni_q8dec_kernel): raw Q8_0 K/V blocks in
+ * shared memory, dequantised straight into the tensor-core operands. Q8_0 K and V only. */
+static int attn_decode_use_q8uni(const gpu_device_ctx_t *ctx, int head_dim, int kv_mul, int kv_type, int kv_type_v, int total_kv) {
+    if (!ctx->has_hmma || kv_type != 1 || kv_type_v != 1 || kv_mul < 1 || kv_mul > 16) return 0;
+    if (head_dim != 64 && head_dim != 128 && head_dim != 256) return 0;
+    /* V100 head to head (tests/bench_attn_decode_tile.cu, kernel + merge/combine, against the better of the warp
+     * launcher and the 16-key tile): 1.4-3.9x faster from 2K keys on at every G 1-16 and head_dim 64/128/256, and
+     * from 1K keys at head_dim 128 and at head_dim 256 with G < 8. Below that the warp launcher wins (at 128-512
+     * keys the Q8_0 kernel runs at 0.54-0.83x of it). */
+    if (head_dim == 64 || (head_dim == 256 && kv_mul >= 8)) return total_kv > 2048;
+    return total_kv >= 1024;
+}
+#endif
+
 static int
 attn_decode_dispatch(float *xb_dev, const float *q_dev,
                       int layer_ordinal, int pos,
@@ -928,6 +946,31 @@ attn_decode_dispatch(float *xb_dev, const float *q_dev,
         if (no_gpu_attn < 0) no_gpu_attn = getenv("PICOLM_ATTN_DECODE_CPU") ? 1 : 0;
         if (no_gpu_attn) return 0;
     }
+#if !defined(__HIPCC__)
+    if (attn_decode_use_q8uni(ctx, head_dim, kv_mul, kv_type, kv_type_v, total_kv)) {
+        gqa_uni_params up;
+        memset(&up, 0, sizeof up);
+        up.q = q_dev; up.out = xb_dev;
+        up.k = (const uint8_t *)g_kv_k_dev[device] + (size_t)layer_ordinal * max_seq_len * kv_pos_stride_bytes;
+        up.v = (const uint8_t *)g_kv_v_dev[device] + (size_t)layer_ordinal * max_seq_len * kv_pos_stride_v_bytes;
+        up.k_pos_stride = kv_pos_stride_bytes; up.v_pos_stride = kv_pos_stride_v_bytes;
+        up.k_head_stride = kv_head_stride_bytes; up.v_head_stride = kv_head_stride_v_bytes;
+        up.start_pos = pos; up.n_tokens = 1;
+        up.n_heads = n_heads; up.n_kv_heads = n_kv_heads; up.head_dim = head_dim;
+        up.kv_type = 1; up.causal = 1; up.n_swa = n_swa;
+        up.scale = picolm_gpu_attn_scale_host();
+        const size_t ws = gqa_uni_workspace_bytes(&up);
+        if (ws && !reserve(&ctx->attn_partial, &ctx->attn_partial_cap, ws)) return 0;
+        up.workspace = ws ? ctx->attn_partial : NULL; up.workspace_bytes = ws;
+        gpu_dispatch_print("attn_decode_q8uni");
+        int _ps_u = picolm_gpu_prof_slot("attn_decode_q8uni");
+        picolm_gpu_prof_begin(device);
+        const int rc = gqa_uni_launch(&up, ctx->stream);
+        picolm_gpu_prof_end(_ps_u);
+        if (rc == GQA_UNI_OK) return gpu_ok(gpuGetLastError(), "attn decode q8uni");
+        /* unsupported shape or workspace: nothing was launched, use the kernels below */
+    }
+#endif
     int warp_kernel = attn_decode_warp_ok(head_dim, kv_mul, kv_type, kv_type_v);
     const int tile_kernel = attn_decode_use_tile16(head_dim, kv_mul, kv_type, kv_type_v, total_kv);
     if (tile_kernel) warp_kernel = 0;

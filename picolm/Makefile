@@ -167,7 +167,7 @@ GPU_OBJS =
 
 # GPU host .cu sources (split into modular files)
 GPU_SRCS = backend_gpu_kernels.cu backend_gpu_host_core.cu backend_gpu_host_ssm.cu backend_gpu_host_misc.cu
-GPU_CUH  = backend_kv_watermark.h backend_gpu_ssm_chunk2.cuh backend_gpu_common.cuh backend_gpu_dequant.cuh backend_gpu_kernels.cuh backend_gpu_attn_fa3.cuh backend_gpu_gemm_f16.cuh backend_gpu_mma.cuh
+GPU_CUH  = experimental/gqa_attn_universal.h backend_kv_watermark.h backend_gpu_ssm_chunk2.cuh backend_gpu_common.cuh backend_gpu_dequant.cuh backend_gpu_kernels.cuh backend_gpu_attn_fa3.cuh backend_gpu_gemm_f16.cuh backend_gpu_mma.cuh
 
 PREFIX  ?= /usr/local
 MODEL_DIR ?= /opt/picolm/models
@@ -699,7 +699,7 @@ endif
 
 # CUDA: compile each GPU host .cu independently
 # Gemma 4 kernels use WMMA (CUDA only; HIP builds run Gemma 4 on the CPU)
-CUDA_ONLY_SRCS = backend_gpu_gemma4.cu
+CUDA_ONLY_SRCS = backend_gpu_gemma4.cu experimental/gqa_attn_universal.cu
 CUDA_OBJS := $(GPU_SRCS:%.cu=%-cuda.o) $(CUDA_ONLY_SRCS:%.cu=%-cuda.o)
 
 # TODO(ci): none of the three GPU checks below runs in CI. GitHub's hosted
@@ -864,7 +864,7 @@ test-moe-topk-nan-gpu: tests/test_moe_topk_nan_gpu.cu backend_gpu_kernels-cuda.o
 # GPU check: warp-per-key decode attention agrees with the split kernel.
 test-attn-decode-gpu: tests/test_attn_decode_gpu.cu backend_gpu_kernels-cuda.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o test_attn_decode_gpu $^ -I. $(CUDA_CUBLAS_LIBS)
-bench-attn-decode-tile: tests/bench_attn_decode_tile.cu backend_gpu_kernels-cuda.o
+bench-attn-decode-tile: tests/bench_attn_decode_tile.cu experimental/gqa_attn_universal.cu backend_gpu_kernels-cuda.o
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 -o bench_attn_decode_tile $^ -I. $(CUDA_CUBLAS_LIBS)
 
 # GPU check: Volta tensor-core IQ6_K GEMM against a CPU reference.
