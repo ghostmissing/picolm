@@ -6133,10 +6133,33 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                     picolm_gpu_bias_add_rows(pipe_v, (const float *)gw->attn_v_bias_dev[l], 1, n_kv_heads * head_dim, 0, gpu_dev);
             }
 
+            /* E-G in one launch when the shape allows it: QK-norm, RoPE and
+             * the K/V cache store (picolm_gpu_qk_rope_kv_store, same bits as
+             * the separate calls below). Not with -khad/-vhad (K and V are
+             * rotated between RoPE and the store) or a missing RoPE table
+             * (the separate path below refuses that). */
+            int qkv_fused = 0;
+            if (!s->kv_hadamard_k && !s->kv_hadamard_v &&
+                (!gw->attn_qk_norm_q_dev[l] || gw->attn_qk_norm_k_dev[l])) {
+                const int is_swa = c->n_swa_layer[l] > 0;
+                const int roped = !c->is_muse_glimmer || is_swa;
+                const int rh = is_swa ? (c->rope_dim_swa > 0 ? c->rope_dim_swa : rope_dim) / 2 : rope_half;
+                const float *ct = (const float *)(is_swa ? gw->rope_cos_swa_dev : gw->rope_cos_dev);
+                const float *st = (const float *)(is_swa ? gw->rope_sin_swa_dev : gw->rope_sin_dev);
+                if (!roped || (ct && st && c->rope_type >= 0))
+                    qkv_fused = picolm_gpu_qk_rope_kv_store(pipe_q, pipe_k, pipe_v,
+                        (const float *)gw->attn_qk_norm_q_dev[l], (const float *)gw->attn_qk_norm_k_dev[l],
+                        c->rms_norm_eps, 1, n_heads, n_kv_heads, head_dim,
+                        ct, st, rh, roped ? c->rope_type : -1,
+                        this_attn_ordinal, pos, seq_len, gpu_dev);
+            }
+
             /* E. QK-norm (Qwen3): per-head RMSNorm on Q and K.
              * pipe_q is [n_heads][head_dim], weight is [head_dim].
              * pipe_k is [n_kv_heads][head_dim], same weight layout. */
-            if (gw->attn_qk_norm_q_dev[l] && gw->attn_qk_norm_k_dev[l] &&
+            if (qkv_fused) {
+                /* done above */
+            } else if (gw->attn_qk_norm_q_dev[l] && gw->attn_qk_norm_k_dev[l] &&
                 picolm_gpu_rmsnorm_qk_dev(pipe_q, (const float *)gw->attn_qk_norm_q_dev[l], n_heads,
                                           pipe_k, (const float *)gw->attn_qk_norm_k_dev[l], n_kv_heads,
                                           head_dim, c->rms_norm_eps, gpu_dev)) {
@@ -6170,7 +6193,7 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                 int is_swa = c->n_swa_layer[l] > 0;
                 /* Muse-Glimmer applies RoPE on SWA (local) layers only;
                  * global layers (n_swa_layer[l] == 0) are NoPE. */
-                if (!c->is_muse_glimmer || is_swa) {
+                if (!qkv_fused && (!c->is_muse_glimmer || is_swa)) {
                     int rope_half_i = is_swa
                         ? (c->rope_dim_swa > 0 ? c->rope_dim_swa : rope_dim) / 2
                         : rope_half;
@@ -6241,10 +6264,12 @@ float *model_forward_gpu(model_t *m, int token, int pos) {
                                          s->kv_hadamard_size, gpu_dev))
                     return model_forward(m, token, pos);
             }
-            picolm_gpu_kv_store_dev(1, this_attn_ordinal, pos, pipe_k,
-                                     n_kv_heads, head_dim, seq_len, gpu_dev);
-            picolm_gpu_kv_store_dev(0, this_attn_ordinal, pos, pipe_v,
-                                     n_kv_heads, head_dim, seq_len, gpu_dev);
+            if (!qkv_fused) {
+                picolm_gpu_kv_store_dev(1, this_attn_ordinal, pos, pipe_k,
+                                         n_kv_heads, head_dim, seq_len, gpu_dev);
+                picolm_gpu_kv_store_dev(0, this_attn_ordinal, pos, pipe_v,
+                                         n_kv_heads, head_dim, seq_len, gpu_dev);
+            }
             this_attn_ordinal++;
 
             /* H. Attention decode: pipe_attn_out = attn(pipe_q)
@@ -7223,8 +7248,29 @@ after_qkv:
             if (gw->attn_v_bias_dev[l])
                 picolm_gpu_bias_add_rows(bv, (const float *)gw->attn_v_bias_dev[l], n_ubatch, n_kv_heads * head_dim, n_kv_heads * head_dim, gpu_dev);
         }
+        /* QK-norm, RoPE and the K/V cache store in one launch when the shape
+         * allows it (picolm_gpu_qk_rope_kv_store, same bits as the separate
+         * calls below). Not for GPT-2 fused QKV (Q lives in bffn_norm), with
+         * -khad/-vhad (rotation between RoPE and the store), or without a
+         * RoPE table (the separate path falls back to CPU prefill then). */
+        int qkv_fused = 0;
+        if (!c->is_gpt2 && !(gl->attn_qkv && !gl->attn_q) &&
+            !s->kv_hadamard_k && !s->kv_hadamard_v &&
+            (!gw->attn_qk_norm_q_dev[l] || gw->attn_qk_norm_k_dev[l])) {
+            const int is_swa = c->n_swa_layer[l] > 0;
+            const int roped = !c->is_muse_glimmer || is_swa;
+            const int rh = is_swa ? (c->rope_dim_swa > 0 ? c->rope_dim_swa : rope_dim) / 2 : rope_half;
+            const float *ct = (const float *)(is_swa ? gw->rope_cos_swa_dev : gw->rope_cos_dev);
+            const float *st = (const float *)(is_swa ? gw->rope_sin_swa_dev : gw->rope_sin_dev);
+            if (!roped || (ct && st && c->rope_type >= 0))
+                qkv_fused = picolm_gpu_qk_rope_kv_store(bq, bk, bv,
+                    (const float *)gw->attn_qk_norm_q_dev[l], (const float *)gw->attn_qk_norm_k_dev[l],
+                    c->rms_norm_eps, n_ubatch, n_heads, n_kv_heads, head_dim,
+                    ct, st, rh, roped ? c->rope_type : -1,
+                    attn_ord, start_pos, seq_len, gpu_dev);
+        }
         /* QK-norm */
-        if (gw->attn_qk_norm_q_dev[l]) {
+        if (!qkv_fused && gw->attn_qk_norm_q_dev[l]) {
             int q_stride = q_dim;
             int kv_stride = kv_dim;
             for (int h = 0; h < n_heads; h++) {
@@ -7250,7 +7296,7 @@ after_qkv:
             int is_swa = c->n_swa_layer[l] > 0;
             /* Muse-Glimmer applies RoPE on SWA (local) layers only;
              * global layers (n_swa_layer[l] == 0) are NoPE. */
-            if (!c->is_muse_glimmer || is_swa) {
+            if (!qkv_fused && (!c->is_muse_glimmer || is_swa)) {
                 int rope_half_i = is_swa
                     ? (c->rope_dim_swa > 0 ? c->rope_dim_swa : rope_dim) / 2
                     : rope_half;
@@ -7315,10 +7361,13 @@ after_qkv:
         }
 
         /* bk/bv are contiguous kv_dim rows from matmul (y_stride_kv = kv_dim),
-         * NOT strided at xb_stride. Use non-strided variant on all platforms. */        picolm_gpu_kv_store_dev_batched(1, attn_ord, start_pos, n_ubatch,
-                                         bk, n_kv_heads, head_dim, seq_len, gpu_dev);
-        picolm_gpu_kv_store_dev_batched(0, attn_ord, start_pos, n_ubatch,
-                                         bv, n_kv_heads, head_dim, seq_len, gpu_dev);
+         * NOT strided at xb_stride. Use non-strided variant on all platforms. */
+        if (!qkv_fused) {
+            picolm_gpu_kv_store_dev_batched(1, attn_ord, start_pos, n_ubatch,
+                                             bk, n_kv_heads, head_dim, seq_len, gpu_dev);
+            picolm_gpu_kv_store_dev_batched(0, attn_ord, start_pos, n_ubatch,
+                                             bv, n_kv_heads, head_dim, seq_len, gpu_dev);
+        }
 
         /* Diagnostic: dump Q/K/V for last token, head 0, layer 0 */
         if (l == 0 && getenv("PICOLM_DBG")) {

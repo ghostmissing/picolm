@@ -695,6 +695,158 @@ picolm_gpu_kv_store_dev_batched_strided(int is_k, int layer_ordinal, int start_p
     return 1;
 }
 
+/* ---- Attention input: QK-norm + RoPE + K/V cache store in one launch ----
+ *
+ * Replaces, for one attention layer and S positions, the chain
+ *   picolm_gpu_rmsnorm_qk_dev / picolm_gpu_rmsnorm_batched (per-head Q/K norm)
+ *   picolm_gpu_rope_apply_qk / picolm_gpu_rope_apply_batched (Q and K)
+ *   picolm_gpu_kv_store_dev(_batched) (K, then V)
+ * and writes the same bits: the same per-element expressions as those kernels
+ * (the rmsnorm launches head_dim <= 256 threads, so each thread's partial sum
+ * is a single x*x and the shared-memory tree is the one they use), F16 cache
+ * rows through picolm_gpu_fp32_to_fp16, Q8_0 blocks as
+ * picolm_gpu_kv_quant_store_kernel does for kv_type 1.
+ *
+ * One block per (head, position), head_dim threads, one value per thread. Q
+ * heads are blocks 0 .. n_heads - 1, K heads the next n_kv_heads; a K block
+ * also stores the matching V head. Q (and K) are rotated in place.
+ * Ported from experimental/volta_fused_ops.cu (vfo_qkv_kernel). */
+struct qkv_store_args {
+    float *q, *k;
+    const float *v;
+    const float *wq, *wk;             /* both NULL: no QK-norm */
+    const float *cos_tbl, *sin_tbl;   /* [pos][half_dim]; rope_type < 0: unused */
+    uint8_t *k_rows, *v_rows;         /* this layer's row for position 0 */
+    size_t k_row_bytes, v_row_bytes;
+    float eps;
+    int n_heads, n_kv_heads, head_dim, half_dim, rope_type, start_pos;
+    int k_type, v_type;               /* 0 F16, 1 Q8_0 */
+};
+
+__device__ __forceinline__ void
+qkv_cache_store(uint8_t *row, int type, int e, float x) {
+    if (type == 0) {
+        ((uint16_t *)row)[e] = picolm_gpu_fp32_to_fp16(x);
+        return;
+    }
+    /* Q8_0: head_dim is a multiple of 32, so a warp is exactly one block */
+    const int lane = e & 31;
+    float amax = fabsf(x);
+    for (int off = 16; off > 0; off >>= 1) {
+        float o = gpuShflXorSync(0xFFFFFFFFu, amax, off);
+        if (o > amax) amax = o;
+    }
+    uint8_t *b = row + (size_t)(e >> 5) * 34;
+    float d = amax / 127.0f;
+    float id = (amax != 0.0f) ? 127.0f / amax : 0.0f;
+    int qv = (int)nearbyintf(x * id);
+    if (qv > 127) qv = 127;
+    if (qv < -128) qv = -128;
+    if (lane == 0) gpu_store_fp16_bytes(b, gpu_fp32_to_fp16(d));
+    b[2 + lane] = (uint8_t)(int8_t)qv;
+}
+
+__global__ void __launch_bounds__(256)
+picolm_gpu_qk_rope_kv_store_kernel(qkv_store_args a) {
+    __shared__ float buf[256];
+    const int t = (int)gpuThreadIdx_x, hd = a.head_dim, s = (int)gpuBlockIdx_y;
+    const int isk = (int)gpuBlockIdx_x >= a.n_heads;
+    const int h = isk ? (int)gpuBlockIdx_x - a.n_heads : (int)gpuBlockIdx_x;
+    float *row = isk ? a.k + ((size_t)s * a.n_kv_heads + h) * hd
+                     : a.q + ((size_t)s * a.n_heads + h) * hd;
+    float x = row[t];
+    const float *w = isk ? a.wk : a.wq;
+    if (w) {
+        buf[t] = x * x;
+        gpuSyncthreads();
+        for (int st = hd / 2; st > 0; st >>= 1) {
+            if (t < st) buf[t] += buf[t + st];
+            gpuSyncthreads();
+        }
+        float rms = sqrtf(buf[0] / hd + a.eps);
+        float inv_rms = 1.0f / rms;
+        x = x * inv_rms * w[t];
+        gpuSyncthreads();                              /* buf is reused below */
+    }
+    const int pos = a.start_pos + s;
+    float y = x;
+    if (a.rope_type >= 0) {
+        buf[t] = x;
+        gpuSyncthreads();
+        const float *ct = a.cos_tbl + (size_t)pos * a.half_dim;
+        const float *st = a.sin_tbl + (size_t)pos * a.half_dim;
+        const int half = a.half_dim;
+        if (a.rope_type) {                             /* NEOX: (d, d + half) */
+            if (t < half) {
+                float x1 = buf[t], x2 = buf[t + half];
+                y = x1 * ct[t] - x2 * st[t];
+            } else if (t < 2 * half) {
+                const int i = t - half;
+                float x1 = buf[i], x2 = buf[t];
+                y = x1 * st[i] + x2 * ct[i];
+            }
+        } else {                                       /* pairwise: (2i, 2i + 1) */
+            const int i = t >> 1, d0 = t & ~1;
+            if (d0 + 1 < hd && i < half) {
+                float x0 = buf[d0], x1v = buf[d0 + 1], c = ct[i], sn = st[i];
+                y = (t & 1) ? x0 * sn + x1v * c : x0 * c - x1v * sn;
+            }
+        }
+    }
+    row[t] = y;
+    if (!isk) return;
+    const int e = h * hd + t;
+    qkv_cache_store(a.k_rows + (size_t)pos * a.k_row_bytes, a.k_type, e, y);
+    const float vv = a.v[(size_t)s * a.n_kv_heads * hd + e];
+    qkv_cache_store(a.v_rows + (size_t)pos * a.v_row_bytes, a.v_type, e, vv);
+}
+
+extern "C" int
+picolm_gpu_qk_rope_kv_store(float *q, float *k, const float *v,
+                            const float *wq_dev, const float *wk_dev, float eps,
+                            int n_positions, int n_heads, int n_kv_heads, int head_dim,
+                            const float *cos_tbl, const float *sin_tbl, int half_dim, int rope_type,
+                            int layer_ordinal, int start_pos, int max_seq_len, int device) {
+#if defined(__HIP__)
+    /* Untested with 64-wide waves; the separate kernels cover HIP. */
+    (void)q;(void)k;(void)v;(void)wq_dev;(void)wk_dev;(void)eps;(void)n_positions;(void)n_heads;
+    (void)n_kv_heads;(void)head_dim;(void)cos_tbl;(void)sin_tbl;(void)half_dim;(void)rope_type;
+    (void)layer_ordinal;(void)start_pos;(void)max_seq_len;(void)device;
+    return 0;
+#else
+    gpu_device_ctx_t *ctx = find_ctx(device);
+    if (!ctx || !select_ctx(ctx)) return 0;
+    if (!g_kv_k_dev[device] || !g_kv_v_dev[device]) return 0;
+    if (kvs_active(device)) return 0;                 /* streamed cache: kvs_store owns the rows */
+    if (!q || !k || !v || n_positions < 1 || n_heads < 1 || n_kv_heads < 1) return 0;
+    if (head_dim < 32 || head_dim > 256 || (head_dim & (head_dim - 1))) return 0;
+    if ((!wq_dev) != (!wk_dev)) return 0;
+    if (wq_dev && ((uintptr_t)wq_dev < 1024ull * 1024 * 1024 || (uintptr_t)wk_dev < 1024ull * 1024 * 1024))
+        return 0;                                     /* device weights only */
+    if (rope_type > 1) rope_type = 1;                 /* the separate kernels treat any nonzero as NEOX */
+    if (rope_type >= 0 && (!cos_tbl || !sin_tbl || half_dim < 1 || 2 * half_dim > head_dim)) return 0;
+    const int set = g_kv_types_set[device];
+    const int kt = set ? g_kv_type_k[device] : 0, vt = set ? g_kv_type_v[device] : 0;
+    if ((kt != 0 && kt != 1) || (vt != 0 && vt != 1)) return 0;
+    const int kv_dim = n_kv_heads * head_dim;
+    qkv_store_args a;
+    a.k_row_bytes = kt ? (size_t)(kv_dim / 32) * 34 : (size_t)kv_dim * sizeof(uint16_t);
+    a.v_row_bytes = vt ? (size_t)(kv_dim / 32) * 34 : (size_t)kv_dim * sizeof(uint16_t);
+    a.k_rows = (uint8_t *)g_kv_k_dev[device] + (size_t)layer_ordinal * max_seq_len * a.k_row_bytes;
+    a.v_rows = (uint8_t *)g_kv_v_dev[device] + (size_t)layer_ordinal * max_seq_len * a.v_row_bytes;
+    a.q = q; a.k = k; a.v = v; a.wq = wq_dev; a.wk = wk_dev;
+    a.cos_tbl = cos_tbl; a.sin_tbl = sin_tbl; a.eps = eps;
+    a.n_heads = n_heads; a.n_kv_heads = n_kv_heads; a.head_dim = head_dim;
+    a.half_dim = half_dim; a.rope_type = rope_type; a.start_pos = start_pos;
+    a.k_type = kt; a.v_type = vt;
+    gpu_dispatch_print("qk_rope_kv_store");
+    kv_note_write(device, start_pos);
+    picolm_gpu_qk_rope_kv_store_kernel<<<dim3((unsigned)(n_heads + n_kv_heads), (unsigned)n_positions),
+                                        (unsigned)head_dim, 0, ctx->stream>>>(a);
+    return gpu_ok(gpuGetLastError(), "qk rope kv store");
+#endif
+}
+
 extern "C" int
 picolm_gpu_kv_debug_dump(int is_k, int layer_ordinal, int pos,
                           uint16_t *dst, int n_elements, int n_kv_heads,
