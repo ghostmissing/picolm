@@ -10,6 +10,9 @@
 #include "spec_decode.h"
 #include "model_internal.h"
 #include "tools/q4probe/qprobe.h"
+#ifdef PICOLM_VISION
+#include "vision_input.h"
+#endif
 #ifdef PICOLM_VIZ
 #include "viz.h"
 #endif
@@ -398,6 +401,11 @@ static void usage(const char *prog) {
     fprintf(stderr, "  -p <prompt>    Input prompt (or pipe via stdin)\n");
     fprintf(stderr, "  -pf <prompt>   Like -p, but wraps prompt in model-appropriate chat template\n");
     fprintf(stderr, "  --prompt-file <path>  Read the prompt from a file (for prompts too long for argv)\n");
+    fprintf(stderr, "  --mmproj <f>   Vision projector GGUF (qwen3vl_merger; Qwen4 models)\n");
+    fprintf(stderr, "  --image <f>    Image for the prompt (PPM, PGM, PNG or JPEG; repeatable, needs\n"
+                    "                 --mmproj). Each <__media__> in the prompt marks where an image\n"
+                    "                 goes; without markers the images go before the prompt text.\n"
+                    "                 Also in --server: OpenAI image_url parts (data: URLs, base64)\n");
     fprintf(stderr, "  --ppl <N>      Perplexity of the --prompt-file text in chunks of N tokens,\n"
                     "                 scored like llama-perplexity (second half of each chunk), then exit\n");
     fprintf(stderr, "  --ppl-chunks <K>  Score at most K chunks\n");
@@ -1714,6 +1722,9 @@ int main(int argc, char **argv) {
     int    spec_ng_min = 2, spec_ng_max = 5; /* --spec-ngram MIN[:MAX] */
     int    spec_seq_verify = 0;        /* --spec-verify-seq (debug) */
     const char *spec_model_path = NULL; /* --spec-model (draft GGUF for --spec draft) */
+    const char *mmproj_path = NULL;    /* --mmproj (vision projector) */
+    const char *image_paths[16];       /* --image (repeatable) */
+    int    n_image_paths = 0;
     float  spec_p_min = 0.75f;         /* --spec-p-min */
     const char *spec_worker_fds = NULL; /* --spec-draft-worker FD (internal: this process is a draft worker) */
     int    benchmark_mode = 0;
@@ -1887,6 +1898,15 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--spec-model") == 0 && i + 1 < argc) {
             spec_model_path = argv[++i];
+        } else if (strcmp(argv[i], "--mmproj") == 0 && i + 1 < argc) {
+            mmproj_path = argv[++i];
+        } else if (strcmp(argv[i], "--image") == 0 && i + 1 < argc) {
+            if (n_image_paths >= (int)(sizeof(image_paths) / sizeof(image_paths[0]))) {
+                fprintf(stderr, "ERROR: too many --image options (max %d)\n",
+                        (int)(sizeof(image_paths) / sizeof(image_paths[0])));
+                return 1;
+            }
+            image_paths[n_image_paths++] = argv[++i];
         } else if (strcmp(argv[i], "--spec-p-min") == 0 && i + 1 < argc) {
             spec_p_min = (float)atof(argv[++i]);
         } else if (strcmp(argv[i], "--spec-draft-worker") == 0 && i + 1 < argc) {
@@ -2041,6 +2061,20 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Unknown option: %s\n", argv[i]);
             return 1;
         }
+    }
+#ifndef PICOLM_VISION
+    if (mmproj_path || n_image_paths > 0) {
+        fprintf(stderr, "ERROR: --mmproj/--image: this build has no image support\n");
+        return 1;
+    }
+#endif
+    if (n_image_paths > 0 && !mmproj_path) {
+        fprintf(stderr, "ERROR: --image needs --mmproj <projector.gguf>\n");
+        return 1;
+    }
+    if (n_image_paths > 0 && (cache_file || raw_tokens_spec)) {
+        fprintf(stderr, "ERROR: --image cannot be combined with --cache or --tokens\n");
+        return 1;
     }
 
     /* Known-bad configuration notice: Q4_0 *V* cache.
@@ -2287,6 +2321,7 @@ int main(int argc, char **argv) {
         sc.spec_ng_max = spec_ng_max;
         sc.spec_p_min = spec_p_min;
         sc.spec_seq_verify = spec_seq_verify;
+        sc.mmproj_path = mmproj_path;
         #ifdef PICOLM_SERVER
         return server_main(&sc);
 #else
@@ -2764,6 +2799,28 @@ int main(int argc, char **argv) {
         }
     }
 
+#ifdef PICOLM_VISION
+    /* Images without <__media__> markers go before the prompt text. */
+    if (n_image_paths > 0 && prompt) {
+        const size_t pl = prompt_len >= 0 ? (size_t)prompt_len : strlen(prompt);
+        int nm = 0;
+        char *tmp = mm_expand_markers(prompt, pl, NULL, &nm);
+        free(tmp);
+        if (nm == 0) {
+            const size_t ml = strlen(MM_MARKER);
+            char *np = (char *)malloc(pl + (size_t)n_image_paths * ml + 1);
+            if (!np) { fprintf(stderr, "ERROR: out of memory\n"); return 1; }
+            for (int k = 0; k < n_image_paths; k++) memcpy(np + (size_t)k * ml, MM_MARKER, ml);
+            memcpy(np + (size_t)n_image_paths * ml, prompt, pl);
+            np[(size_t)n_image_paths * ml + pl] = '\0';
+            if (prompt_buf) free(prompt_buf);
+            prompt_buf = np;
+            prompt = prompt_buf;
+            if (prompt_len >= 0) prompt_len = (int)(pl + (size_t)n_image_paths * ml);
+        }
+    }
+#endif
+
     /* Apply chat template for -pf */
     if (prompt_flag_f) {
         char *templated = apply_chat_template(model_path, &model, prompt);
@@ -2777,6 +2834,21 @@ int main(int argc, char **argv) {
             fprintf(stderr, "WARN: failed to apply chat template, using raw prompt\n");
         }
     }
+
+#ifdef PICOLM_VISION
+    /* Each marker becomes <|vision_start|><|vision_end|>; mm_splice_images()
+     * puts the image tokens between the two after tokenization. */
+    if (n_image_paths > 0 && prompt) {
+        size_t el = 0;
+        const size_t pl = prompt_len >= 0 ? (size_t)prompt_len : strlen(prompt);
+        char *ex = mm_expand_markers(prompt, pl, &el, NULL);
+        if (!ex) { fprintf(stderr, "ERROR: out of memory\n"); return 1; }
+        if (prompt_buf) free(prompt_buf);
+        prompt_buf = ex;
+        prompt = prompt_buf;
+        prompt_len = (int)el;
+    }
+#endif
 
     /* Encode prompt */
     clock_t t_start_token = clock();
@@ -2823,6 +2895,48 @@ int main(int argc, char **argv) {
         n_prompt = tokenizer_encode(&tokenizer, prompt, prompt_tokens, max_prompt_tokens, model.tok_add_bos);
     }
     fprintf(stderr, "%0.1fms: tokenized %d tokens\n", (double)(clock() - t_start_token) / CLOCKS_PER_SEC * 1000.0, n_prompt);
+#ifdef PICOLM_VISION
+    if (n_image_paths > 0) {
+        char verr[512] = "";
+        int vs_id = -1, ve_id = -1, one[4], k_ok = use_qwen_tok && model.config.is_qwen4;
+        if (k_ok && qwen_tokenize_encode_n(&qwen_enc, MM_VISION_START, (int)strlen(MM_VISION_START), one, 4) == 1)
+            vs_id = one[0];
+        if (k_ok && qwen_tokenize_encode_n(&qwen_enc, MM_VISION_END, (int)strlen(MM_VISION_END), one, 4) == 1)
+            ve_id = one[0];
+        if (vs_id < 0 || ve_id < 0) {
+            fprintf(stderr, "ERROR: --image needs a Qwen4 (qwen4exp) model with vision tokens\n");
+            return 1;
+        }
+        mm_image_t imgs[16];
+        int n_imgs = 0, rc = -1;
+        picolm_vision_params vp = mm_default_params();
+        picolm_vision *vis = picolm_vision_load(mmproj_path, &vp, verr, sizeof(verr));
+        if (!vis) { fprintf(stderr, "ERROR: --mmproj %s: %s\n", mmproj_path, verr); return 1; }
+        fprintf(stderr, "[vision] %s: projector %s, width %d, %s\n", mmproj_path,
+                picolm_vision_projector(vis), picolm_vision_n_embd(vis),
+                picolm_vision_uses_gpu(vis) ? "GPU" : "CPU");
+        for (; n_imgs < n_image_paths; n_imgs++) {
+            imgs[n_imgs].rgb = picolm_vision_load_image(image_paths[n_imgs], &imgs[n_imgs].w,
+                                                        &imgs[n_imgs].h, verr, sizeof(verr));
+            if (!imgs[n_imgs].rgb) { fprintf(stderr, "ERROR: --image %s: %s\n", image_paths[n_imgs], verr); break; }
+        }
+        if (n_imgs == n_image_paths)
+            rc = mm_splice_images(&model, vis, &prompt_tokens, &n_prompt, &max_prompt_tokens,
+                                  vs_id, ve_id, imgs, n_imgs, NULL, 1, verr, sizeof(verr));
+        for (int k = 0; k < n_imgs; k++) free(imgs[k].rgb);
+        picolm_vision_free(vis);
+        if (rc < 0) {
+            if (n_imgs == n_image_paths) fprintf(stderr, "ERROR: image input: %s\n", verr);
+            return 1;
+        }
+        if (n_prompt >= model.config.max_seq_len) {
+            fprintf(stderr, "ERROR: prompt with images is %d tokens, context is %d (raise -c)\n",
+                    n_prompt, model.config.max_seq_len);
+            return 1;
+        }
+        fprintf(stderr, "[vision] %d image tokens spliced, prompt now %d tokens\n", rc, n_prompt);
+    }
+#endif
     if (ppl_ctx > 0) {
         /* BOS at each chunk start when the prompt path above prepended one */
         const int bos = (n_prompt > 0 && prompt_tokens[0] == (int)tokenizer.bos_id && model.tok_add_bos) ? (int)tokenizer.bos_id : -1;
