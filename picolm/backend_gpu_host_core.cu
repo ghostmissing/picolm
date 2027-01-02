@@ -4428,20 +4428,27 @@ picolm_gpu_moe_decode_iq_dev(int device, void *gate_t, void *up_t, void *down_t,
  * NULL the slot's old content first goes down there; when gate_h[k] is not
  * NULL the expert's weights then go up from (page-locked) host RAM into the
  * slot, all on ctx->stream in k order, so a later call can use the slot as it is.
- * Then gate/up GEMVs, SwiGLU, down and out += sum_k w_k * down_k.
- * IQ2_XS / IQ3_XXS / IQ2_S gate/up, IQ4_NL down (picolm_iqv). */
+ * Then gate/up GEMVs, SwiGLU, down and out = sum_k w_k * down_k + out_scale * out.
+ * IQ2_XS / IQ3_XXS / IQ2_S gate/up, IQ4_NL down (picolm_iqv), or Q4_K/Q5_K/
+ * Q6_K (gate and up one type, down any of them; Q8_K activations as
+ * picolm_gpu_moe_decode_dev, D and FF multiples of 256). */
 extern "C" int
 picolm_gpu_moe_slots_dev(int device, int n, void *const *slot_d, void *const *save_h, const void *const *gate_h,
                          const void *const *up_h, const void *const *down_h, int qt_g, int qt_u, int qt_d, size_t gstride, size_t dstride,
-                         const float *w_host, const float *x_dev, float *out_dev, int D, int FF) {
+                         const float *w_host, float out_scale, const float *x_dev, float *out_dev, int D, int FF) {
     if (n < 1 || n > 8 || D % 256 || FF % 32 || ((uintptr_t)x_dev & 15)) return 0;
     auto gu_ok = [](int q) { return q == 17 || q == 18 || q == 22; };
-    if (!gu_ok(qt_g) || !gu_ok(qt_u) || qt_d != GGUF_TYPE_IQ4_NL) return 0;
+    auto kq = [](int q) { return q == 12 ? 4 : q == 13 ? 5 : q == 14 ? 6 : 0; };
+    const int kquant = kq(qt_g) && qt_u == qt_g && kq(qt_d);
+    if (kquant ? FF % 256 != 0 : (!gu_ok(qt_g) || !gu_ok(qt_u) || qt_d != GGUF_TYPE_IQ4_NL)) return 0;
     gpu_device_ctx_t *ctx = find_ctx(device);
     if (!ctx || !select_ctx(ctx)) return 0;
     const int di = device < PICOLM_GPU_MAX_DEVICES ? device : 0;
-    /* floats gate, up [8][FF], down [8][D] | tables, w, one */
-    const size_t bytes = ((size_t)2 * 8 * FF + (size_t)8 * D) * 4 + 3 * 8 * sizeof(void *) + 16 * 4 + 64;
+    /* floats gate, up [8][FF], down [8][D] | tables, w, one | K-quants: Q8_K
+     * x [D] and h [8][FF] (xq, hq int8; xd, hd scales; bsums) */
+    const size_t nsx = (size_t)D / 256, nsh = (size_t)8 * FF / 256;
+    const size_t bytes = ((size_t)2 * 8 * FF + (size_t)8 * D) * 4 + 3 * 8 * sizeof(void *) + 16 * 4 + 64 +
+                         (size_t)D + (size_t)8 * FF + (nsx + nsh) * (4 + 32) + 64;
     static uint8_t *buf[PICOLM_GPU_MAX_DEVICES]; static size_t cap[PICOLM_GPU_MAX_DEVICES];
     static uint8_t *hb[PICOLM_GPU_MAX_DEVICES];   /* pinned host staging for the tables */
     if (cap[di] < bytes) {
@@ -4465,7 +4472,7 @@ picolm_gpu_moe_slots_dev(int device, int n, void *const *slot_d, void *const *sa
         htab[k] = slot; htab[n + k] = slot + gstride; htab[2 * n + k] = slot + 2 * gstride;
         hw[k] = w_host[k];
     }
-    hw[8] = 1.0f;
+    hw[8] = out_scale;
     if (!gpu_ok(gpuMemcpyAsync(tab, htab, 3 * 8 * sizeof(void *) + 9 * sizeof(float), gpuMemcpyHostToDevice, ctx->stream), "moe slots tables") ||
         !gpu_ok(gpuEventRecord(hev[di], ctx->stream), "moe slots event record"))
         return 0;
@@ -4480,6 +4487,23 @@ picolm_gpu_moe_slots_dev(int device, int n, void *const *slot_d, void *const *sa
             !gpu_ok(gpuMemcpyAsync(slot + gstride, up_h[k], gstride, gpuMemcpyHostToDevice, ctx->stream), "moe slots up") ||
             !gpu_ok(gpuMemcpyAsync(slot + 2 * gstride, down_h[k], dstride, gpuMemcpyHostToDevice, ctx->stream), "moe slots down"))
             return 0;
+    }
+    if (kquant) {
+        /* as picolm_gpu_moe_decode_dev: x to Q8_K, gate and up of the n slots in one
+         * launch (tab[0..n) gate -> dg, tab[n..2n) up -> dg + n*FF), SwiGLU with its
+         * Q8_K quantisation, down */
+        int8_t *xq = (int8_t *)(wd + 16), *hq = xq + D;
+        float *xd = (float *)(hq + (size_t)8 * FF), *hd = xd + nsx;
+        int16_t *xbs = (int16_t *)(hd + nsh), *hbs = xbs + nsx * 16;
+        float *du_ = dg + (size_t)n * FF;
+        picolm_quantize_q8_K<<<dim3((unsigned)nsx, 1), 256, 0, ctx->stream>>>(xd, xq, xbs, x_dev, D, 1, 0);
+        if (!picolm_kquant_gemv_moe_launch(kq(qt_g), ctx->stream, dg, xq, xd, tab, D, FF, (int)(gstride / FF), 2 * n, 1))
+            return 0;
+        picolm_silu_mul_quantize_q8_K<<<dim3((unsigned)(FF / 256), (unsigned)n), 256, 0, ctx->stream>>>(hd, hq, hbs, dg, du_, FF, n);
+        if (!picolm_kquant_gemv_moe_launch(kq(qt_d), ctx->stream, dn, hq, hd, tab + 2 * n, FF, D, (int)(dstride / D), n, 0))
+            return 0;
+        picolm_moe_combine_kernel<<<(unsigned)((D + 255) / 256), 256, 0, ctx->stream>>>(out_dev, dn, wd, one, n, D, 0);
+        return gpu_ok(gpuGetLastError(), "moe slots K-quant (dev)");
     }
     if (!picolm_iq_gemv_moe_launch(qt_g, ctx->stream, dg, x_dev, tab, D, FF, (int)(gstride / FF), n, 1) ||
         !picolm_iq_gemv_moe_launch(qt_u, ctx->stream, du, x_dev, tab + n, D, FF, (int)(gstride / FF), n, 1))
@@ -4516,7 +4540,7 @@ picolm_gpu_moe_part_dev(int device, int n, const void *const *gate_h, const void
     void *slot[8];
     for (int k = 0; k < n; k++) slot[k] = buf[di] + (size_t)k * wslot;
     return picolm_gpu_moe_slots_dev(device, n, slot, NULL, gate_h, up_h, down_h, qt_g, qt_u, qt_d, gstride, dstride,
-                                    w_host, x_dev, out_dev, D, FF);
+                                    w_host, 1.0f, x_dev, out_dev, D, FF);
 }
 
 /* Weighted reduce with the shared expert on the device: out row t = sum_i

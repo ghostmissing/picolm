@@ -859,10 +859,11 @@ int picolm_gpu_moe_part_dev(int device, int n, const void *const *gate_h, const 
                             const float *w_host, const float *x_dev, float *out_dev, int D, int FF);
 /* The same from per-expert VRAM slots (gate|up|down each): a non-NULL save_h[k]
  * first saves slot_d[k] to pinned host RAM, a non-NULL gate_h[k] then uploads
- * expert k from pinned host RAM into it (in k order, on the compute stream). */
+ * expert k from pinned host RAM into it (in k order, on the compute stream).
+ * out = sum_k w_k * expert_k + out_scale * out. IQ or K-quant experts. */
 int picolm_gpu_moe_slots_dev(int device, int n, void *const *slot_d, void *const *save_h, const void *const *gate_h,
                              const void *const *up_h, const void *const *down_h, int qt_g, int qt_u, int qt_d, size_t gstride, size_t dstride,
-                             const float *w_host, const float *x_dev, float *out_dev, int D, int FF);
+                             const float *w_host, float out_scale, const float *x_dev, float *out_dev, int D, int FF);
 
 /* Row bias on device: x[r*stride + i] += bias[i], r < n, i < dim (stride 0 = dim). */
 int picolm_gpu_bias_add_rows(float *x, const float *bias, int n, int dim, int stride, int device);
