@@ -11234,8 +11234,11 @@ picolm_gpu_attention_prefill_fa2_kernel(
  * 0.0f => kernels fall back to 1/sqrt(head_dim). Defined in this TU so the
  * device link at compile time resolves picolm_gpu_d_attn_scale for the
  * attention kernels above (see the note at the top of this file). */
+static float g_attn_scale_host = 0.0f;   /* host copy, for launchers that take the scale as an argument */
+extern "C" float picolm_gpu_attn_scale_host(void) { return g_attn_scale_host; }
 extern "C" void
 picolm_gpu_set_attn_scale(float scale) {
+    g_attn_scale_host = scale;
     gpuMemcpyToSymbol(picolm_gpu_d_attn_scale, &scale, sizeof(float), 0,
                       gpuMemcpyHostToDevice);
 }
