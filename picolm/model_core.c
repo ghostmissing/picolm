@@ -735,7 +735,8 @@ static int moe_cache_in_file(const model_t *m, const void *p, size_t n) {
 }
 #endif
 
-/* PICOLM_MOE_CACHE (glm4moe, IQ experts as the slot decode takes them): every
+/* PICOLM_MOE_CACHE (glm4moe with IQ experts, Qwen3.5/3.6 MoE with K-quant
+ * experts: the types picolm_gpu_moe_slots_dev takes): every
  * MoE layer gets the same number of VRAM expert slots, as many as fit after
  * reserve (at most cap when cap > 1), and page-locked host slots for its other
  * experts plus one free slot to swap through. Experts start in id order (the
@@ -747,16 +748,18 @@ static int moe_cache_setup(model_t *m, int device, size_t reserve, int cap) {
     gpu_weights_t *g = &m->gpu;
     const int NE = c->n_expert, K = c->n_expert_used, D = c->n_embd, FF = c->n_ff_exp;
     const int NL = c->n_layers - c->n_mtp_layers;
-    if (NE < 1 || NE > 32767 || K < 1 || K > 8 || D % 256 || FF % 32) return 0;
+    if (NE < 1 || NE > 32767 || K < 1 || K > 8 || D % 256 || FF % (c->is_glm4moe ? 32 : 256)) return 0;
     size_t per = 0; int nl = 0;
     for (int l = 0; l < NL; l++) {
         const layer_weights_t *lw = &m->weights.layers[l];
         const gpu_layer_weights_t *gl = &g->layers[l];
         if (!lw->ffn_gate_exps) continue;
-        const int tg = (int)lw->type_ffn_gate_exps;
+        const int tg = (int)lw->type_ffn_gate_exps, td = (int)lw->type_ffn_down_exps;
+        /* glm4moe: IQ2_XS / IQ3_XXS / IQ2_S gate and up, IQ4_NL down; others: Q4_K / Q5_K / Q6_K */
+        const int types_ok = c->is_glm4moe ? ((tg == 17 || tg == 18 || tg == 22) && td == GGUF_TYPE_IQ4_NL)
+                                           : (tg >= 12 && tg <= 14 && td >= 12 && td <= 14);
         if (!lw->ffn_up_exps || !lw->ffn_down_exps || !gl->moe_router || !gl->shexp_gate || gl->exp_gate ||
-            lw->type_ffn_up_exps != lw->type_ffn_gate_exps || !(tg == 17 || tg == 18 || tg == 22) ||
-            lw->type_ffn_down_exps != GGUF_TYPE_IQ4_NL) {
+            lw->type_ffn_up_exps != lw->type_ffn_gate_exps || !types_ok) {
             fprintf(stderr, "INFO: MoE cache: layer %d does not qualify (types %d/%d/%d), off\n", l, tg,
                     (int)lw->type_ffn_up_exps, (int)lw->type_ffn_down_exps);
             return 0;
@@ -3221,11 +3224,11 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                              * layers' experts on the GPU from VRAM. A 35B-A3B Q4_K_M
                              * fits a 32 GB card whole. PICOLM_MOE_VRAM=0 keeps them
                              * all in host RAM. */
-                            /* PICOLM_MOE_CACHE=1 (glm4moe): instead of whole layers, VRAM holds
-                             * the most used experts of every layer (moe_cache_setup); N > 1 caps
-                             * the VRAM slots per layer at N. */
+                            /* PICOLM_MOE_CACHE=1 (glm4moe, Qwen3.5/3.6 MoE): instead of whole
+                             * layers, VRAM holds the most used experts of every layer
+                             * (moe_cache_setup); N > 1 caps the VRAM slots per layer at N. */
                             int moe_cache_cap = 0;
-                            if (c->is_glm4moe) {
+                            if (c->is_glm4moe || (c->has_ssm && !c->is_qwen4)) {
                                 const char *e = getenv("PICOLM_MOE_CACHE");
                                 moe_cache_cap = e ? atoi(e) : 0;
                                 if (moe_cache_cap < 0) moe_cache_cap = 0;
@@ -3240,7 +3243,8 @@ int model_load(model_t *m, const char *path, int max_seq_len, kv_cache_type_t kv
                                  * rows (gate/up/down activations, fp16 copies); size the default
                                  * reserve for that so the streaming never runs out of VRAM
                                  * (~3 GB at ubatch 2048 for GLM-4.5-Air). */
-                                if (!r && c->is_glm4moe) {
+                                /* PICOLM_MOE_CACHE streams its layers' experts in prefill the same way */
+                                if (!r && (c->is_glm4moe || moe_cache_cap)) {
                                     size_t lmax = 0;
                                     for (int l = 0; l < c->n_layers - c->n_mtp_layers; l++) {
                                         const layer_weights_t *lw = &m->weights.layers[l];

@@ -2885,7 +2885,8 @@ static int moe_batch_gpu(model_t *m, const layer_weights_t *lw, const float *x, 
     /* PICOLM_MOE_CACHE layers count as resident: their mapped file pages are gone */
     const int vram_ = (gl->exp_gate && gl->exp_up && gl->exp_down) || m->gpu.moe_cache_dev[lw - m->weights.layers];
     const int min_eff = c->is_glm4moe && !min_set ? 4 : min_n;
-    if (!on || (n < min_eff && !(vram_ && c->is_glm4moe)) || K < 1 || K > NE || !lw->ffn_gate_exps || !lw->ffn_up_exps ||
+    const int cached_ = m->gpu.moe_cache_dev[lw - m->weights.layers] != NULL;   /* its file pages are dropped: keep short chunks off the host */
+    if (!on || (n < min_eff && !(vram_ && (c->is_glm4moe || cached_))) || K < 1 || K > NE || !lw->ffn_gate_exps || !lw->ffn_up_exps ||
         !lw->ffn_down_exps || !lw->ffn_gate_inp) return 0;
     /* x == NULL: router and shared expert on the GPU (decode's uploaded tensors);
      * only the router logits come down. */
@@ -3193,13 +3194,22 @@ static int gpu_moe_decode(model_t *m, const layer_weights_t *lw, const gpu_layer
     static int split = -1;
     if (split < 0) { const char *e = getenv("PICOLM_MOE_SPLIT"); split = e ? atoi(e) : 3; }
     const int L = (int)(lw - m->weights.layers);
-    if (c->is_glm4moe && L >= 0 && L < MAX_LAYERS && m->gpu.moe_cache_dev[L]) {
+    float gsh = 1.0f;        /* the shared expert's gate */
+    int sh_scaled = 0;       /* out_dev already holds gsh * shared */
+    if (lw->ffn_gate_inp_shexp && L >= 0 && L < MAX_LAYERS && m->gpu.moe_cache_dev[L]) {
+        matmul(&gsh, hx, lw->ffn_gate_inp_shexp, D, 1, lw->type_ffn_gate_inp_shexp);
+        gsh = 1.0f / (1.0f + expf(-gsh));
+    }
+    if (L >= 0 && L < MAX_LAYERS && m->gpu.moe_cache_dev[L]) {
         /* PICOLM_MOE_CACHE: the token's experts in this layer's VRAM slots run
          * there. A missed expert that now outscores the least used slot this
          * token does not use (decayed use counts) swaps with it, at most split
          * per token: the slot's expert goes down into the free host slot, the
          * missed one goes up into the VRAM slot and runs there, and its host
-         * slot becomes the free one. The other misses run on the host. */
+         * slot becomes the free one. The other misses run on the host.
+         * glm4moe (sigmoid router, IQ experts) and Qwen3.5/3.6 MoE (softmax
+         * router, K-quant experts, gated shared expert: the slot launch scales
+         * the shared expert in out_dev by its gate gsh). */
         gpu_weights_t *g = &m->gpu;
         int ids[16]; float wt[16];
         float *lg = he;
@@ -3251,7 +3261,7 @@ static int gpu_moe_decode(model_t *m, const layer_weights_t *lw, const gpu_layer
             sw_e[nsw] = e; sw_h[nsw] = h; sw_sp[nsw] = sp; taken[nsw++] = v;
         }
         if (ng && !picolm_gpu_moe_slots_dev(dev, ng, sd, sv, gh, uh, dh, (int)lw->type_ffn_gate_exps,
-                                            (int)lw->type_ffn_up_exps, (int)lw->type_ffn_down_exps, gs, ds, gw,
+                                            (int)lw->type_ffn_up_exps, (int)lw->type_ffn_down_exps, gs, ds, gw, gsh,
                                             in_dev, out_dev, D, c->n_ff_exp)) {
             /* some of the swaps' copies may already be queued: no way back */
             fprintf(stderr, "FATAL: MoE cache: GPU expert decode failed (layer %d)\n", L);
@@ -3271,6 +3281,7 @@ static int gpu_moe_decode(model_t *m, const layer_weights_t *lw, const gpu_layer
         g->moe_cache_hits += (unsigned long long)hits;
         g->moe_cache_misses += (unsigned long long)(K - hits);
         g->moe_cache_swaps += (unsigned long long)nsw;
+        sh_scaled = ng > 0;
     } else
     if (c->is_glm4moe && split > 0 && split < c->n_expert_used && L >= 0 && L < MAX_LAYERS && m->gpu.moe_pinned[L]) {
         int ids[16]; float wt[16];
@@ -3294,8 +3305,8 @@ static int gpu_moe_decode(model_t *m, const layer_weights_t *lw, const gpu_layer
             moe_forward_experts(m, &m->state, hx, he, lw, ids, wt, K);
     } else
     moe_forward_routed(m, &m->state, hx, hl, he, lw);
-    float g = 1.0f;
-    if (lw->ffn_gate_inp_shexp) {
+    float g = sh_scaled ? 1.0f : gsh;
+    if (lw->ffn_gate_inp_shexp && !(L >= 0 && L < MAX_LAYERS && m->gpu.moe_cache_dev[L])) {
         matmul(&g, hx, lw->ffn_gate_inp_shexp, D, 1, lw->type_ffn_gate_inp_shexp);
         g = 1.0f / (1.0f + expf(-g));
     }

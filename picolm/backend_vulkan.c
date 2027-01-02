@@ -4742,9 +4742,9 @@ int picolm_gpu_moe_part_dev(int device, int n, const void *const *gate_h, const 
 int picolm_gpu_moe_slots_dev(int device, int n, void *const *slot_d, void *const *save_h,
                              const void *const *gate_h, const void *const *up_h, const void *const *down_h,
                              int qt_g, int qt_u, int qt_d, size_t gstride, size_t dstride, const float *w_host,
-                             const float *x_dev, float *out_dev, int D, int FF) {
+                             float out_scale, const float *x_dev, float *out_dev, int D, int FF) {
     (void)device; (void)n; (void)slot_d; (void)save_h; (void)gate_h; (void)up_h; (void)down_h; (void)qt_g;
-    (void)qt_u; (void)qt_d; (void)gstride; (void)dstride; (void)w_host; (void)x_dev; (void)out_dev; (void)D;
+    (void)qt_u; (void)qt_d; (void)gstride; (void)dstride; (void)w_host; (void)out_scale; (void)x_dev; (void)out_dev; (void)D;
     (void)FF;
     return 0;
 }
