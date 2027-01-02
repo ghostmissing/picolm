@@ -286,6 +286,10 @@ typedef struct {
     int q4_ple_layer;           /* layer index, -1 = none */
     int q4_ple_ngram, q4_ple_per, q4_ple_kconv;
     int q4_ple_eos, q4_ple_img;
+    /* rope.dimension_sections (t, h, w, e), in rotary pairs; used only for
+     * image-token positions (IMRoPE). Text positions are t = h = w, which is
+     * plain rope, so text decode never reads these. */
+    int rope_sect[4];
     int q4_ple_nheads, q4_ple_hdim;
     uint64_t q4_ple_mult[8];
     uint64_t q4_ple_off[64];
@@ -893,6 +897,15 @@ typedef struct {
     float       ple_scale;     /* per_layer_token_embd.scale, 1.0 if absent */
 } qwen4_global_weights_t;
 
+/* ---- Qwen4 image input (see qwen4_image_add) ---- */
+#define Q4_MAX_IMAGES 16
+typedef struct {
+    int    start, n;      /* KV slots [start, start+n) hold this image's tokens */
+    int    gw, gh;        /* token grid (n == gw*gh), row-major */
+    float *embd;          /* [n][n_embd] projected embeddings (owned) */
+    uint64_t tag;         /* caller's content hash: equal tag = same image */
+} qwen4_image_t;
+
 /* ---- Qwen4 runtime state (allocated lazily by qwen4_state_ensure) ---- */
 typedef struct {
     int    ready;
@@ -928,6 +941,15 @@ typedef struct {
     int      ple_hist_cols;  /* (K-1)*ngram */
     int      ple_hist_valid; /* columns written so far, capped at ple_hist_cols */
     uint8_t *ple_scratch;    /* dequant row scratch */
+    /* Image input. mm_on == 0 (no image since the last qwen4_images_clear):
+     * slot == rope position and every path below is untouched. mm_on == 1:
+     * each slot gets (t, h, w) IMRoPE positions and per-slot cos/sin rows
+     * built from the shared rope table. Slots [0, mm_upto) have theirs for
+     * the current images; later slots get them (in slot order) on first use. */
+    int      mm_on, mm_n, mm_upto;
+    qwen4_image_t mm[Q4_MAX_IMAGES];
+    int32_t *mm_next;        /* [max_seq] first text position after this slot */
+    float   *mm_cos, *mm_sin;/* [max_seq][rope_half] */
 } qwen4_state_t;
 
 typedef struct {
@@ -1457,6 +1479,29 @@ size_t qwen4_extra_state_size(const model_t *m);
 size_t qwen4_extra_state_save(const model_t *m, uint8_t *buf, size_t buf_size);
 size_t qwen4_extra_state_restore(model_t *m, const uint8_t *buf, size_t buf_size);
 void   qwen4_extra_state_reset(model_t *m);
+/* Image input (mtmd-compatible M-RoPE positions). The caller puts
+ * qwen4_image_token() placeholders at slots [start, start+n) of its token
+ * array and evaluates them like text; the forward pass substitutes the
+ * embeddings and gives the slots image positions (t = t0, h = t0 + row,
+ * w = t0 + col; text after the image continues at t0 + max(gw, gh)).
+ * Images must be added before their slots are evaluated, in slot order; tag
+ * identifies the image content (see qwen4_images_valid_upto).
+ * Returns 0 on success, -1 with a message in err. */
+int    qwen4_image_add(model_t *m, int start, const float *embd, int n_embd,
+                       int gw, int gh, uint64_t tag, char *err, size_t errlen);
+/* Forget every image. KV slots from the first image on are then stale: the
+ * caller must re-evaluate from qwen4_images_first_slot() (or earlier), or
+ * from qwen4_images_valid_upto() after registering the new images. */
+void   qwen4_images_clear(model_t *m);
+/* Copy the image layout (start, n, grid, tag; embd = NULL) into
+ * out[Q4_MAX_IMAGES]; returns the count. */
+int    qwen4_images_snapshot(const model_t *m, qwen4_image_t *out);
+/* KV slots below the returned value, evaluated while the images in prev[]
+ * were registered, are still valid with the current images (same images at
+ * the same slots up to there, so the same positions). INT_MAX: no change. */
+int    qwen4_images_valid_upto(const model_t *m, const qwen4_image_t *prev, int n_prev);
+int    qwen4_images_first_slot(const model_t *m);   /* -1 when none */
+int    qwen4_image_token(const model_t *m);         /* placeholder token id */
 
 /* Free all resources. */
 void model_free(model_t *m);
