@@ -2,6 +2,7 @@
 #include "backend_gpu_kernels.cuh"
 #include "backend_gpu_kvquant.cuh"
 #include "backend_gpu_ssm_chunk2.cuh"
+#include "backend_gpu_ssm_small.cuh"
 #include "backend_kv_watermark.h"
 #include "backend_kv_stream.h"
 
@@ -3307,6 +3308,29 @@ static int ssm2_chunked_dev(gpu_device_ctx_t *ctx, const float *conv_dev, const 
     return 1;
 }
 
+/* Batches of at most SSM_SMALL_MAX_TOKENS tokens (backend_gpu_ssm_small.cuh), same
+ * contract as ssm2_chunked_dev(). Returns 1 if launched, 0 (nothing launched, state
+ * untouched) for shapes it does not handle. */
+static int ssm_small_dev(gpu_device_ctx_t *ctx, const float *conv_dev, const float *alpha_dev,
+                         const float *beta_dev, float *state_dev, float *xb2_dev, int n_tokens,
+                         int xb2_stride, int d_state, int n_k_heads, int n_v_heads,
+                         int head_v_dim, int repeat) {
+    if (n_tokens < 1 || n_tokens > SSM_SMALL_MAX_TOKENS) return 0;
+    if (head_v_dim != d_state || repeat < 1 || n_v_heads < 1 || n_v_heads != n_k_heads * repeat) return 0;
+    if (d_state != 128 && d_state != 64 && d_state != 32) return 0;
+    const int qk_dim = d_state * n_k_heads;
+    if (xb2_stride < 2 * qk_dim + n_v_heads * d_state) return 0;
+    const dim3 b(32, 4, 1);
+#define SSM_SMALL(SV) ssm_recurrence_small_kernel<SV><<<dim3((unsigned)n_v_heads, 1, SV / 32), b, 0, ctx->stream>>>( \
+        state_dev, conv_dev, alpha_dev, beta_dev, xb2_dev, n_tokens, xb2_stride, xb2_stride, xb2_stride, \
+        qk_dim, n_v_heads, repeat)
+    if (d_state == 128) SSM_SMALL(128);
+    else if (d_state == 64) SSM_SMALL(64);
+    else SSM_SMALL(32);
+#undef SSM_SMALL
+    return gpu_ok(gpuGetLastError(), "ssm recurrence (small batch)");
+}
+
 extern "C"
 /* Row-split factor for ssm_chunk_matvec_kernel. Grid becomes
  * (n_v_heads, MV_SPLIT) so a 48-head model fills more than 48 SMs, and each
@@ -3353,6 +3377,15 @@ int picolm_gpu_ssm_chunked_recurrence_dev(const float *conv_dev, const float *al
     int d=d_state, qk_dim=d_state*n_k_heads;
     gpu_device_ctx_t *ctx = find_ctx(device);
     if(!ctx||!select_ctx(ctx)) SSMCR_RET(0);
+    /* A few tokens (a spec verify batch): the decode recurrence per token. The chunked
+     * paths below pad to a 64-token chunk and cost ~8x a decode step at n <= 8. */
+    if (n_tokens <= SSM_SMALL_MAX_TOKENS) {
+        int _pk = picolm_gpu_prof_slot("ssm_rec_small"); picolm_gpu_prof_begin(device);
+        int _ok = ssm_small_dev(ctx, conv_dev, alpha_dev, beta_dev, state_dev, xb2_dev, n_tokens,
+                                xb2_stride, d_state, n_k_heads, n_v_heads, head_v_dim, repeat);
+        picolm_gpu_prof_end(_pk);
+        if (_ok) SSMCR_RET(1);
+    }
     /* Restructured pipeline (backend_gpu_ssm_chunk2.cuh): enabled by default,
      * opt out with PICOLM_SSM_CHUNK2=0.
      * Anything it cannot do (head size, scratch, launch config) is declined before the first
