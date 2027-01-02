@@ -27,7 +27,11 @@ greedy split is allowed only at a near tie). The prompt repeats a few
 segments so the n-gram drafter has something to draft.
 
 Cell values: PASS, FAIL, NAN (non-finite logits), WARN (spec-ng text
-differs: allowed near-tie rounding, see the reason), n/a (the path does not
+differs: allowed near-tie rounding, see the reason), NOISE (a GPU logit test
+misses the CPU reference, but a float-activation GPU oracle run misses it just
+as far and this run is as close to the oracle as the reference is: the CPU's
+int8 activation rounding amplified by the random net, not counted as a
+failure; --noise-factor), n/a (the path does not
 apply: spec disabled for the architecture, GPU fell back to CPU), LOAD (the
 reference run failed: the file is not accepted by this build; reported, not
 counted as a bug), ERR (crash/timeout of the test run itself: counted as a
@@ -167,6 +171,49 @@ def logit_verdict(a, ref, r, d):
     return "FAIL", why
 
 
+# The CPU reference runs every K-quant / IQ matmul on int8 (Q8_K / Q8_0)
+# activations, an error of up to ~1% per element. The synthetic random-weight
+# nets amplify any rounding difference into a logit deviation of several percent
+# in some cells (IQ3_S, IQ2_XS), so a GPU path that rounds differently (fp16 or
+# float activations) can miss the tolerance without being wrong. The oracle is
+# the same binary on the GPU with every int8 / fp16 matmul shortcut switched off
+# (float activations, float accumulation): when the oracle misses the reference
+# by as much as the tested run, and the tested run stays as close to the oracle
+# as the reference is (--noise-factor), the deviation is the reference's
+# rounding, not a bug.
+ORACLE_ENV = {"PICOLM_H16_GEMM": "0", "PICOLM_H16_MIN": "1000000", "PICOLM_F16_GEMM": "0",
+              "PICOLM_NO_Q8_HMMA": "1", "PICOLM_NO_IMMA": "1", "PICOLM_FORCE_F32_MATMUL": "1",
+              "PICOLM_NO_GEMV": "1", "PICOLM_NO_IQ_GEMV": "1"}
+
+
+def dev(j):
+    return (j.get("max_rel_dlogit") or 0), (j.get("max_kl") or 0)
+
+
+def ref_noise(a, R, d, gguf, toks, ref, r, runs, why):
+    """A failing GPU logit test: is it the CPU reference's int8 rounding?
+    Returns a reason string if so, else None."""
+    o = runs.get("gpu-oracle")
+    if o is None:
+        gw = shlex.split(a.gpu_wrap) if a.gpu_wrap else []
+        o = runs["gpu-oracle"] = R.run("gpu-oracle", d, gguf, toks, env=ORACLE_ENV, gpu=True, wrap=gw)
+    if o["rc"] != 0 or not os.path.exists(o["lg"]) or not gpu_used(o):
+        return None
+    _, jo, _ = lgcmp(a, ref["lg"], o["lg"], os.path.join(d, "gpu-oracle.cmp.json"))
+    if jo.get("nonfinite") or jo.get("verdict") != "FAIL":
+        return None            # the oracle matches the reference: the tested path is off
+    _, jc, _ = lgcmp(a, o["lg"], r["lg"], os.path.join(d, r["tag"] + ".oracle.cmp.json"))
+    if jc.get("nonfinite"):
+        return None
+    (orl, okl), (crl, ckl) = dev(jo), dev(jc)
+    k = a.noise_factor
+    # KL grows with the square of a logit deviation: k on rel, k^2 on KL
+    if crl <= max(k * orl, a.rel_tol) and ckl <= max(k * k * okl, a.kl_tol):
+        return ("CPU int8-activation reference noise: %s; float GPU oracle vs ref rel %.2e kl %.2e, "
+                "this run vs oracle rel %.2e kl %.2e" % (why, orl, okl, crl, ckl))
+    return None
+
+
 def spec_verdict(plain, r, exact):
     if r["rc"] != 0:
         return "ERR", "rc=%s: %s" % (r["rc"], tail(r["err"], 3))
@@ -275,7 +322,12 @@ def one_test(a, R, t, d, gguf, toks, ref, runs):
         r = runs[t] = R.run(t, d, gguf, toks, ex, env=env, gpu=True, wrap=gw)
         if r["rc"] == 0 and not gpu_used(r):
             return "n/a", "ran on CPU: " + (first_line(r["err"], GPU_FALLBACK_PAT) or "no GPU init line")
-        return logit_verdict(a, ref, r, d)
+        v, why = logit_verdict(a, ref, r, d)
+        if v in ("FAIL", "WARN") and a.noise_factor > 0:
+            noise = ref_noise(a, R, d, gguf, toks, ref, r, runs, why)
+            if noise:
+                return "NOISE", noise
+        return v, why
     if t in ("gpu-spec-ng", "gpu-spec-seq"):
         if not a.gpu:
             return "n/a", "no --gpu"
@@ -371,6 +423,12 @@ def main():
     ap.add_argument("--fail-factor", type=float, default=5.0,
                     help="a logit deviation over the tolerance but within this factor of it "
                          "(and no split) is WARN, beyond it FAIL (default %(default)s)")
+    ap.add_argument("--noise-factor", type=float, default=2.0,
+                    help="a gpu/gpu-ub37/gpu-hyb logit miss is NOISE (not a failure) when the "
+                         "float GPU oracle misses the CPU reference too and this run is within "
+                         "this factor of the reference's distance from the oracle (rel; its "
+                         "square for KL); 0 disables "
+                         "the oracle (default %(default)s)")
     ap.add_argument("--timeout", type=int, default=600, help="seconds per picolm run")
     ap.add_argument("--rel-tol", type=float, default=2e-2)
     ap.add_argument("--kl-tol", type=float, default=1e-2)
@@ -419,7 +477,7 @@ def main():
         print("[%d/%d] %-28s %5.1fs load=%s %s" % (i + 1, len(cells), r["cell"], time.time() - c0,
                                                   r["load"], flat), flush=True)
         for t, (v, why) in r["tests"].items():
-            if v in ("FAIL", "NAN", "ERR", "WARN"):
+            if v in ("FAIL", "NAN", "ERR", "WARN", "NOISE"):
                 print("        %s %s: %s" % (t, v, why), flush=True)
         if r.get("repro"):
             print("        reproducer: %s" % r["repro"], flush=True)
