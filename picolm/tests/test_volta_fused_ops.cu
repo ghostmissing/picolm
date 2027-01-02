@@ -205,11 +205,10 @@ ref_kv_pack_store_kernel(uint16_t *dst_row, const float *src, int n) {
         dst_row[i] = ref_fp32_to_fp16(src[i]);
 }
 
-/* picolm_gpu_kv_quant_store_kernel, the kv_type 1 (Q8_0) branch. Built with
- * nvcc 12.4 for sm_70, `b[0] = (uint8_t)(dh & 0xFF)` here (and in the engine,
- * through gpu_fp32_to_fp16) compiles to F2I.U8.F16.TRUNC: the low byte of the
- * scale becomes the half's value truncated to an integer (0 for d < 1), not
- * the low byte of its bits. Kept verbatim so the test shows the difference. */
+/* picolm_gpu_kv_quant_store_kernel, the kv_type 1 (Q8_0) branch. The scale
+ * bytes are taken with __byte_perm as in gpu_store_fp16_bytes: nvcc 12.4 for
+ * sm_70 compiles `b[0] = (uint8_t)(dh & 0xFF)` to F2I.U8.F16.TRUNC (the
+ * half's value truncated to an integer, not the low byte of its bits). */
 __global__ void
 ref_kv_quant_store_kernel(uint8_t *dst_row, const float *src, int n_values, size_t dst_stride, size_t src_stride) {
     dst_row += (size_t)blockIdx.y * dst_stride;
@@ -234,9 +233,9 @@ ref_kv_quant_store_kernel(uint8_t *dst_row, const float *src, int n_values, size
     if (q > 127) q = 127;
     if (q < -128) q = -128;
     if (lane == 0) {
-        uint16_t dh = __half_as_ushort(__float2half(d));
-        b[0] = (uint8_t)(dh & 0xFF);
-        b[1] = (uint8_t)(dh >> 8);
+        const unsigned dh = __half_as_ushort(__float2half(d));
+        b[0] = (uint8_t)__byte_perm(dh, 0, 0x4440);
+        b[1] = (uint8_t)__byte_perm(dh, 0, 0x4441);
     }
     b[2 + lane] = (uint8_t)(int8_t)q;
 }
@@ -536,11 +535,9 @@ static void check_qkv(int S, int nq, int nkv, int hd, int half, int rope_type, i
 
     const size_t d_q = ndiff(fq.data(), rq.data(), nqv * 4, 4);
     const size_t d_k = write_k ? ndiff(fk.data(), rk.data(), nkvv * 4, 4) : ndiff(fk.data(), hk.data(), nkvv * 4, 4);
-    /* Q8_0: the q bytes must match the engine; the two scale bytes of each
-     * block are counted apart, because the engine kernel's build writes the
-     * scale's low byte wrongly (see ref_kv_quant_store_kernel) and the fused
-     * kernel does not. Their correctness is checked against the double
-     * reference below. */
+    /* Q8_0: the two scale bytes of each block are counted apart from the q
+     * bytes so a scale store regression (F2I.U8.F16.TRUNC,
+     * see ref_kv_quant_store_kernel) is named as such; both must match. */
     size_t sc_kc = 0, sc_vc = 0;
     auto cdiff = [&](const std::vector<uint8_t> &x, const std::vector<uint8_t> &y, size_t rb, int type, size_t *sc) {
         size_t n = 0;
@@ -623,6 +620,7 @@ static void check_qkv(int S, int nq, int nkv, int hd, int half, int rope_type, i
                      " scale bytes differing from the engine build: K %zu V %zu\n",
                      q8_off, q8_n, kt ? ekc : 0.0, vt ? evc : 0.0, sc_kc, sc_vc);
     EXPECT(d_q == 0 && d_k == 0 && d_kc == 0 && d_vc == 0 && d_out == 0, "qkv not bit-identical to the engine kernels");
+    EXPECT(sc_kc == 0 && sc_vc == 0, "Q8_0 scale bytes differ from the engine kernel (K %zu V %zu)", sc_kc, sc_vc);
     EXPECT(eq < 2e-5 * (norm ? 4 : 2) && ek < 2e-5 * (norm ? 4 : 2), "qkv f32 error q %.2e k %.2e", eq, ek);
     EXPECT((kt != VFO_KV_F16 || ekc < 1.0 / 1024) && (vt != VFO_KV_F16 || evc < 1.0 / 1024), "f16 cache error");
     /* the device rounds the f32 value, not the exact one: a value on a

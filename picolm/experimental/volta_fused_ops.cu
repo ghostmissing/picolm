@@ -367,14 +367,11 @@ extern "C" int vfo_swiglu_f16_launch(cudaStream_t stream, float *h_out, __half *
  * - Q8_0 store: one warp per 32 values (head_dim is a multiple of 32, so a
  *   warp is exactly one block), the absmax butterfly, d = amax / 127 stored
  *   with __float2half, q = nearbyintf(x * 127 / amax) clamped: as
- *   picolm_gpu_kv_quant_store_kernel with kv_type 1, with one deliberate
- *   difference in how the scale's two bytes are written. nvcc 12.4 for sm_70
- *   compiles `b[0] = (uint8_t)(h & 0xFF)`, where h holds the bits of a
- *   freshly converted half, to F2I.U8.F16 (the half's value truncated to an
- *   integer, so 0 for any scale below 1) instead of the low byte of its bits.
- *   The engine kernel is built that way (see its SASS), so its stored scales
- *   keep only the top two mantissa bits. The bytes are taken here with
- *   __byte_perm, which is compiled correctly; the q bytes are unchanged. */
+ *   picolm_gpu_kv_quant_store_kernel with kv_type 1. The scale's two bytes
+ *   are taken with __byte_perm, as gpu_store_fp16_bytes does there: nvcc 12.4
+ *   for sm_70 compiles `b[0] = (uint8_t)(h & 0xFF)`, where h holds the bits
+ *   of a freshly converted half, to F2I.U8.F16 (the half's value truncated
+ *   to an integer) instead of the low byte of its bits. */
 __device__ __forceinline__ uint16_t vfo_kv_fp16(float f) {
     uint32_t bits;
     memcpy(&bits, &f, sizeof(float));

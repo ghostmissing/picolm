@@ -483,6 +483,21 @@ __device__ static inline void gpu_fp16_mad(half2 &acc, const half2 v, const half
 #endif
 #endif
 
+/* Store the bits of an fp16 value as two little-endian bytes: the scale of
+ * a Q8_0 / Q4_0 / TQ3 / TQ4 block quantized on the device (KV cache store,
+ * Q8_0 weight copies). The bytes are taken with __byte_perm on purpose:
+ * nvcc 12.4 for sm_70 compiles the obvious `b[0] = (uint8_t)(h & 0xFF)`,
+ * with h the bits of a freshly converted half, to F2I.U8.F16.TRUNC, i.e.
+ * the half's VALUE truncated to an integer instead of the low byte of its
+ * bits, which left each stored scale with only its top two mantissa bits.
+ * __byte_perm is compiled correctly (check: no F2I.U8.F16 in
+ * `cuobjdump -sass picolm`). Blocks are 14, 18 or 34 bytes, so the field is
+ * only 2-byte aligned; a byte pair is the portable store. */
+__device__ static inline void gpu_store_fp16_bytes(uint8_t *b, unsigned int h) {
+    b[0] = (uint8_t)__byte_perm(h, 0, 0x4440);
+    b[1] = (uint8_t)__byte_perm(h, 0, 0x4441);
+}
+
 /* ---- Device-side quantization block dequantization ----
  *
  * These mirror PicoLM's block layouts in quant.h.

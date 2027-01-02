@@ -699,8 +699,7 @@ picolm_quantize_weights_to_q8_0(void *dst, const float *src, gguf_type_t qtype,
                 if (v > amax) amax = v;
             }
             float d = amax / 127.0f;
-            uint16_t d_raw = gpu_fp32_to_fp16(d);
-            blk[0] = d_raw & 0xFF; blk[1] = (d_raw >> 8) & 0xFF;
+            gpu_store_fp16_bytes(blk, gpu_fp32_to_fp16(d));
             float id = (amax != 0.0f) ? 127.0f / amax : 0.0f;
             int8_t *qs = (int8_t *)(blk + 2);
             for (int j = 0; j < 32; j++) {
@@ -722,8 +721,7 @@ picolm_quantize_weights_to_q8_0(void *dst, const float *src, gguf_type_t qtype,
                 if (v > amax) amax = v;
             }
             float d = amax / 127.0f;
-            uint16_t d_raw = gpu_fp32_to_fp16(d);
-            blk[0] = d_raw & 0xFF; blk[1] = (d_raw >> 8) & 0xFF;
+            gpu_store_fp16_bytes(blk, gpu_fp32_to_fp16(d));
             float id = (amax != 0.0f) ? 127.0f / amax : 0.0f;
             int8_t *qs = (int8_t *)(blk + 2);
             for (int j = 0; j < 32; j++) {

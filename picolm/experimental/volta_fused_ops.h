@@ -24,12 +24,8 @@
  * order, the fp16 stores the same rounding), so with the engine's build flags
  * (--fmad=false) the outputs are bit-identical to them;
  * tests/test_volta_fused_ops.cu checks that, and checks all of them against a
- * double CPU reference. One exception: the Q8_0 block scale. The engine's
- * picolm_gpu_kv_quant_store_kernel, built by nvcc 12.4 for sm_70, stores the
- * scale's low byte as the half's value truncated to an integer (0 for
- * d < 1) rather than the low byte of its bits, so its scales keep only the
- * top two mantissa bits; the fused store writes the correct bytes (details
- * in volta_fused_ops.cu). The q bytes are identical.
+ * double CPU reference (the Q8_0 block scale bytes included: both take
+ * them with __byte_perm, see volta_fused_ops.cu).
  *
  * The fp16 row contract is that of picolm_f32_to_f16_rows /
  * vfg_f32_to_f16_launch: dst [S][dim] packed; a row whose max |y| exceeds

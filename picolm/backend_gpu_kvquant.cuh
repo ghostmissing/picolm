@@ -104,9 +104,7 @@ __device__ static inline void tq_quant_block_warp(float v_in, int lane,
     if (rms < 1e-10f) rms = 1e-10f;
 
     if (lane == 0) {
-        uint16_t dh = gpu_fp32_to_fp16(rms);
-        dst[0] = (uint8_t)(dh & 0xFF);
-        dst[1] = (uint8_t)(dh >> 8);
+        gpu_store_fp16_bytes(dst, gpu_fp32_to_fp16(rms));
     }
 
     /* 3. normalise, sign-flip, WHT, scale.
