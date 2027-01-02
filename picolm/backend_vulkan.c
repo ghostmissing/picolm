@@ -4340,6 +4340,12 @@ int picolm_gpu_rmsnorm_qk_dev(float *q, const float *wq, int nh, float *k, const
                               int nkv, int hd, float eps, int device) {
     (void)q;(void)wq;(void)nh;(void)k;(void)wk;(void)nkv;(void)hd;(void)eps;(void)device; return 0;
 }
+int picolm_gpu_qk_rope_kv_store(float *q, float *k, const float *v, const float *wq, const float *wk,
+                                float eps, int np, int nh, int nkv, int hd, const float *ct, const float *st,
+                                int half, int rt, int lo, int sp, int msl, int device) {
+    (void)q;(void)k;(void)v;(void)wq;(void)wk;(void)eps;(void)np;(void)nh;(void)nkv;(void)hd;(void)ct;
+    (void)st;(void)half;(void)rt;(void)lo;(void)sp;(void)msl;(void)device; return 0;
+}
 int picolm_gpu_ssm_ab_f32_dev(float *ao, float *bo, const float *x, const float *aw, const float *bw,
                               int dim, int nv, const int *hm, int device) {
     (void)ao;(void)bo;(void)x;(void)aw;(void)bw;(void)dim;(void)nv;(void)hm;(void)device; return 0;

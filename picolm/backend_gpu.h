@@ -315,6 +315,19 @@ int picolm_gpu_rope_apply_qk(float *q, int n_heads, float *k, int n_kv_heads, in
                              int half_dim, int rope_type, int device);
 int picolm_gpu_rmsnorm_qk_dev(float *q, const float *wq_dev, int n_heads, float *k, const float *wk_dev,
                               int n_kv_heads, int head_dim, float eps, int device);
+/* Attention input in one launch: per-head QK-norm (wq_dev/wk_dev both device
+ * pointers, or both NULL for none), RoPE (rope_type < 0: none; tables indexed
+ * [pos][half_dim]) of Q and K in place, then K and V stored into the device KV
+ * cache for positions start_pos .. start_pos + n_positions - 1. Rows are
+ * packed: Q n_heads * head_dim, K/V n_kv_heads * head_dim floats apart. Same
+ * bits as the separate norm / rope / picolm_gpu_kv_store_dev(_batched) calls.
+ * CUDA only; F16 / Q8_0 caches, head_dim a power of two in 32..256, no KV
+ * streaming. 0 = nothing done (use the separate calls). */
+int picolm_gpu_qk_rope_kv_store(float *q, float *k, const float *v,
+                                const float *wq_dev, const float *wk_dev, float eps,
+                                int n_positions, int n_heads, int n_kv_heads, int head_dim,
+                                const float *cos_tbl, const float *sin_tbl, int half_dim, int rope_type,
+                                int layer_ordinal, int start_pos, int max_seq_len, int device);
 int picolm_gpu_ssm_ab_f32_dev(float *alpha_out_dev, float *beta_out_dev, const float *x_dev,
                               const float *alpha_w_dev, const float *beta_w_dev,
                               int dim, int n_v_heads, const int *head_map_dev, int device);
