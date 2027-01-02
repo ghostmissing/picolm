@@ -73,6 +73,14 @@ int picolm_vision_gpu_available(void);                  /* 1 if built with CUDA 
  * RGB bytes or NULL. */
 uint8_t *picolm_vision_read_ppm(const char *path, int *w, int *h);
 
+/* vision_image.c: PPM/PGM, PNG and JPEG (stb_image) to packed RGB8, free()
+ * the result. err gets a message on failure. */
+uint8_t *picolm_vision_decode_image(const uint8_t *buf, size_t len, int *w, int *h,
+                                    char *err, size_t err_len);
+uint8_t *picolm_vision_load_image(const char *path, int *w, int *h, char *err, size_t err_len);
+/* base64 (standard or URL alphabet) to bytes; NULL on invalid input */
+uint8_t *picolm_base64_decode(const char *s, size_t len, size_t *out_len);
+
 /* ------------------------------------------------------------------------- */
 /* Internal interface shared by vision_gguf.c, vision_cpu.c and vision_gpu.cu. */
 #ifdef PICOLM_VISION_INTERNAL

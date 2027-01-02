@@ -42,6 +42,7 @@ typedef struct {
     int spec_ng_min, spec_ng_max;  /* --spec-ngram MIN[:MAX] */
     float spec_p_min;              /* --spec-p-min */
     int spec_seq_verify;           /* --spec-verify-seq (debug) */
+    const char *mmproj_path;       /* --mmproj: vision projector for image_url input */
 } server_config_t;
 
 /* Start the HTTP server. Blocks until interrupted.

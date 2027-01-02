@@ -13,6 +13,7 @@ help:
 	@echo "  Default:"
 	@echo "    make                Build for this host (gcc/clang, SIMD autodetected)"
 	@echo "    make clean          Remove build products"
+	@echo "    make VISION_LINK=0  Build without image input (--mmproj/--image; on by default on Linux)"
 	@echo ""
 	@echo "  Windows / MSVC (works from a plain CMD prompt, no MSYS2 needed):"
 	@echo "    make msvc           C-only, SIMD autodetected from the CPU (cached)"
@@ -131,6 +132,29 @@ SGEMM_SRCS = sgemm.c sgemm_q0_neon_fast.c sgemm_q2_k_r4_neon.c sgemm_iq4nl_neon_
 SRCS    = picolm.c $(MODEL_SRCS) steer.c tensor.c type_dispatch.c quant.c $(SGEMM_SRCS) tokenizer.c qwen_tokenize.c sampler.c grammar.c gbnf.c cJSON.c server.c csafetensors.c json.c safetensors.c spec_decode.c spec_ngram.c spec_draft_model.c
 OBJS    = $(SRCS:.c=.o)
 TARGET  = picolm
+
+# Image input (--mmproj/--image, OpenAI image_url): links the experimental
+# vision encoder into picolm. On by default on Linux (the encoder needs POSIX
+# mmap and OpenMP); VISION_LINK=0 builds without it. The encoder objects get
+# their own suffix so a CUDA (VISION_CUDA=1, set by 'make cuda') and a CPU
+# build never share an object file.
+ifeq ($(shell uname -s 2>/dev/null),Linux)
+VISION_LINK ?= 1
+else
+VISION_LINK ?= 0
+endif
+VISION_CUDA ?= 0
+ifeq ($(VISION_LINK),1)
+VL_SUF      = $(if $(filter 1,$(VISION_CUDA)),plcu,pl)
+VL_DEF      = $(if $(filter 1,$(VISION_CUDA)),-DPICOLM_VISION_CUDA=1,)
+VISION_DEFS = -DPICOLM_VISION
+VL_OBJS     = vision_input.o experimental/vision_image.o \
+              experimental/vision_gguf-$(VL_SUF).o experimental/vision_cpu-$(VL_SUF).o \
+              $(if $(filter 1,$(VISION_CUDA)),experimental/vision_gpu-pl.o,)
+else
+VISION_DEFS =
+VL_OBJS     =
+endif
 
 # VIZ support (adds viz.c when PICOLM_VIZ is defined)
 VIZ_SRCS = viz.c
@@ -288,7 +312,7 @@ threadpool:
 	$(MAKE) $(TARGET) CFLAGS="$(CFLAGS) $(NATIVE_MARCH) $(call simd_defines_for,$(NATIVE_MARCH)) -DPICOLM_USE_PER_MATMUL_THREAD=0"
 
 # --- Link ---
-$(TARGET): $(OBJS) $(GPU_OBJS)
+$(TARGET): $(OBJS) $(GPU_OBJS) $(VL_OBJS)
 ifeq ($(OSF1_LINK),1)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(GPU_LIBS)
 else
@@ -297,7 +321,22 @@ endif
 
 # --- Compile each .c to .o independently ---
 %.o: %.c
-	$(CC) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CFLAGS) $(VISION_DEFS) -c -o $@ $<
+
+# Vision encoder objects linked into picolm (see VISION_LINK above). Built with
+# their own flags: they are C11 + OpenMP + POSIX regardless of the host CFLAGS.
+VL_CFLAGS = -std=c11 -O2 -g -Wall -Wextra -fopenmp
+experimental/vision_gguf-$(VL_SUF).o: experimental/vision_gguf.c experimental/vision.h
+	$(CC) $(VL_CFLAGS) $(VL_DEF) -c -o $@ $<
+experimental/vision_cpu-$(VL_SUF).o: experimental/vision_cpu.c experimental/vision.h
+	$(CC) $(VL_CFLAGS) $(VL_DEF) -c -o $@ $<
+experimental/vision_image.o: experimental/vision_image.c experimental/vision.h experimental/stb_image.h
+	$(CC) $(VL_CFLAGS) -c -o $@ $<
+experimental/vision_gpu-pl.o: experimental/vision_gpu.cu experimental/vision.h
+	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -c -o $@ $<
+vision_input.o: vision_input.c vision_input.h model.h experimental/vision.h
+server.o: vision_input.h
+model_qwen4.o: model.h
 
 # Header dependencies
 picolm.o: picolm.c quant.h tensor.h model.h tokenizer.h sampler.h grammar.h steer.h
@@ -419,6 +458,7 @@ model:
 
 clean:
 	-$(RM) $(TARGET) $(TARGET).exe $(OBJS) $(VIZ_OBJS) backend_metal.o backend_vulkan.o
+	-$(RM) vision_input.o experimental/vision_image.o experimental/vision_*-pl.o experimental/vision_*-plcu.o
 	-$(RM) $(GPU_SRCS:%.cu=%-hip.o) $(GPU_SRCS:%.cu=%-cuda.o) $(CUDA_ONLY_SRCS:%.cu=%-cuda.o) backend_gpu.dlink.o
 	-$(RM) shaders/*.spv
 	-$(RM) test_swa test_swa.exe test_quant test_attn_tiled test_attn_tiled.exe test_attn_diff test_attn_diff.exe
@@ -539,6 +579,15 @@ test-vision-encoder: tests/test_vision_encoder
 
 tests/test_vision_encoder: $(VISION_CU_OBJ)
 	$(CC) $(VISION_CFLAGS) -o $@ tests/test_vision_encoder.c $(VISION_SRCS) $(VISION_CU_OBJ) $(VISION_LIBS)
+
+# Image-input helpers linked into picolm (decoders, base64, prompt markers).
+.PHONY: test-vision-input
+test-vision-input: tests/test_vision_input
+	./tests/test_vision_input
+
+tests/test_vision_input: tests/test_vision_input.c experimental/vision_image.c vision_input.c vision_input.h experimental/vision.h experimental/stb_image.h
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -o $@ tests/test_vision_input.c \
+	    experimental/vision_image.c vision_input.c
 
 experimental/vision_gpu.o:
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -c -o $@ experimental/vision_gpu.cu
@@ -873,7 +922,7 @@ test-iq-gemv-mc-gpu: tests/test_iq_gemv_mc_gpu.cu backend_gpu_kernels-cuda.o
 
 .PHONY: cuda
 cuda: $(CUDA_OBJS) gpu-clean-objs
-	$(MAKE) $(TARGET) CFLAGS="$(CFLAGS) $(NATIVE_MARCH) $(call simd_defines_for,$(NATIVE_MARCH)) -DPICOLM_GPU=1 -DPICOLM_CUDA=1 -I$(CUDA_INC)" GPU_OBJS="$(CUDA_OBJS)" GPU_LIBS="-L$(CUDA_LIB) -lcudart $(CUDA_CUBLAS_LIBS) -lstdc++ -Wl,-rpath,$(CUDA_LIB)"
+	$(MAKE) $(TARGET) CFLAGS="$(CFLAGS) $(NATIVE_MARCH) $(call simd_defines_for,$(NATIVE_MARCH)) -DPICOLM_GPU=1 -DPICOLM_CUDA=1 -I$(CUDA_INC)" GPU_OBJS="$(CUDA_OBJS)" GPU_LIBS="-L$(CUDA_LIB) -lcudart $(CUDA_CUBLAS_LIBS) -lstdc++ -Wl,-rpath,$(CUDA_LIB)" VISION_CUDA=1
 
 $(CUDA_OBJS): %-cuda.o: %.cu $(GPU_CUH) backend_gpu.h quant.h
 	$(NVCC) $(CUDAFLAGS) $(CUDA_GENCODE) -DPICOLM_GPU=1 $(CUDA_CUBLAS_DEFS) -DPICOLM_SSM_WARP_KERNEL_VALIDATED -DPICOLM_SSM_CHUNKED_GPU_VALIDATED -c -o $@ $< -I.

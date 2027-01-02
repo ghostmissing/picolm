@@ -1806,6 +1806,8 @@ int parse_gguf(model_t *m, int max_seq_len) {
                     if (elem_type == 4 || elem_type == 5) { /* U32 or I32 */
                         int32_t v = read_i32(&r);
                         cfg->rope_dim += v;
+                        /* kept per section for multimodal (IMRoPE) positions */
+                        if (ei < 4) cfg->rope_sect[ei] = (v > 0 && v < 4096) ? v : 0;
                     } else {
                         /* skip this element */
                         if (elem_type == 0 || elem_type == 1) r.pos += 1;

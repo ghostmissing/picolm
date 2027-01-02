@@ -278,6 +278,8 @@ void qwen4_state_free(model_t *m) {
     free(st->sel_cells); free(st->att_sc);
     free(st->tok_log); free(st->ple_emb); free(st->ple_key_v); free(st->ple_val_v);
     free(st->ple_nrm); free(st->ple_hist); free(st->ple_scratch);
+    for (int i = 0; i < st->mm_n; i++) free(st->mm[i].embd);
+    free(st->mm_next); free(st->mm_cos); free(st->mm_sin);
     free(st->w_ple_nk); free(st->w_ple_nq); free(st->w_ple_nc); free(st->w_ple_conv);
     memset(st, 0, sizeof(*st));
 }
@@ -287,6 +289,168 @@ void qwen4_set_token_log(model_t *m, const int *tokens, int n) {
     if (!qwen4_state_ensure(m)) return;
     if (n > m->config.max_seq_len) n = m->config.max_seq_len;
     for (int i = 0; i < n; i++) m->state.q4.tok_log[i] = tokens[i];
+}
+
+/* ------------------------------------------------------------------ */
+/* Image input: M-RoPE positions + embedding substitution              */
+/* ------------------------------------------------------------------ */
+static int q4_rope_half(const model_config_t *c) {
+    return (c->rope_dim > 0 ? c->rope_dim : c->head_dim) / 2;
+}
+
+int qwen4_image_token(const model_t *m) {
+    return m->config.q4_ple_img != 0 ? m->config.q4_ple_img : m->config.q4_ple_eos;
+}
+
+int qwen4_images_first_slot(const model_t *m) {
+    const qwen4_state_t *st = &m->state.q4;
+    int first = -1;
+    for (int i = 0; i < st->mm_n; i++)
+        if (first < 0 || st->mm[i].start < first) first = st->mm[i].start;
+    return first;
+}
+
+void qwen4_images_clear(model_t *m) {
+    qwen4_state_t *st = &m->state.q4;
+    for (int i = 0; i < st->mm_n; i++) { free(st->mm[i].embd); st->mm[i].embd = NULL; }
+    st->mm_n = 0;
+    st->mm_on = 0;
+    st->mm_upto = 0;
+}
+
+int qwen4_images_snapshot(const model_t *m, qwen4_image_t *out) {
+    const qwen4_state_t *st = &m->state.q4;
+    for (int i = 0; i < st->mm_n; i++) { out[i] = st->mm[i]; out[i].embd = NULL; }
+    return st->mm_n;
+}
+
+int qwen4_images_valid_upto(const model_t *m, const qwen4_image_t *prev, int n_prev) {
+    const qwen4_state_t *st = &m->state.q4;
+    const int n = st->mm_n > n_prev ? st->mm_n : n_prev;
+    for (int k = 0; k < n; k++) {   /* both lists are in slot order */
+        const qwen4_image_t *a = k < n_prev ? &prev[k] : NULL, *b = k < st->mm_n ? &st->mm[k] : NULL;
+        if (a && b && a->start == b->start && a->gw == b->gw && a->gh == b->gh && a->tag == b->tag)
+            continue;
+        if (a && b) return a->start < b->start ? a->start : b->start;
+        return a ? a->start : b->start;
+    }
+    return INT_MAX;
+}
+
+int qwen4_image_add(model_t *m, int start, const float *embd, int n_embd,
+                    int gw, int gh, uint64_t tag, char *err, size_t errlen) {
+    const model_config_t *c = &m->config;
+    if (!c->is_qwen4) { snprintf(err, errlen, "image input needs a qwen4exp model"); return -1; }
+    if (n_embd != c->n_embd) {
+        snprintf(err, errlen, "projector width %d != model n_embd %d", n_embd, c->n_embd);
+        return -1;
+    }
+    const int half = q4_rope_half(c);
+    const int sect = c->rope_sect[0] + c->rope_sect[1] + c->rope_sect[2] + c->rope_sect[3];
+    if (sect <= 0 || sect > half) {
+        snprintf(err, errlen, "model has no usable rope.dimension_sections (sum %d, rope_half %d)", sect, half);
+        return -1;
+    }
+    if (gw <= 0 || gh <= 0 || (long long)gw * gh > c->max_seq_len || start < 0 ||
+        (long long)start + (long long)gw * gh > c->max_seq_len) {
+        snprintf(err, errlen, "image (%dx%d tokens at slot %d) does not fit the context (%d)",
+                 gw, gh, start, c->max_seq_len);
+        return -1;
+    }
+    if (!qwen4_state_ensure(m)) { snprintf(err, errlen, "out of memory"); return -1; }
+    qwen4_state_t *st = &m->state.q4;
+    const int n = gw * gh;
+    if (st->mm_n >= Q4_MAX_IMAGES) { snprintf(err, errlen, "more than %d images", Q4_MAX_IMAGES); return -1; }
+    for (int i = 0; i < st->mm_n; i++) {
+        const qwen4_image_t *o = &st->mm[i];
+        if (start < o->start + o->n && o->start < start + n) {
+            snprintf(err, errlen, "image slots overlap an earlier image"); return -1;
+        }
+    }
+    if (!st->mm_next) {
+        st->mm_next = (int32_t *)calloc((size_t)c->max_seq_len, sizeof(int32_t));
+        st->mm_cos  = (float *)calloc((size_t)c->max_seq_len * half, sizeof(float));
+        st->mm_sin  = (float *)calloc((size_t)c->max_seq_len * half, sizeof(float));
+        if (!st->mm_next || !st->mm_cos || !st->mm_sin) {
+            free(st->mm_next); free(st->mm_cos); free(st->mm_sin);
+            st->mm_next = NULL; st->mm_cos = st->mm_sin = NULL;
+            snprintf(err, errlen, "out of memory"); return -1;
+        }
+    }
+    float *copy = (float *)malloc((size_t)n * n_embd * sizeof(float));
+    if (!copy) { snprintf(err, errlen, "out of memory"); return -1; }
+    memcpy(copy, embd, (size_t)n * n_embd * sizeof(float));
+    st->mm_on = 1;
+    st->mm_upto = 0;   /* positions are rebuilt from slot 0 on first use */
+    qwen4_image_t *im = &st->mm[st->mm_n++];
+    im->start = start; im->n = n; im->gw = gw; im->gh = gh; im->embd = copy; im->tag = tag;
+    return 0;
+}
+
+static const qwen4_image_t *q4_mm_find(const qwen4_state_t *st, int slot) {
+    for (int i = 0; i < st->mm_n; i++)
+        if (slot >= st->mm[i].start && slot < st->mm[i].start + st->mm[i].n) return &st->mm[i];
+    return NULL;
+}
+
+/* Assign the (t, h, w) position of `slot` and build its rope rows. Sector choice is ggml's IMRoPE (interleaved): pair i uses
+ * sector i % sum(sections); sector%3 == 1 -> h, == 2 -> w, == 0 -> t while
+ * inside 3*section, else e (= 0). The angle for pair i at position p is the
+ * shared table entry rope_cos[p*half + i], so a text slot (t = h = w = p) gets
+ * exactly the plain-rope row. Returns the image or NULL for a text slot. */
+static const qwen4_image_t *q4_mm_row(model_t *m, int slot) {
+    const model_config_t *c = &m->config;
+    run_state_t *s = &m->state;
+    qwen4_state_t *st = &s->q4;
+    const int half = q4_rope_half(c);
+    const int *sec = c->rope_sect;
+    const int sect = sec[0] + sec[1] + sec[2] + sec[3];
+    const qwen4_image_t *im = q4_mm_find(st, slot);
+    int p[4];
+    if (im) {
+        const int t0 = im->start > 0 ? st->mm_next[im->start - 1] : 0;
+        const int k = slot - im->start;
+        p[0] = t0; p[1] = t0 + k / im->gw; p[2] = t0 + k % im->gw; p[3] = 0;
+        st->mm_next[slot] = t0 + (im->gw > im->gh ? im->gw : im->gh);
+    } else {
+        const int P = slot > 0 ? st->mm_next[slot - 1] : 0;
+        p[0] = p[1] = p[2] = P; p[3] = 0;
+        st->mm_next[slot] = P + 1;
+    }
+    float *cs = st->mm_cos + (size_t)slot * half, *sn = st->mm_sin + (size_t)slot * half;
+    for (int i = 0; i < half; i++) {
+        const int sector = i % sect;
+        int which;
+        if (sector % 3 == 1 && sector < 3 * sec[1])      which = 1;
+        else if (sector % 3 == 2 && sector < 3 * sec[2]) which = 2;
+        else if (sector % 3 == 0 && sector < 3 * sec[0]) which = 0;
+        else                                             which = 3;
+        const size_t off = (size_t)p[which] * half + i;
+        cs[i] = s->rope_cos[off];
+        sn[i] = s->rope_sin[off];
+    }
+    return im;
+}
+
+/* q4_mm_row() for `slot`, first catching up every slot below it that has no
+ * position yet for the current images (a slot's position depends on the one
+ * before it). Cheap: half a rope row per slot. Deterministic, so slots whose
+ * KV rows were kept across qwen4_images_clear/add get the same rows again. */
+static const qwen4_image_t *q4_mm_assign(model_t *m, int slot) {
+    qwen4_state_t *st = &m->state.q4;
+    for (int s = st->mm_upto; s < slot; s++) q4_mm_row(m, s);
+    if (slot + 1 > st->mm_upto) st->mm_upto = slot + 1;
+    return q4_mm_row(m, slot);
+}
+
+/* rope rows for a slot: per-slot M-RoPE rows when an image is present */
+static inline const float *q4_rcos(const model_t *m, int slot, int half) {
+    return m->state.q4.mm_on ? m->state.q4.mm_cos + (size_t)slot * half
+                             : m->state.rope_cos + (size_t)slot * half;
+}
+static inline const float *q4_rsin(const model_t *m, int slot, int half) {
+    return m->state.q4.mm_on ? m->state.q4.mm_sin + (size_t)slot * half
+                             : m->state.rope_sin + (size_t)slot * half;
 }
 
 /* PLE conv history is the only non-positional extra state. */
@@ -528,8 +692,8 @@ static int q4_qsa_select(model_t *m, int l, int pos, const float *x) {
         rmsnorm(pk, pk, st->w_idx_kn[l], dim, eps);
         /* rope at the position of the pool's first member */
         const int ppos = j * kp;
-        rope(pk, st->idx_kt, dim, 1, 1, m->state.rope_cos + (size_t)ppos * rope_half,
-             m->state.rope_sin + (size_t)ppos * rope_half, c->rope_type, rope_half);
+        rope(pk, st->idx_kt, dim, 1, 1, q4_rcos(m, ppos, rope_half),
+             q4_rsin(m, ppos, rope_half), c->rope_type, rope_half);
     }
 
     const int nv = (pos + 1) / kp;            /* complete visible pools */
@@ -540,8 +704,8 @@ static int q4_qsa_select(model_t *m, int l, int pos, const float *x) {
     matmul(st->idx_q, x, q->idx_q_proj, c->n_embd, nh * dim, q->type_idx_q_proj);
     for (int h = 0; h < nh; h++)
         rmsnorm(st->idx_q + (size_t)h * dim, st->idx_q + (size_t)h * dim, st->w_idx_qn[l], dim, eps);
-    rope(st->idx_q, st->idx_kt, dim, nh, 1, m->state.rope_cos + (size_t)pos * rope_half,
-         m->state.rope_sin + (size_t)pos * rope_half, c->rope_type, rope_half);
+    rope(st->idx_q, st->idx_kt, dim, nh, 1, q4_rcos(m, pos, rope_half),
+         q4_rsin(m, pos, rope_half), c->rope_type, rope_half);
 
     for (int j = 0; j < nv; j++) {
         const float *pk = st->idx_pool[l] + (size_t)j * dim;
@@ -635,8 +799,8 @@ static void q4_attn(model_t *m, int l, int pos, const float *x) {
         for (int h = 0; h < nkv; h++)
             rmsnorm(st->kk + (size_t)h * hd, st->kk + (size_t)h * hd, s->attn_k_norm_w[l], hd, c->rms_norm_eps);
     }
-    rope(q, st->kk, hd, nh, nkv, s->rope_cos + (size_t)pos * rope_half,
-         s->rope_sin + (size_t)pos * rope_half, c->rope_type, rope_half);
+    rope(q, st->kk, hd, nh, nkv, q4_rcos(m, pos, rope_half),
+         q4_rsin(m, pos, rope_half), c->rope_type, rope_half);
 
     /* KV cache at this layer's ordinal */
     const int kv_ord = s->kv_layer_ordinal[l];
@@ -705,11 +869,15 @@ float *model_forward_qwen4(model_t *m, int token, int pos) {
     const int n_trunk = c->n_layers - c->n_mtp_layers;
 
     st->tok_log[pos] = token;
+    const qwen4_image_t *img = st->mm_on ? q4_mm_assign(m, pos) : NULL;
 
     /* embedding -> every stream starts from the same vector (no scaling) */
     {
         size_t rb = gguf_type_row_size(w->type_token_embd, D);
-        dequantize_row((const uint8_t *)w->token_embd + (size_t)token * rb, st->mixed, D, w->type_token_embd);
+        if (img)
+            memcpy(st->mixed, img->embd + (size_t)(pos - img->start) * D, (size_t)D * sizeof(float));
+        else
+            dequantize_row((const uint8_t *)w->token_embd + (size_t)token * rb, st->mixed, D, w->type_token_embd);
         for (int sidx = 0; sidx < hc; sidx++)
             memcpy(st->res + (size_t)sidx * D, st->mixed, (size_t)D * sizeof(float));
     }
@@ -1035,9 +1203,17 @@ float *model_forward_prefill_qwen4(model_t *m, const int *tokens, int n_tokens,
 #pragma omp parallel for
 #endif
             for (i = 0; i < n_tokens; i++) {
-                dequantize_row((const uint8_t *)w->token_embd + (size_t)tokens[i] * rb,
-                               embd_b + (size_t)i * D, D, w->type_token_embd);
+                const qwen4_image_t *im = qst->mm_on ? q4_mm_find(qst, start_pos + i) : NULL;
+                if (im)
+                    memcpy(embd_b + (size_t)i * D,
+                           im->embd + (size_t)(start_pos + i - im->start) * D, (size_t)D * sizeof(float));
+                else
+                    dequantize_row((const uint8_t *)w->token_embd + (size_t)tokens[i] * rb,
+                                   embd_b + (size_t)i * D, D, w->type_token_embd);
             }
+            /* image positions: sequential, each slot depends on the one before */
+            if (qst->mm_on)
+                for (i = 0; i < n_tokens; i++) (void)q4_mm_assign(m, start_pos + i);
         }
 
         /* ---- Token log (PLE n-gram context) ----
@@ -1179,8 +1355,8 @@ float *model_forward_prefill_qwen4(model_t *m, const int *tokens, int n_tokens,
 
                         /* RoPE */
                         rope(t_q, t_kk, hd, nh, nkv,
-                             s->rope_cos + (size_t)pos * rope_half,
-                             s->rope_sin + (size_t)pos * rope_half,
+                             q4_rcos(m, pos, rope_half),
+                             q4_rsin(m, pos, rope_half),
                              c->rope_type, rope_half);
 
                         /* KV store */
