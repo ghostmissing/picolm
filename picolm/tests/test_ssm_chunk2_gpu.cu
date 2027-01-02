@@ -10,6 +10,11 @@
  * for comparison with the old pipeline's ssm_chunk_rec profile slot (about 0.65 ms/token).
  * The launch loop below mirrors ssm2_chunked_dev() in backend_gpu_host_misc.cu.
  *
+ * The small-batch kernel (backend_gpu_ssm_small.cuh, used for n <= 8 by
+ * picolm_gpu_ssm_chunked_recurrence_dev) is checked against the same reference, and a
+ * call over T tokens must be bit-identical to T calls over one token each (it is the
+ * decode recurrence, run token by token).
+ *
  *   make test-ssm-chunk2-gpu && ./test_ssm_chunk2_gpu */
 #include <stdint.h>
 #include <cuda_runtime.h>
@@ -20,13 +25,14 @@
 #include <vector>
 #include <algorithm>
 #include "backend_gpu_ssm_chunk2.cuh"
+#include "backend_gpu_ssm_small.cuh"
 
 static uint32_t rs = 4711;
 static uint32_t rnd() { rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5; return rs; }
 static float frand() { return (rnd() % 20001) / 10000.0f - 1.0f; }
 static float urand() { return (rnd() % 10001) / 10000.0f; }
 
-static int run(int T, float gate_lo, const char *name, int bench) {
+static int run(int T, float gate_lo, const char *name, int bench, bool small = false) {
     const int D = SSM2_D, n_k = 16, n_v = 48, repeat = n_v / n_k, qk_dim = n_k * D;
     /* conv, gate and beta rows share one stride, as in the model, where xb_stride covers
      * the conv row (2*qk_dim + n_v*D); it was n_v*D + 64, shorter than a conv row, while
@@ -59,7 +65,13 @@ static int run(int T, float gate_lo, const char *name, int bench) {
     const size_t smem_pre = (size_t)SSM2_PRE_FLOATS * 4, smem_scan = (size_t)SSM2_SCAN_FLOATS * 4;
     cudaFuncSetAttribute((const void *)ssm2_chunk_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_scan);
 
+    auto launch_small = [&](int t0, int n) {
+        ssm_recurrence_small_kernel<SSM2_D><<<dim3(n_v, 1, D / 32), dim3(32, 4, 1)>>>(dstate, dconv + (size_t)t0 * conv_stride,
+            dalpha + (size_t)t0 * conv_stride, dbeta + (size_t)t0 * conv_stride, dxb2 + (size_t)t0 * xb2_stride, n,
+            conv_stride, conv_stride, xb2_stride, qk_dim, n_v, repeat);
+    };
     auto launch_all = [&]() {
+        if (small) { launch_small(0, T); return; }
         for (int g0 = 0; g0 < nc; g0 += 8) {
             const int ng = (nc - g0) < 8 ? (nc - g0) : 8;
             ssm2_chunk_pre_kernel<<<dim3(n_v, ng), SSM2_THREADS, smem_pre>>>(du, dwk, dkq, dcg, dconv, dalpha, dbeta, g0, T, xb2_stride, xb2_stride, qk_dim, n_v, repeat);
@@ -72,6 +84,20 @@ static int run(int T, float gate_lo, const char *name, int bench) {
     cudaError_t err = cudaGetLastError();
     std::vector<float> xb2((size_t)T * xb2_stride); cudaMemcpy(xb2.data(), dxb2, xb2.size()*4, cudaMemcpyDeviceToHost);
     cudaMemcpy(state.data(), dstate, state.size()*4, cudaMemcpyDeviceToHost);
+    size_t split_diff = 0;
+    if (small) {                          /* one call over T tokens == T one-token calls, bit for bit */
+        cudaMemcpy(dstate, state0.data(), state0.size()*4, cudaMemcpyHostToDevice);
+        cudaMemset(dxb2, 0xFF, (size_t)T * xb2_stride * 4);
+        for (int t = 0; t < T; t++) launch_small(t, 1);
+        cudaDeviceSynchronize();
+        if (err == cudaSuccess) err = cudaGetLastError();
+        std::vector<float> xb2s(xb2.size()), states(state.size());
+        cudaMemcpy(xb2s.data(), dxb2, xb2s.size()*4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(states.data(), dstate, states.size()*4, cudaMemcpyDeviceToHost);
+        for (int t = 0; t < T; t++) for (int i = 0; i < n_v * D; i++)
+            if (memcmp(&xb2s[(size_t)t*xb2_stride + i], &xb2[(size_t)t*xb2_stride + i], 4)) split_diff++;
+        for (size_t i = 0; i < state.size(); i++) if (memcmp(&states[i], &state[i], 4)) split_diff++;
+    }
 
     /* reference on a subset of heads */
     const int heads[4] = {0, 17, 31, 47};
@@ -100,9 +126,10 @@ static int run(int T, float gate_lo, const char *name, int bench) {
         for (int i = 0; i < D * D; i++) { err_st = std::max(err_st, fabs((double)state[(size_t)h*D*D+i] - S[i])); max_st = std::max(max_st, fabs(S[i])); }
     }
     const double rel_o = err_out / (max_out > 0 ? max_out : 1), rel_s = err_st / (max_st > 0 ? max_st : 1);
-    const int fail = err != cudaSuccess || bad || !(rel_o <= 1e-4) || !(rel_s <= 1e-4);
-    printf("%s %-22s T=%-5d out rel_err %.1e  state rel_err %.1e  nonfinite=%zu%s\n", fail ? "FAIL" : "ok  ", name, T, rel_o, rel_s, bad,
-           err != cudaSuccess ? cudaGetErrorString(err) : "");
+    const int fail = err != cudaSuccess || bad || split_diff || !(rel_o <= 1e-4) || !(rel_s <= 1e-4);
+    printf("%s %-22s T=%-5d out rel_err %.1e  state rel_err %.1e  nonfinite=%zu", fail ? "FAIL" : "ok  ", name, T, rel_o, rel_s, bad);
+    if (small) printf("  split_vs_whole_diff=%zu", split_diff);
+    printf("%s\n", err != cudaSuccess ? cudaGetErrorString(err) : "");
     if (bench) {
         cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
         launch_all(); cudaDeviceSynchronize();
@@ -127,6 +154,12 @@ int main(void) {
     f |= run(1000, -0.4f, "2 groups + tail", 0);
     f |= run(512,  -4.0f, "strong gating", 0);
     f |= run(86,   -0.4f, "bench chunk (86)", 1);
+    f |= run(8,    -0.4f, "chunked, 8 tokens", 1);
+    f |= run(1,    -0.4f, "small, 1 token", 0, true);
+    f |= run(3,    -0.4f, "small, 3 tokens", 0, true);
+    f |= run(8,    -0.4f, "small, 8 tokens", 1, true);
+    f |= run(8,    -4.0f, "small, strong gating", 0, true);
+    f |= run(8,   -60.0f, "small, gate < -50", 0, true);
     printf(f ? "FAILED\n" : "all ok\n");
     return f;
 }
