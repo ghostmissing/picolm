@@ -67,9 +67,34 @@ bound the per-position deviation. A deviation above the tolerance but within
 weights amplify ordinary rounding differences (for example decode-path
 activation quantization) more than trained weights do.
 
+A `gpu`, `gpu-ub37` or `gpu-hyb` miss is checked against a second GPU run,
+the oracle: the same binary with every int8 / fp16 matmul shortcut off
+(`PICOLM_H16_GEMM=0 PICOLM_H16_MIN=1000000 PICOLM_F16_GEMM=0
+PICOLM_NO_Q8_HMMA=1 PICOLM_NO_IMMA=1 PICOLM_FORCE_F32_MATMUL=1 PICOLM_NO_GEMV=1
+PICOLM_NO_IQ_GEMV=1`: float activations, float accumulation). The CPU
+reference runs every K-quant / IQ matmul on Q8_K or Q8_0 activations (up to
+~1% rounding per element), and in some cells (IQ3_S, IQ2_XS) the random net
+turns that into several percent of logit deviation. If the oracle misses the
+reference too, and the tested run is within `--noise-factor` of the
+reference's distance from the oracle (2x on the relative logit deviation, 4x
+on KL, which grows with its square; or within the tolerance of the oracle),
+the cell is `NOISE`: the reference cannot judge that path at this tolerance.
+Its resolution there is the oracle's distance from the reference: a
+deviation of that size (2-29% in the five IQ3_S / IQ2_XS cells that failed
+on a V100; a synthetic 5-10% logit error on top of the real run still read
+`NOISE`) is not seen. Before, those cells failed on every run and so told
+nothing either.
+A bug outside the matmuls that the oracle shares would also read as `NOISE`
+there; the K-quant cells (Q4_K, IQ4_NL) of the same architecture still catch
+it, since their reference is not noisy. `--noise-factor 0` turns the oracle
+off.
+
 Matrix values:
 
 - `PASS`, `FAIL`, `WARN` as above; `NAN` non-finite logits.
+- `NOISE` a GPU logit miss explained by the CPU reference's int8 activation
+  rounding (see the oracle above; the numbers are in the reason). Not counted
+  as a failure.
 - `ERR` the test run crashed, timed out or exited non-zero (counted as a failure).
 - `n/a` the path does not apply: spec is disabled for the architecture (the
   reason is in `results.json`), or the GPU run fell back to the CPU.
