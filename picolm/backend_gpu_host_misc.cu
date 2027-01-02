@@ -1183,9 +1183,9 @@ ensure_attn_fa2_shared_mem(size_t bytes) {
  * no reduce_sh buffer (reduction is warp-local now), so this is 1KB+8B
  * smaller for the same head_dim/tile_q -- more headroom before the
  * dynamic-shared-memory opt-in kicks in. */
-/* Volta tensor-core attention prefill: has_hmma, head_dim 128, F16/Q8_0/Q4_0 KV
- * cache. PICOLM_NO_ATTN_HMMA=1 (or PICOLM_FORCE_SCALAR_ATTN) keeps the scalar kernels. */
-static int picolm_gpu_attn_hmma(const gpu_device_ctx_t *ctx, int n_tokens, int head_dim, int kv_type) {
+/* Volta tensor-core attention prefill: has_hmma, head_dim 128/256, F16/Q8_0/Q4_0 K and V
+ * cache (each its own format). PICOLM_NO_ATTN_HMMA=1 (or PICOLM_FORCE_SCALAR_ATTN) keeps the scalar kernels. */
+static int picolm_gpu_attn_hmma(const gpu_device_ctx_t *ctx, int n_tokens, int head_dim, int kv_type, int kv_type_v) {
     static int off = -1;
     if (off < 0) off = getenv("PICOLM_NO_ATTN_HMMA") || getenv("PICOLM_FORCE_SCALAR_ATTN");
     /* Any n_tokens > 1: it was >= 64, which sent every chat turn (a few dozen
@@ -1193,7 +1193,7 @@ static int picolm_gpu_attn_hmma(const gpu_device_ctx_t *ctx, int n_tokens, int h
      * 8.8 ms per layer for 27 tokens at position 2048 on Cydonia-24B, against
      * 0.38 for this one (make test-attn-hmma-gpu has those shapes). */
     return !off && ctx->has_hmma && n_tokens >= 2 && (head_dim == 128 || head_dim == 256) &&
-           kv_type >= 0 && kv_type <= 2;
+           kv_type >= 0 && kv_type <= 2 && kv_type_v >= 0 && kv_type_v <= 2;
 }
 
 /* Launch the Volta tensor-core prefill attention for head_dim 128 (static
@@ -1202,13 +1202,14 @@ static int picolm_gpu_attn_hmma(const gpu_device_ctx_t *ctx, int n_tokens, int h
 static int attn_hmma_launch(gpu_device_ctx_t *ctx, int head_dim, dim3 grid, float *out, const float *q,
                             const uint16_t *kk, const uint16_t *vv, int layer_ordinal, int start_pos, int n_tokens,
                             int n_heads, int n_kv_heads, int max_seq_len, size_t pos_b, size_t head_b, size_t head_vb,
-                            int n_swa, int kv_type) {
-    if (picolm_gpu_attention_prefill_gqa_launch(ctx->stream, ctx->device, out, q, kk, vv, layer_ordinal, start_pos,
+                            int n_swa, int kv_type, size_t pos_vb, int kv_type_v) {
+    /* The GQA kernel reads K and V in one shared format and row stride: a mixed cache takes the hmma kernels. */
+    if (kv_type == kv_type_v && pos_vb == pos_b && picolm_gpu_attention_prefill_gqa_launch(ctx->stream, ctx->device, out, q, kk, vv, layer_ordinal, start_pos,
             n_tokens, n_heads, n_kv_heads, head_dim, max_seq_len, pos_b, head_b, head_vb, n_swa, kv_type))
         return gpu_ok(gpuGetLastError(), "attn prefill gqa");
     if (head_dim == 128) {
         picolm_gpu_attention_prefill_hmma_kernel<<<grid, 128, 0, ctx->stream>>>(out, q, kk, vv, layer_ordinal, start_pos,
-            n_tokens, n_heads, n_kv_heads, max_seq_len, pos_b, head_b, head_vb, n_swa, kv_type);
+            n_tokens, n_heads, n_kv_heads, max_seq_len, pos_b, head_b, head_vb, n_swa, kv_type, pos_vb, kv_type_v);
     } else {
         static int cfg[16];
         const size_t sm = picolm_attn_hmma_smem(256);
@@ -1222,7 +1223,7 @@ static int attn_hmma_launch(gpu_device_ctx_t *ctx, int head_dim, dim3 grid, floa
             cfg[d] = 1;
         }
         picolm_gpu_attention_prefill_hmma_kernel_t<256><<<grid, 128, sm, ctx->stream>>>(out, q, kk, vv, layer_ordinal,
-            start_pos, n_tokens, n_heads, n_kv_heads, max_seq_len, pos_b, head_b, head_vb, n_swa, kv_type);
+            start_pos, n_tokens, n_heads, n_kv_heads, max_seq_len, pos_b, head_b, head_vb, n_swa, kv_type, pos_vb, kv_type_v);
     }
     return gpu_ok(gpuGetLastError(), "attn prefill hmma");
 }
@@ -1327,8 +1328,6 @@ picolm_gpu_attention_prefill(float *xb_out, const float *q_host,
                    &kv_pos_stride_bytes, &kv_head_stride_bytes, &kv_type);
     kv_strides_for(device, 0, n_kv_heads, head_dim,
                    &kv_pos_stride_v_bytes, &kv_head_stride_v_bytes, &kv_type_v);
-    (void)kv_pos_stride_v_bytes;
-    (void)kv_type_v;   /* K and V share the block format in every kernel below */
 
     /* Try FA2 (tensor core) kernel when available (NVIDIA IMMA only) */
     int use_fa2 = ctx->has_imma && n_tokens >= 64 && !getenv("PICOLM_FORCE_SCALAR_ATTN");
@@ -1350,19 +1349,21 @@ picolm_gpu_attention_prefill(float *xb_out, const float *q_host,
                 ctx->y, ctx->x,
                 g_kv_k_dev[device], g_kv_v_dev[device],
                 layer_ordinal, start_pos, n_tokens, n_heads, n_kv_heads, head_dim, max_seq_len,
-                kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_swa, kv_type);
+                kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_swa, kv_type,
+                kv_pos_stride_v_bytes, kv_type_v);
             if (!gpu_ok(gpuGetLastError(), "attn prefill fa2 (host)")) return 0;
         } else {
             use_fa2 = 0;
         }
     }
 
-    if (!use_fa2 && picolm_gpu_attn_hmma(ctx, n_tokens, head_dim, kv_type)) {
+    if (!use_fa2 && picolm_gpu_attn_hmma(ctx, n_tokens, head_dim, kv_type, kv_type_v)) {
         gpu_dispatch_print("attn_prefill_hmma_host");
         dim3 grid((unsigned)n_heads, (unsigned)((n_tokens + 63) / 64), 1);
         if (!attn_hmma_launch(ctx, head_dim, grid, ctx->y, ctx->x, g_kv_k_dev[device], g_kv_v_dev[device],
                 layer_ordinal, start_pos, n_tokens, n_heads, n_kv_heads, max_seq_len,
-                kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_swa, kv_type)) return 0;
+                kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_swa, kv_type,
+                kv_pos_stride_v_bytes, kv_type_v)) return 0;
         use_fa2 = 1;   /* done: skip the scalar kernels below */
     }
 
@@ -1395,7 +1396,8 @@ picolm_gpu_attention_prefill(float *xb_out, const float *q_host,
                     ctx->y, ctx->x,
                     g_kv_k_dev[device], g_kv_v_dev[device],
                     layer_ordinal, start_pos, n_tokens, n_heads, n_kv_heads, head_dim, max_seq_len,
-                    kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, tile_q, n_swa, kv_type);
+                    kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, tile_q, n_swa, kv_type,
+                    kv_pos_stride_v_bytes, kv_type_v);
             } else
 #endif
             {
@@ -1405,7 +1407,8 @@ picolm_gpu_attention_prefill(float *xb_out, const float *q_host,
                     ctx->y, ctx->x,
                     g_kv_k_dev[device], g_kv_v_dev[device],
                     layer_ordinal, start_pos, n_tokens, n_heads, n_kv_heads, head_dim, max_seq_len,
-                    kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, tile_q, n_swa, kv_type);
+                    kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, tile_q, n_swa, kv_type,
+                    kv_pos_stride_v_bytes, kv_type_v);
             }
         } else {
             gpu_dispatch_print("attn_prefill_scalar_host");
@@ -1422,7 +1425,8 @@ picolm_gpu_attention_prefill(float *xb_out, const float *q_host,
                 ctx->y, ctx->x,
                 g_kv_k_dev[device], g_kv_v_dev[device],
                 layer_ordinal, start_pos, n_tokens, n_heads, n_kv_heads, head_dim, max_seq_len,
-                kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, tile_q, n_swa, kv_type);
+                kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, tile_q, n_swa, kv_type,
+                    kv_pos_stride_v_bytes, kv_type_v);
         }
     }
 
@@ -1457,15 +1461,14 @@ attn_prefill_dev_impl(float *xb_out_dev, const float *q_dev,
                    &kv_pos_stride_bytes, &kv_head_stride_bytes, &kv_type);
     kv_strides_for(device, 0, n_kv_heads, head_dim,
                    &kv_pos_stride_v_bytes, &kv_head_stride_v_bytes, &kv_type_v);
-    /* FA3 (above) honours V's own strides and type. The FA2 / warpgrp / hmma
-     * kernels below still assume K and V share one block format and K's pos
-     * stride, so K/V-mixed caches are only correct through FA3. */
+    /* Every prefill kernel below (FA3, FA2, hmma, warpgrp, scalar) takes V's own
+     * row stride and block format, so K/V-mixed caches (-ctk q8_0 -ctv f16) work
+     * on all of them; only the GQA kernel inside attn_hmma_launch needs K and V
+     * in one format and steps aside otherwise. */
     if (kvs_active(device))
         return kvs_attn_prefill(xb_out_dev, q_dev, layer_ordinal, start_pos, n_tokens, n_heads, n_kv_heads, head_dim,
                                 max_seq_len, ctx, device, n_swa, kv_pos_stride_bytes, kv_head_stride_bytes,
                                 kv_pos_stride_v_bytes, kv_head_stride_v_bytes, kv_type, kv_type_v);
-    (void)kv_pos_stride_v_bytes;
-    (void)kv_type_v;
 
     /* FA3 first: tensor-core QK^T AND P@V with O in registers, so it covers
      * head_dim=256 (Qwen3.5/3.6) where FA2 cannot fit and the fallback is the
@@ -1536,18 +1539,20 @@ attn_prefill_dev_impl(float *xb_out_dev, const float *q_dev,
                 xb_out_dev, q_dev,
                 g_kv_k_dev[device], g_kv_v_dev[device],
                 layer_ordinal, start_pos, n_tokens, n_heads, n_kv_heads, head_dim, max_seq_len,
-                kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_swa, kv_type);
+                kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_swa, kv_type,
+                kv_pos_stride_v_bytes, kv_type_v);
             if (!gpu_ok(gpuGetLastError(), "attn prefill fa2 (dev)")) return 0;
             return 1;
         }
     }
 
-    if (picolm_gpu_attn_hmma(ctx, n_tokens, head_dim, kv_type)) {
+    if (picolm_gpu_attn_hmma(ctx, n_tokens, head_dim, kv_type, kv_type_v)) {
         gpu_dispatch_print("attn_prefill_hmma_dev");
         dim3 grid((unsigned)n_heads, (unsigned)((n_tokens + 63) / 64), 1);
         if (!attn_hmma_launch(ctx, head_dim, grid, xb_out_dev, q_dev, g_kv_k_dev[device], g_kv_v_dev[device],
                 layer_ordinal, start_pos, n_tokens, n_heads, n_kv_heads, max_seq_len,
-                kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_swa, kv_type)) return 0;
+                kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, n_swa, kv_type,
+                kv_pos_stride_v_bytes, kv_type_v)) return 0;
         return 1;
     }
 
@@ -1571,7 +1576,8 @@ attn_prefill_dev_impl(float *xb_out_dev, const float *q_dev,
                 xb_out_dev, q_dev,
                 g_kv_k_dev[device], g_kv_v_dev[device],
                 layer_ordinal, start_pos, n_tokens, n_heads, n_kv_heads, head_dim, max_seq_len,
-                kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, tile_q, n_swa, kv_type);
+                kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, tile_q, n_swa, kv_type,
+                    kv_pos_stride_v_bytes, kv_type_v);
             if (!gpu_ok(gpuGetLastError(), "attn prefill warpgrp dot2 (dev)")) return 0;
             return 1;
         }
@@ -1582,7 +1588,8 @@ attn_prefill_dev_impl(float *xb_out_dev, const float *q_dev,
             xb_out_dev, q_dev,
             g_kv_k_dev[device], g_kv_v_dev[device],
             layer_ordinal, start_pos, n_tokens, n_heads, n_kv_heads, head_dim, max_seq_len,
-            kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, tile_q, n_swa, kv_type);
+            kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, tile_q, n_swa, kv_type,
+                    kv_pos_stride_v_bytes, kv_type_v);
         if (!gpu_ok(gpuGetLastError(), "attn prefill warpgrp (dev)")) return 0;
         return 1;
     }
@@ -1602,7 +1609,8 @@ attn_prefill_dev_impl(float *xb_out_dev, const float *q_dev,
         xb_out_dev, q_dev,
         g_kv_k_dev[device], g_kv_v_dev[device],
         layer_ordinal, start_pos, n_tokens, n_heads, n_kv_heads, head_dim, max_seq_len,
-        kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, tile_q, n_swa, kv_type);
+        kv_pos_stride_bytes, kv_head_stride_bytes, kv_head_stride_v_bytes, tile_q, n_swa, kv_type,
+                    kv_pos_stride_v_bytes, kv_type_v);
     if (!gpu_ok(gpuGetLastError(), "attn prefill (dev)")) return 0;
     return 1;
 }
