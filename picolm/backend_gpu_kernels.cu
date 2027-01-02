@@ -1207,6 +1207,112 @@ int picolm_q8_0_gemv_mc_launch(gpuStream_t stream, float *y, const int8_t *xq, c
     return 1;
 }
 
+/* ---- Q4_0 GEMV, S = 1..PICOLM_KQ_GEMV_MC_MAX activation rows ----
+ * Q4_0 weights against Q8_0 activations (vec_dot_q4_0_q8_0), for GPUs without
+ * the IMMA tile path (Volta): decode (S=1), speculative verify and short
+ * chunks. The thread split of picolm_q8_0_gemv_mc: GEMV_THREADS_PER_BLK
+ * threads per 32-value block, each taking 8 values (thread t: nibbles
+ * (t & 1) * 8 .. +7, low for t < 2, high otherwise, = values 8t .. 8t+7).
+ * The decode path is the NC = 1 instance, so column c of an S-row pass equals
+ * the S=1 GEMV on row c bit for bit. xq/xd are the [S][I] / [S][I/32] panels
+ * of picolm_quantize_q8_0; y[c * y_stride + o]. */
+template <int NC, int R>
+__global__ void __launch_bounds__(32 * GEMV_WARPS)
+picolm_q4_0_gemv_mc(float *y, const int8_t *xq, const float *xd,
+                    const void *weights, int I, int O, int row_bytes, int y_stride) {
+    const int o0 = (int)gpuBlockIdx_x * R;
+    if (o0 >= O) return;
+    const int lane = (int)(gpuThreadIdx_x & 31);
+    const int warp = (int)(gpuThreadIdx_x >> 5);
+    const int tid  = warp * 32 + lane;
+    const int n_blocks = I / 32;
+    const int kbx0 = tid / GEMV_THREADS_PER_BLK;
+    const int t4   = tid % GEMV_THREADS_PER_BLK;
+    const int kqs  = GEMV_VDR * t4;
+    const int qoff = 2 + 8 * (t4 & 1), shift = 4 * (t4 >> 1);
+    const uint8_t *wrow[R];
+#pragma unroll
+    for (int r = 0; r < R; r++)
+        wrow[r] = (const uint8_t *)weights + (size_t)(o0 + r < O ? o0 + r : O - 1) * row_bytes;
+
+    float sumf[R][NC];
+#pragma unroll
+    for (int r = 0; r < R; r++)
+#pragma unroll
+        for (int c = 0; c < NC; c++) sumf[r][c] = 0.0f;
+
+    for (int kbx = kbx0; kbx < n_blocks; kbx += GEMV_BLOCKS_PER_ITER) {
+        float wd[R];
+        int wv[R][2];
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const uint8_t *b = wrow[r] + (size_t)kbx * GPU_BLOCK_Q4_0_SIZE;
+            wd[r] = gpu_fp16_to_fp32((uint16_t)(b[0] | ((uint16_t)b[1] << 8)));
+            wv[r][0] = (gemv_get_int_b2((const int8_t *)(b + qoff), 0) >> shift) & 0x0F0F0F0F;
+            wv[r][1] = (gemv_get_int_b2((const int8_t *)(b + qoff), 1) >> shift) & 0x0F0F0F0F;
+        }
+#pragma unroll
+        for (int c = 0; c < NC; c++) {
+            const int2 xv = *(const int2 *)(xq + (size_t)c * I + (size_t)kbx * 32 + 4 * kqs);
+            const float xdv = xd[(size_t)c * n_blocks + kbx];
+            /* (q - 8) . a = q . a - 8 * sum(a) */
+            const int m = 8 * gpu_dot4_i8_packed(0x01010101, xv.y, gpu_dot4_i8_packed(0x01010101, xv.x, 0));
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                const int acc = gpu_dot4_i8_packed(wv[r][1], xv.y, gpu_dot4_i8_packed(wv[r][0], xv.x, 0)) - m;
+                sumf[r][c] += wd[r] * xdv * (float)acc;
+            }
+        }
+    }
+
+    __shared__ float red[R * NC][GEMV_WARPS > 1 ? GEMV_WARPS - 1 : 1][32];
+    if (warp > 0) {
+#pragma unroll
+        for (int r = 0; r < R; r++)
+#pragma unroll
+            for (int c = 0; c < NC; c++) red[r * NC + c][warp - 1][lane] = sumf[r][c];
+    }
+    gpuSyncthreads();
+    if (warp > 0) return;
+#pragma unroll
+    for (int r = 0; r < R; r++)
+#pragma unroll
+    for (int c = 0; c < NC; c++) {
+        float s = sumf[r][c];
+        for (int w = 0; w < GEMV_WARPS - 1; w++) s += red[r * NC + c][w][lane];
+        for (int off = 16; off > 0; off >>= 1) s += gpuShflXorSync(0xFFFFFFFFu, s, off);
+        if (lane == 0 && o0 + r < O) y[(size_t)c * y_stride + o0 + r] = s;
+    }
+}
+
+template <int NC>
+static void q4_0_gemv_mc_go(gpuStream_t stream, int R, float *y, const int8_t *xq, const float *xd,
+                            const void *weights, int I, int O, int row_bytes, int y_stride) {
+    const dim3 block(32 * GEMV_WARPS);
+    if (R == 1)
+        picolm_q4_0_gemv_mc<NC, 1><<<dim3((unsigned)O), block, 0, stream>>>(y, xq, xd, weights, I, O, row_bytes, y_stride);
+    else
+        picolm_q4_0_gemv_mc<NC, 2><<<dim3((unsigned)((O + 1) / 2)), block, 0, stream>>>(y, xq, xd, weights, I, O, row_bytes, y_stride);
+}
+
+int picolm_q4_0_gemv_mc_launch(gpuStream_t stream, float *y, const int8_t *xq, const float *xd,
+                               const void *weights, int S, int I, int O, int row_bytes, int y_stride) {
+    if (S < 1 || S > PICOLM_KQ_GEMV_MC_MAX || I % 32 != 0 || O < 1) return 0;
+    const int R = S >= 3 ? 2 : 1;
+    switch (S) {
+    case 1: q4_0_gemv_mc_go<1>(stream, 1, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    case 2: q4_0_gemv_mc_go<2>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    case 3: q4_0_gemv_mc_go<3>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    case 4: q4_0_gemv_mc_go<4>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    case 5: q4_0_gemv_mc_go<5>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    case 6: q4_0_gemv_mc_go<6>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    case 7: q4_0_gemv_mc_go<7>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    default: q4_0_gemv_mc_go<8>(stream, R, y, xq, xd, weights, I, O, row_bytes, y_stride); break;
+    }
+    return 1;
+}
+
+
 /* ================================================================
  * K-quant GEMV (decode, S=1) against Q8_K activations
  * ================================================================
@@ -2002,6 +2108,161 @@ picolm_q2_K_gemv(float *y,
     for (int off = 16; off > 0; off >>= 1)
         sumf += gpuShflXorSync(0xFFFFFFFFu, sumf, off);
     if (lane == 0) y[o] = sumf;
+}
+
+
+/* ---- Q2_K / Q3_K GEMV over a few activation rows (S = 2..PICOLM_KQ_GEMV_MC_MAX) ----
+ * Speculative verify and short chunks (2..8 tokens) through Q2_K / Q3_K
+ * weights. The block-per-row decode kernels above with NC accumulators: every
+ * thread decodes its 16 weights of a super-block once and dots them with the
+ * NC Q8_K activation rows ([S][I] / [S][I/256] / [S][I/16] panels of
+ * picolm_quantize_q8_K). R weight rows per block share each activation load.
+ * Same thread split, super-block order, float expressions and block reduction
+ * per row as picolm_q2_K_gemv / picolm_q3_K_gemv, so column c equals the
+ * decode GEMV on row c bit for bit. y[c * ys + o]. */
+template <int Q3, int NC, int R>
+__global__ void __launch_bounds__(32 * GEMV_WARPS)
+picolm_q23_K_gemv_mc(float *y, const int8_t *xq, const float *xd, const int16_t *xbsums,
+                     const void *weights, int I, int O, int row_bytes, int ys) {
+    const int o0 = (int)gpuBlockIdx_x * R;
+    if (o0 >= O) return;
+    const int lane = (int)(gpuThreadIdx_x & 31);
+    const int warp = (int)(gpuThreadIdx_x >> 5);
+    const int tid  = warp * 32 + lane;
+    const int n_super = I / 256;
+    const int bsz = Q3 ? GPU_BLOCK_Q3_K_SIZE : GPU_BLOCK_Q2_K_SIZE;
+    const uint8_t *wrow[R];
+#pragma unroll
+    for (int r = 0; r < R; r++)
+        wrow[r] = (const uint8_t *)weights + (size_t)(o0 + r < O ? o0 + r : O - 1) * row_bytes;
+
+    const int sb0 = tid / Q3K_SUBS_PER_SB;
+    const int sub = tid % Q3K_SUBS_PER_SB;
+    const int stride = (GEMV_WARPS * 32) / Q3K_SUBS_PER_SB;
+    /* sub-block geometry, as in the decode kernels */
+    const int chunk = sub >> 3, w = sub & 7, j = w >> 1, half = w & 1, shift = 2 * j;
+    const int qoff = (Q3 ? 32 : 16) + chunk * 32 + (half ? 16 : 0);
+    const uint8_t mbit = (uint8_t)(1u << (chunk * 4 + j));
+
+    float sumf[R][NC];
+#pragma unroll
+    for (int r = 0; r < R; r++)
+#pragma unroll
+        for (int c = 0; c < NC; c++) sumf[r][c] = 0.0f;
+
+    for (int sb = sb0; sb < n_super; sb += stride) {
+        int wv[R][4], scale[R], minv[R];
+        float dr[R], dmr[R];
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const uint8_t *wb = wrow[r] + (size_t)sb * bsz;
+            const uint8_t *qrun = wb + qoff;
+            if (Q3) {
+                const uint8_t *hrun = wb + (half ? 16 : 0);
+                dr[r] = gpu_fp16_to_fp32((uint16_t)(wb[108] | ((uint16_t)wb[109] << 8)));
+                dmr[r] = 0.0f;
+                scale[r] = gemv_q3k_scale(wb + 96, sub);
+                minv[r] = 0;
+#pragma unroll
+                for (int l = 0; l < 16; l += 4) {
+                    int8_t w4[4];
+                    for (int t = 0; t < 4; t++) {
+                        int v = (qrun[l + t] >> shift) & 3;
+                        if (!(hrun[l + t] & mbit)) v -= 4;
+                        w4[t] = (int8_t)v;
+                    }
+                    memcpy(&wv[r][l >> 2], w4, 4);
+                }
+            } else {
+                dr[r]  = gpu_fp16_to_fp32((uint16_t)(wb[80] | ((uint16_t)wb[81] << 8)));
+                dmr[r] = gpu_fp16_to_fp32((uint16_t)(wb[82] | ((uint16_t)wb[83] << 8)));
+                const uint8_t sc = wb[sub];
+                scale[r] = (int)(sc & 0xF);
+                minv[r]  = (int)(sc >> 4);
+#pragma unroll
+                for (int l = 0; l < 16; l += 4) {
+                    int8_t w4[4];
+                    for (int t = 0; t < 4; t++)
+                        w4[t] = (int8_t)((qrun[l + t] >> shift) & 3);
+                    memcpy(&wv[r][l >> 2], w4, 4);
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; c++) {
+            const int8_t *q8 = xq + (size_t)c * I + (size_t)sb * 256 + (size_t)sub * 16;
+            int a[4];
+#pragma unroll
+            for (int l = 0; l < 4; l++) a[l] = gemv_get_int_b2(q8 + 4 * l, 0);
+            const float xdv = xd[(size_t)c * n_super + sb];
+            const float bs = Q3 ? 0.0f : (float)xbsums[((size_t)c * n_super + sb) * 16 + sub];
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                int acc = 0;
+#pragma unroll
+                for (int l = 0; l < 4; l++) acc = gpu_dot4_i8_packed(wv[r][l], a[l], acc);
+                if (Q3) {
+                    const float d = xdv * dr[r];
+                    sumf[r][c] += d * (float)scale[r] * (float)acc;
+                } else {
+                    const float d = xdv * dr[r], dmin = xdv * dmr[r];
+                    sumf[r][c] += scale[r] * d * (float)acc;
+                    sumf[r][c] -= dmin * (float)minv[r] * bs;
+                }
+            }
+        }
+    }
+
+    __shared__ float red[R * NC][GEMV_WARPS > 1 ? GEMV_WARPS - 1 : 1][32];
+    if (warp > 0) {
+#pragma unroll
+        for (int r = 0; r < R; r++)
+#pragma unroll
+            for (int c = 0; c < NC; c++) red[r * NC + c][warp - 1][lane] = sumf[r][c];
+    }
+    gpuSyncthreads();
+    if (warp > 0) return;
+#pragma unroll
+    for (int r = 0; r < R; r++)
+#pragma unroll
+    for (int c = 0; c < NC; c++) {
+        float s = sumf[r][c];
+        for (int w2 = 0; w2 < GEMV_WARPS - 1; w2++) s += red[r * NC + c][w2][lane];
+        for (int off = 16; off > 0; off >>= 1) s += gpuShflXorSync(0xFFFFFFFFu, s, off);
+        if (lane == 0 && o0 + r < O) y[(size_t)c * ys + o0 + r] = s;
+    }
+}
+
+template <int NC>
+static void q23_gemv_mc_go(int q3, int R, gpuStream_t stream, float *y, const int8_t *xq, const float *xd,
+                           const int16_t *xbsums, const void *weights, int I, int O, int row_bytes, int ys) {
+    const dim3 block(32 * GEMV_WARPS);
+    const dim3 grid1((unsigned)O), grid2((unsigned)((O + 1) / 2));
+    if (q3) {
+        if (R == 2) picolm_q23_K_gemv_mc<1, NC, 2><<<grid2, block, 0, stream>>>(y, xq, xd, xbsums, weights, I, O, row_bytes, ys);
+        else        picolm_q23_K_gemv_mc<1, NC, 1><<<grid1, block, 0, stream>>>(y, xq, xd, xbsums, weights, I, O, row_bytes, ys);
+    } else {
+        if (R == 2) picolm_q23_K_gemv_mc<0, NC, 2><<<grid2, block, 0, stream>>>(y, xq, xd, xbsums, weights, I, O, row_bytes, ys);
+        else        picolm_q23_K_gemv_mc<0, NC, 1><<<grid1, block, 0, stream>>>(y, xq, xd, xbsums, weights, I, O, row_bytes, ys);
+    }
+}
+
+int picolm_q23_K_gemv_mc_launch(int which, gpuStream_t stream, float *y, const int8_t *xq, const float *xd,
+                                const int16_t *xbsums, const void *weights, int S, int I, int O,
+                                int row_bytes, int ys) {
+    if ((which != 2 && which != 3) || S < 2 || S > PICOLM_KQ_GEMV_MC_MAX || I % 256 != 0 || O < 1 ||
+        (which == 2 && !xbsums)) return 0;
+    const int q3 = which == 3, R = S >= 3 ? 2 : 1;
+    switch (S) {
+    case 2: q23_gemv_mc_go<2>(q3, R, stream, y, xq, xd, xbsums, weights, I, O, row_bytes, ys); break;
+    case 3: q23_gemv_mc_go<3>(q3, R, stream, y, xq, xd, xbsums, weights, I, O, row_bytes, ys); break;
+    case 4: q23_gemv_mc_go<4>(q3, R, stream, y, xq, xd, xbsums, weights, I, O, row_bytes, ys); break;
+    case 5: q23_gemv_mc_go<5>(q3, R, stream, y, xq, xd, xbsums, weights, I, O, row_bytes, ys); break;
+    case 6: q23_gemv_mc_go<6>(q3, R, stream, y, xq, xd, xbsums, weights, I, O, row_bytes, ys); break;
+    case 7: q23_gemv_mc_go<7>(q3, R, stream, y, xq, xd, xbsums, weights, I, O, row_bytes, ys); break;
+    default: q23_gemv_mc_go<8>(q3, R, stream, y, xq, xd, xbsums, weights, I, O, row_bytes, ys); break;
+    }
+    return 1;
 }
 
 
