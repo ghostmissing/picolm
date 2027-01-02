@@ -21,6 +21,9 @@
 #include "qwen_tokenize.h"
 #include "http_body.h"
 #include "spec_decode.h"
+#ifdef PICOLM_VISION
+#include "vision_input.h"
+#endif
 #ifdef PICOLM_VIZ
 #include "viz.h"
 #endif
@@ -714,6 +717,12 @@ static struct _server_state {
     /* Speculative decoding (--spec), created once at startup. Used by
      * greedy requests without a grammar; the others decode as before. */
     spec_engine_t *spec;
+
+#ifdef PICOLM_VISION
+    picolm_vision *vision;                /* --mmproj, loaded once; NULL = no image input */
+    mm_cache_t vision_cache;              /* embeddings of the last request's images */
+    int mm_vs, mm_ve;                     /* <|vision_start|>, <|vision_end|> token ids */
+#endif
 
 #ifdef PICOLM_VIZ
     int viz_initialized;                  /* 1 if viz_init succeeded */
@@ -1956,7 +1965,11 @@ static void handle_props(SOCKET sock) {
 
     /* Modalities */
     cJSON *modalities = cJSON_CreateObject();
+#ifdef PICOLM_VISION
+    cJSON_AddBoolToObject(modalities, "vision", srv.vision != NULL);
+#else
     cJSON_AddBoolToObject(modalities, "vision", 0);
+#endif
     cJSON_AddBoolToObject(modalities, "audio", 0);
     cJSON_AddItemToObject(root, "modalities", modalities);
 
@@ -2127,6 +2140,14 @@ static int slot_restore_file(const char *full_path, double *out_ms) {
         memcpy(srv.last_prompt_tokens, restored_tokens, (size_t)n_restored * sizeof(int));
         srv.last_prompt_len = n_restored;
         free(restored_tokens);
+#ifdef PICOLM_VISION
+        /* The file does not record which images its image rows came from:
+         * reuse it only up to its first image. */
+        if (srv.vision) {
+            for (int i = 0; i < srv.last_prompt_len; i++)
+                if (srv.last_prompt_tokens[i] == srv.mm_vs) { srv.last_prompt_len = i; break; }
+        }
+#endif
     } else {
         srv.last_prompt_len = 0;
     }
@@ -3848,6 +3869,85 @@ static const unsigned char *dry_breaker_mask(const cJSON *req, const sampling_pa
     return mask;
 }
 
+#ifdef PICOLM_VISION
+/* Cut the reusable KV prefix (srv.last_prompt_len) at the first slot whose
+ * image differs between the previous request (prev) and the images now
+ * registered. Same images at the same slots keep their KV rows. */
+static void mm_limit_cache(const model_t *model, const qwen4_image_t *prev, int n_prev) {
+    const int lim = qwen4_images_valid_upto(model, prev, n_prev);
+    if (lim < srv.last_prompt_len) {
+        fprintf(stderr, "[server] image change: KV reuse limited to %d tokens\n", lim);
+        srv.last_prompt_len = lim;
+    }
+}
+
+/* OpenAI typed content: turn every message whose "content" is an array of
+ * parts into a plain string. Text parts are concatenated as-is (what the
+ * Qwen chat template does with them); each image_url part becomes MM_MARKER
+ * and its data: URL is decoded into imgs[]. Only base64 data: URLs are
+ * accepted (the server never fetches remote URLs). Returns the number of
+ * images, or -1 with a message in err. */
+static int mm_flatten_messages(cJSON *messages, mm_image_t *imgs, int max_imgs,
+                               char *err, size_t errlen) {
+    int n_imgs = 0;
+    const int n = cJSON_GetArraySize(messages);
+    for (int i = 0; i < n; i++) {
+        cJSON *msg = cJSON_GetArrayItem(messages, i);
+        cJSON *content = msg ? cJSON_GetObjectItem(msg, "content") : NULL;
+        if (!content || !cJSON_IsArray(content)) continue;
+        chat_buf_t b; cb_init(&b);
+        if (!b.buf) { snprintf(err, errlen, "out of memory"); return -1; }
+        const int np = cJSON_GetArraySize(content);
+        for (int j = 0; j < np; j++) {
+            cJSON *part = cJSON_GetArrayItem(content, j);
+            const char *type = cJSON_GetStringValue(cJSON_GetObjectItem(part, "type"));
+            if (!type) continue;
+            if (strcmp(type, "text") == 0) {
+                cJSON *t = cJSON_GetObjectItem(part, "text");
+                if (t && cJSON_IsString(t)) cb_append_json(&b, t);
+            } else if (strcmp(type, "image_url") == 0) {
+                cJSON *iu = cJSON_GetObjectItem(part, "image_url");
+                const char *url = cJSON_IsString(iu) ? iu->valuestring
+                                : cJSON_GetStringValue(cJSON_GetObjectItem(iu, "url"));
+                if (n_imgs >= max_imgs) {
+                    snprintf(err, errlen, "at most %d images per request", max_imgs);
+                    free(cb_release(&b, NULL)); return -1;
+                }
+                const char *comma = url && strncmp(url, "data:", 5) == 0 ? strchr(url, ',') : NULL;
+                if (!comma || (size_t)(comma - url) < 7 || memcmp(comma - 7, ";base64", 7) != 0) {
+                    snprintf(err, errlen, "image_url must be a base64 data: URL");
+                    free(cb_release(&b, NULL)); return -1;
+                }
+                size_t raw_len = 0;
+                uint8_t *raw = picolm_base64_decode(comma + 1, strlen(comma + 1), &raw_len);
+                if (!raw) {
+                    snprintf(err, errlen, "image %d: invalid base64", n_imgs + 1);
+                    free(cb_release(&b, NULL)); return -1;
+                }
+                char derr[256] = "";
+                mm_image_t *im = &imgs[n_imgs];
+                im->rgb = picolm_vision_decode_image(raw, raw_len, &im->w, &im->h, derr, sizeof(derr));
+                free(raw);
+                if (!im->rgb) {
+                    snprintf(err, errlen, "image %d: %s", n_imgs + 1, derr);
+                    free(cb_release(&b, NULL)); return -1;
+                }
+                n_imgs++;
+                cb_append(&b, MM_MARKER);
+            } else {
+                snprintf(err, errlen, "unsupported content part type '%s'", type);
+                free(cb_release(&b, NULL)); return -1;
+            }
+        }
+        char *flat = cb_release(&b, NULL);
+        if (!flat) { snprintf(err, errlen, "out of memory"); return -1; }
+        cJSON_ReplaceItemInObject(msg, "content", cJSON_CreateString(flat));
+        free(flat);
+    }
+    return n_imgs;
+}
+#endif
+
 /* ---- Endpoint: POST /v1/completions and /v1/chat/completions ---- */
 
 static void handle_completion(SOCKET sock, const char *request_body, int is_chat) {
@@ -3887,6 +3987,10 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
      * 0) while still writing the resulting cache. */
     int cache_prompt = 1;
     char *model_name = NULL;
+#ifdef PICOLM_VISION
+    mm_image_t mm_imgs[MM_MAX_IMAGES];
+    int n_mm = 0;
+#endif
 
     if (is_chat) {
         cJSON *messages = cJSON_GetObjectItem(req, "messages");
@@ -3895,6 +3999,24 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
             cJSON_Delete(req);
             return;
         }
+#ifdef PICOLM_VISION
+        {
+            char merr[384] = "";
+            n_mm = mm_flatten_messages(messages, mm_imgs, MM_MAX_IMAGES, merr, sizeof(merr));
+            if (n_mm > 0 && !srv.vision)
+                snprintf(merr, sizeof(merr), "this server has no vision projector (start it with --mmproj)");
+            if (n_mm < 0 || (n_mm > 0 && !srv.vision)) {
+                char ebuf[512];
+                for (char *q = merr; *q; q++)    /* keep the JSON valid */
+                    if (*q == '"' || *q == '\\' || (unsigned char)*q < 0x20) *q = '\'';
+                snprintf(ebuf, sizeof(ebuf), "{\"error\":{\"message\":\"image input: %s\"}}", merr);
+                http_send(sock, 400, "application/json", ebuf);
+                for (int k = 0; k < (n_mm > 0 ? n_mm : 0); k++) free(mm_imgs[k].rgb);
+                cJSON_Delete(req);
+                return;
+            }
+        }
+#endif
         const char *sys_template = NULL;
         cJSON *sti = cJSON_GetObjectItem(req, "system_template");
         if (sti) sys_template = cJSON_GetStringValue(sti);
@@ -3913,9 +4035,20 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
                                      model->config.is_gemma4, &prompt_len);
         if (!chat_prompt) {
             http_send(sock, 400, "application/json", "{\"error\":{\"message\":\"Failed to build prompt\"}}");
+#ifdef PICOLM_VISION
+            for (int k = 0; k < n_mm; k++) free(mm_imgs[k].rgb);
+#endif
             cJSON_Delete(req);
             return;
         }
+#ifdef PICOLM_VISION
+        /* each marker -> <|vision_start|><|vision_end|>, filled after tokenization */
+        if (n_mm > 0) {
+            size_t el = 0;
+            char *ex = mm_expand_markers(chat_prompt, prompt_len, &el, NULL);
+            if (ex) { free(chat_prompt); chat_prompt = ex; prompt_len = el; }
+        }
+#endif
         /* prompt_len comes from the builder: NOT strlen() when a message
          * contained an embedded NUL byte. */
         fprintf(stderr, "[server] %.1fms: chat template built (%d chars)\n", get_time_ms() - t0, (int)prompt_len);
@@ -4047,6 +4180,49 @@ static void handle_completion(SOCKET sock, const char *request_body, int is_chat
         ptokens[0] = (srv.use_qwen_tok) ? srv.qwen_enc.bos_id : (int)tokenizer->bos_id;
         n_prompt = 1;
     }
+
+#ifdef PICOLM_VISION
+    /* Image input. Image slots hold the same placeholder token for every
+     * image, so kv_cache_match cannot tell two images apart: after this
+     * request's images are registered, the reusable prefix is cut at the
+     * first image that differs from the previous request's (mm_limit_cache). */
+    qwen4_image_t mm_prev[Q4_MAX_IMAGES];
+    int n_mm_prev = 0;
+    if (srv.vision && model->config.is_qwen4) {
+        n_mm_prev = qwen4_images_snapshot(model, mm_prev);
+        if (n_mm == 0) { qwen4_images_clear(model); mm_cache_free(&srv.vision_cache); }
+    }
+    if (n_mm > 0) {
+        char merr[384] = "";
+        int rc;
+        double t_mm = get_time_ms();
+        rc = mm_splice_images(model, srv.vision, &ptokens, &n_prompt, &max_pt, srv.mm_vs, srv.mm_ve,
+                              mm_imgs, n_mm, &srv.vision_cache, 1, merr, sizeof(merr));
+        for (int k = 0; k < n_mm; k++) free(mm_imgs[k].rgb);
+        /* room for the generated tokens again (the splice sized it to the prompt) */
+        if (rc >= 0 && max_pt < n_prompt + max_tokens + 1) {
+            int *nt = (int *)realloc(ptokens, (size_t)(n_prompt + max_tokens + 1) * sizeof(int));
+            if (nt) { ptokens = nt; max_pt = n_prompt + max_tokens + 1; }
+            else { rc = -1; snprintf(merr, sizeof(merr), "out of memory"); }
+        }
+        if (rc < 0) {
+            char ebuf[512];
+            for (char *q = merr; *q; q++)
+                if (*q == '"' || *q == '\\' || (unsigned char)*q < 0x20) *q = '\'';
+            snprintf(ebuf, sizeof(ebuf), "{\"error\":{\"message\":\"image input: %s\"}}", merr);
+            http_send(sock, 400, "application/json", ebuf);
+            qwen4_images_clear(model);
+            mm_limit_cache(model, mm_prev, n_mm_prev);
+            free(ptokens); free(model_name); free((void *)(uintptr_t)prompt);
+            free(grammar_str); free(grammar_root);
+            stop_matcher_free(&sm);
+            return;
+        }
+        fprintf(stderr, "[server] %.1fms: %d image(s), %d image tokens (%.1fms), prompt now %d tokens\n",
+                get_time_ms() - t0, n_mm, rc, get_time_ms() - t_mm, n_prompt);
+    }
+    if (srv.vision && model->config.is_qwen4) mm_limit_cache(model, mm_prev, n_mm_prev);
+#endif
 
     /* Init grammar after tokenization (need vocab + eos_id) */
     if (eff_grammar) {
@@ -4911,6 +5087,17 @@ static void handle_llama_completion(SOCKET sock, const char *request_body) {
     }
 
     /* Prompt caching: find shared prefix (honours cache_prompt). */
+#ifdef PICOLM_VISION
+    /* no image input on /completion: forget the last request's images and
+     * the KV rows from the first of them on (text rows before it are plain) */
+    if (srv.vision && model->config.is_qwen4) {
+        qwen4_image_t mm_prev[Q4_MAX_IMAGES];
+        const int n_mm_prev = qwen4_images_snapshot(model, mm_prev);
+        qwen4_images_clear(model);
+        mm_cache_free(&srv.vision_cache);
+        mm_limit_cache(model, mm_prev, n_mm_prev);
+    }
+#endif
     int cache_start = kv_cache_match(ptokens, n_prompt, cache_prompt);
     int min_len = n_prompt < srv.last_prompt_len ? n_prompt : srv.last_prompt_len;
     /* Use shared prefix from KV cache. Stale KV data at positions beyond
@@ -5749,6 +5936,46 @@ int server_main(server_config_t *sc) {
                     sc->viz_port, sc->viz_width, sc->viz_height,
                     sc->grammar_file, sc->grammar_root) != 0) {
         return -1;
+    }
+
+    /* --mmproj: image input for /v1/chat/completions (Qwen4 only) */
+    if (sc->mmproj_path) {
+#ifdef PICOLM_VISION
+        char verr[512] = "";
+        if (!srv.model.config.is_qwen4) {
+            fprintf(stderr, "[server] ERROR: --mmproj: image input needs a Qwen4 (qwen4exp) model\n");
+            return -1;
+        }
+        int one[4];
+        srv.mm_vs = srv.mm_ve = -1;
+        if (srv.use_qwen_tok &&
+            qwen_tokenize_encode_n(&srv.qwen_enc, MM_VISION_START, (int)strlen(MM_VISION_START), one, 4) == 1)
+            srv.mm_vs = one[0];
+        if (srv.use_qwen_tok &&
+            qwen_tokenize_encode_n(&srv.qwen_enc, MM_VISION_END, (int)strlen(MM_VISION_END), one, 4) == 1)
+            srv.mm_ve = one[0];
+        if (srv.mm_vs < 0 || srv.mm_ve < 0) {
+            fprintf(stderr, "[server] ERROR: --mmproj: the model's vocabulary has no %s/%s tokens\n",
+                    MM_VISION_START, MM_VISION_END);
+            return -1;
+        }
+        picolm_vision_params vp = mm_default_params();
+        srv.vision = picolm_vision_load(sc->mmproj_path, &vp, verr, sizeof(verr));
+        if (!srv.vision) {
+            fprintf(stderr, "[server] ERROR: --mmproj %s: %s\n", sc->mmproj_path, verr);
+            return -1;
+        }
+        if (picolm_vision_n_embd(srv.vision) != srv.model.config.n_embd) {
+            fprintf(stderr, "[server] ERROR: --mmproj width %d != model n_embd %d\n",
+                    picolm_vision_n_embd(srv.vision), srv.model.config.n_embd);
+            return -1;
+        }
+        fprintf(stderr, "[server] vision: %s (%s encoder), image_url data: URLs accepted\n",
+                sc->mmproj_path, picolm_vision_uses_gpu(srv.vision) ? "GPU" : "CPU");
+#else
+        fprintf(stderr, "[server] ERROR: --mmproj: this build has no image support\n");
+        return -1;
+#endif
     }
 
     /* --spec: one drafter for the whole server (a --spec draft worker stays
